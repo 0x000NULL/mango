@@ -132,6 +132,8 @@ pub struct Cpu {
     dec_cycle: u64,
     /// Set when the decrementer passes zero (DEC bit 0 goes 0 -> 1); taken when MSR[EE].
     pub dec_pending: bool,
+    /// Exceptions taken, by vector / 100h (diagnostics).
+    pub exception_counts: [u64; 32],
     /// The cycle the decrementer next passes zero.
     dec_event: u64,
     /// The interrupt line from the PI (external interrupt), sampled before every instruction.
@@ -231,6 +233,7 @@ impl Cpu {
             dec_value: 0,
             dec_cycle: 0,
             dec_pending: false,
+            exception_counts: [0; 32],
             dec_event: u64::MAX,
             external_pending: false,
         }
@@ -329,6 +332,7 @@ impl Cpu {
     /// Take an exception (PEM 6.4): SRR0 is the address to return to, SRR1 the MSR bits and
     /// `srr1_bits` (the exception-specific bits 1-4 and 10-15).
     pub fn exception(&mut self, vec: u32, srr0: u32, srr1_bits: u32) {
+        self.exception_counts[(vec >> 8) as usize & 0x1F] += 1;
         self.srr0 = srr0;
         self.srr1 = (self.msr & SRR1_MSR_MASK) | srr1_bits;
         let le = if self.msr & msr::ILE != 0 { msr::LE } else { 0 };
@@ -592,6 +596,7 @@ impl Cpu {
     pub fn step(&mut self, bus: &mut Bus) -> Result<(), Halt> {
         self.tick_events();
         bus.now = self.cycles;
+        bus.tick();
         self.external_pending = bus.interrupt_line();
         self.check_interrupts();
         let pc = self.pc;

@@ -6,7 +6,10 @@ pub mod bus;
 pub mod cpu;
 pub mod disc;
 pub mod dol;
+pub mod dsp;
+pub mod exi;
 pub mod pi;
+pub mod si;
 pub mod tty;
 pub mod vi;
 
@@ -53,6 +56,7 @@ impl Gamecube {
             self.bus.vi.start_line(line);
             if line == 0 || line == self.bus.vi.field_lines(false) {
                 self.fields += 1;
+                self.bus.si.vblank();
                 return Ok(());
             }
         }

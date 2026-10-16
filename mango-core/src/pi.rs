@@ -37,17 +37,18 @@ impl Pi {
         Pi { intmr: 0, regs: [0; 64] }
     }
 
-    pub fn causes(&self, vi: bool) -> u32 {
-        if vi { int::VI } else { 0 }
+    /// INTSR: the devices' lines (`int` bits), as the bus gathers them.
+    pub fn causes(&self, sources: u32) -> u32 {
+        sources
     }
 
-    pub fn line(&self, vi: bool) -> bool {
-        self.causes(vi) & self.intmr != 0
+    pub fn line(&self, sources: u32) -> bool {
+        self.causes(sources) & self.intmr != 0
     }
 
-    pub fn read16(&self, off: u32, vi: bool) -> u16 {
+    pub fn read16(&self, off: u32, sources: u32) -> u16 {
         let reg = match off & !3 {
-            0x00 => self.causes(vi),
+            0x00 => self.causes(sources),
             0x04 => self.intmr,
             o => self.regs[(o >> 2) as usize],
         };
