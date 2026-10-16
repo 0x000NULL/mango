@@ -1,0 +1,23 @@
+/target/
+/tools/
+/traces/
+.env
+__pycache__/
+# Discs, cards and saves are never committed (MANGOSTEEN_TESTS_DIR, MANGOSTEEN_ROMS)
+*.iso
+*.gcm
+*.ciso
+*.rvz
+*.gcz
+*.zip
+*.7z
+*.raw
+*.gci
+*.sav
+# Frames and dumps (contact sheets are reviewed outside git, never committed)
+*.png
+!docs/branding/**/*.png
+*.flac
+*.wav
+# Shader and pipeline caches
+/shadercache/
