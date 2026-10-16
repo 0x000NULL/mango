@@ -601,7 +601,7 @@ impl Cpu {
                 self.supervisor(pc);
             }
             306 | 566 => {
-                // tlbie, tlbsync: no TLB is modelled yet
+                // tlbie, tlbsync: no TLB is modelled (every access searches the page table)
                 self.supervisor(pc);
             }
             1014 => {
@@ -648,13 +648,13 @@ impl Cpu {
                 918 => self.write16(bus, ea, (self.gpr[d] as u16).swap_bytes())?,
                 20 => {
                     // lwarx
-                    let pa = self.translate_data(ea, false)?;
+                    let pa = self.translate_data(bus, ea, false)?;
                     self.gpr[d] = bus.read32(pa);
                     self.reservation = Some(pa);
                 }
                 150 => {
                     // stwcx.
-                    let pa = self.translate_data(ea, true)?;
+                    let pa = self.translate_data(bus, ea, true)?;
                     let ok = self.reservation == Some(pa);
                     if ok {
                         bus.write32(pa, self.gpr[d]);

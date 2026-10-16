@@ -307,6 +307,138 @@ fn unmapped_data_access_is_a_dsi() {
     assert_eq!(m.cpu.gpr[4], 0);
 }
 
+/// A 64 KB hashed page table at physical 00100000h (SDR1 HTABMASK 0, PEM Table 7-21), with
+/// segment 0 = VSID 123h. PTEs are placed by the PEM's own hash (7.6.1.3, 7.6.1.4).
+const HTAB: u32 = 0x0010_0000;
+const VSID: u32 = 0x123;
+
+fn pteg(hash: u32) -> u32 {
+    HTAB | ((hash & 0x3FF) << 6)
+}
+
+fn map_page(bus: &mut Bus, ea: u32, pa: u32, pp: u32, secondary: bool, slot: u32) -> u32 {
+    let hash1 = (VSID & 0x7_FFFF) ^ ((ea >> 12) & 0xFFFF);
+    let hash = if secondary { !hash1 & 0x7_FFFF } else { hash1 };
+    let at = pteg(hash) + 8 * slot;
+    let w0 = 0x8000_0000 | (VSID << 7) | ((secondary as u32) << 6) | ((ea >> 22) & 0x3F);
+    bus.ram_write32(at, w0);
+    bus.ram_write32(at + 4, (pa & 0xFFFF_F000) | pp);
+    at
+}
+
+fn paged(program: &[u32], sr0: u32) -> Machine {
+    let mut m = machine(program);
+    m.cpu.sdr1 = HTAB;
+    m.cpu.sr[0] = sr0;
+    m
+}
+
+#[test]
+fn page_table_translation_and_history_bits() {
+    // lwz r5,4(r3) ; stw r6,8(r3)
+    let mut m = paged(&[d_form(32, 5, 3, 4), d_form(36, 6, 3, 8)], VSID);
+    let pte = map_page(&mut m.bus, 0x0000_5000, 0x0020_0000, 2, false, 3);
+    m.bus.ram_write32(0x0020_0004, 0xCAFE_BABE);
+    m.cpu.gpr[3] = 0x0000_5000;
+    m.cpu.gpr[6] = 0x1234_5678;
+    m.steps(1);
+    assert_eq!(m.cpu.gpr[5], 0xCAFE_BABE);
+    // A load sets R only (PEM 7.5.3, Gekko manual 5.4.1).
+    assert_eq!(m.bus.ram_read32(pte + 4) & 0x180, 0x100);
+    m.steps(1);
+    assert_eq!(m.bus.ram_read32(0x0020_0008), 0x1234_5678);
+    assert_eq!(m.bus.ram_read32(pte + 4) & 0x180, 0x180, "R and C");
+    assert_eq!(m.cpu.pc, ORG + 8);
+}
+
+#[test]
+fn secondary_pteg_is_searched() {
+    let mut m = paged(&[d_form(32, 5, 3, 0)], VSID);
+    // An entry in the primary PTEG with H=1 must not match; the real one is in the secondary.
+    let decoy = map_page(&mut m.bus, 0x0ABC_D000, 0x0030_0000, 2, false, 0);
+    m.bus.ram_write32(decoy, m.bus.ram_read32(decoy) | 0x40);
+    map_page(&mut m.bus, 0x0ABC_D000, 0x0040_0000, 2, true, 7);
+    m.bus.ram_write32(0x0040_0010, 77);
+    m.cpu.gpr[3] = 0x0ABC_D010;
+    m.steps(1);
+    assert_eq!(m.cpu.gpr[5], 77);
+}
+
+#[test]
+fn page_fault_and_protection_dsi() {
+    // No PTE: DSI with DSISR[1] (and DSISR[6] for a store).
+    let mut m = paged(&[d_form(36, 5, 3, 0)], VSID);
+    m.cpu.gpr[3] = 0x0000_9000;
+    m.steps(1);
+    assert_eq!(m.cpu.pc, vector::DSI);
+    assert_eq!((m.cpu.dar, m.cpu.dsisr), (0x0000_9000, 0x4200_0000));
+
+    // Key 1 (user state, Kp = 1) with PP = 01: loads allowed, stores a protection DSI
+    // (PEM Table 7-18), DSISR[4] | DSISR[6]; C stays clear.
+    let lwz_stw = [d_form(32, 5, 3, 0), d_form(36, 5, 3, 0)];
+    let mut m = paged(&lwz_stw, VSID | (1 << 29));
+    let pte = map_page(&mut m.bus, 0x0000_9000, 0x0020_0000, 1, false, 0);
+    m.bus.ram_write32(0x0020_0000, 5);
+    m.cpu.msr |= msr::PR;
+    // User state still fetches through IBAT0's Vp bit.
+    m.cpu.ibat[0] |= 1;
+    m.cpu.gpr[3] = 0x0000_9000;
+    m.steps(1);
+    assert_eq!(m.cpu.gpr[5], 5);
+    m.steps(1);
+    assert_eq!(m.cpu.pc, vector::DSI);
+    assert_eq!(m.cpu.dsisr, 0x0A00_0000);
+    assert_eq!(m.bus.ram_read32(pte + 4) & 0x180, 0x100, "R set, C clear");
+
+    // Key 1, PP = 00: even a load is refused.
+    let mut m = paged(&lwz_stw, VSID | (1 << 30));
+    map_page(&mut m.bus, 0x0000_9000, 0x0020_0000, 0, false, 0);
+    m.cpu.gpr[3] = 0x0000_9000;
+    m.steps(1);
+    assert_eq!((m.cpu.pc, m.cpu.dsisr), (vector::DSI, 0x0800_0000));
+}
+
+#[test]
+fn direct_store_segment_is_a_dsi() {
+    // Gekko manual 8.1.3: no direct-store segments; DSISR[5].
+    let mut m = paged(&[d_form(32, 5, 3, 0)], 0x8000_0000 | VSID);
+    m.cpu.gpr[3] = 0x0000_9000;
+    m.steps(1);
+    assert_eq!((m.cpu.pc, m.cpu.dsisr), (vector::DSI, 0x0400_0000));
+}
+
+#[test]
+fn bat_protection() {
+    // DBAT0 PP = 01 (read only, PEM Table 7-10): a store is a DSI with DSISR[4] | DSISR[6].
+    let mut m = machine(&[d_form(32, 5, 3, 0), d_form(36, 5, 3, 0)]);
+    m.cpu.dbat[1] = 1;
+    m.cpu.gpr[3] = 0x8010_0000;
+    m.steps(2);
+    assert_eq!((m.cpu.pc, m.cpu.dsisr, m.cpu.dar), (vector::DSI, 0x0A00_0000, 0x8010_0000));
+}
+
+#[test]
+fn instruction_fetch_through_the_page_table() {
+    // Branch to EA 00006000h, mapped to the physical page at 00200000h holding `li r7,9`. Then
+    // the same with the segment's N bit: ISI with SRR1[3]; and an unmapped page: SRR1[1].
+    let b_abs = |target: u32| (18 << 26) | (target & 0x03FF_FFFC) | 2;
+    let mut m = paged(&[b_abs(0x6000)], VSID);
+    map_page(&mut m.bus, 0x0000_6000, 0x0020_0000, 2, false, 1);
+    m.bus.ram_write32(0x0020_0000, addi(7, 0, 9));
+    m.steps(2);
+    assert_eq!((m.cpu.gpr[7], m.cpu.pc), (9, 0x6004));
+
+    let mut m = paged(&[b_abs(0x6000)], VSID | (1 << 28));
+    map_page(&mut m.bus, 0x0000_6000, 0x0020_0000, 2, false, 1);
+    m.steps(2);
+    assert_eq!(m.cpu.pc, vector::ISI);
+    assert_eq!((m.cpu.srr0, m.cpu.srr1 & 0x7800_0000), (0x6000, 0x1000_0000));
+
+    let mut m = paged(&[b_abs(0x7000)], VSID);
+    m.steps(2);
+    assert_eq!((m.cpu.pc, m.cpu.srr1 & 0x7800_0000), (vector::ISI, 0x4000_0000));
+}
+
 #[test]
 fn decrementer_interrupt() {
     // mtdec r3 ; then spin. With EE on, the exception arrives once DEC passes zero.

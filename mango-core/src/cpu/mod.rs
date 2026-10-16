@@ -3,7 +3,7 @@
 //!
 //! The integer and branch units, the condition register, the SPRs, exceptions, BAT translation, the
 //! time base and the decrementer (`interp`); the FPU with the paired singles and quantized loads and
-//! stores (`fpu` on `softfloat`). Page-table translation is next (it halts with a DSI/ISI today).
+//! stores (`fpu` on `softfloat`), BAT and page-table translation.
 
 mod fp;
 mod fpu;
@@ -150,6 +150,36 @@ impl Default for Cpu {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Segment register fields (PEM Table 7-13) and PTE word 1 bits (Table 7-14), LSB numbering.
+const SR_T: u32 = 1 << 31;
+const SR_KS: u32 = 1 << 30;
+const SR_KP: u32 = 1 << 29;
+const SR_N: u32 = 1 << 28;
+const PTE_R: u32 = 1 << 8;
+const PTE_C: u32 = 1 << 7;
+const PTE_G: u32 = 1 << 3;
+/// DSISR causes (PEM 6.4.3): bit 1 no translation, bit 4 protection, bit 5 direct-store, bit 6
+/// a store.
+const DSISR_NOT_FOUND: u32 = 1 << 30;
+const DSISR_PROTECTION: u32 = 1 << 27;
+const DSISR_DIRECT_STORE: u32 = 1 << 26;
+const DSISR_STORE: u32 = 1 << 25;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Load,
+    Store,
+    Fetch,
+}
+
+/// Why a translation failed.
+enum Miss {
+    NotFound,
+    Protection,
+    NoExecute,
+    DirectStore,
 }
 
 /// A failed memory access: the exception (DSI, ISI, alignment) has already been raised.
@@ -331,8 +361,9 @@ impl Cpu {
 
     // ---- address translation ---------------------------------------------------------------------
 
-    /// Block address translation (PEM 7.4). `None` if no valid BAT maps `ea`.
-    fn bat_translate(bats: &[u32; 8], problem: bool, ea: u32) -> Option<u32> {
+    /// Block address translation (PEM 7.4). `Some((pa, pp))` if a valid BAT maps `ea`; `pp` is
+    /// the lower BAT's protection field.
+    fn bat_translate(bats: &[u32; 8], problem: bool, ea: u32) -> Option<(u32, u32)> {
         for i in 0..4 {
             let u = bats[2 * i];
             let l = bats[2 * i + 1];
@@ -343,24 +374,98 @@ impl Cpu {
             let bl = (u >> 2) & 0x7FF;
             let mask = !(bl << 17) & 0xFFFE_0000;
             if ea & mask == u & mask {
-                return Some((l & mask) | (ea & !mask));
+                return Some(((l & mask) | (ea & !mask), l & 3));
             }
         }
         None
     }
 
-    /// Effective to physical for a data access. Page tables are M1: an address no BAT maps raises
-    /// a DSI here (a page-table miss, as far as the guest can tell).
-    pub fn translate_data(&mut self, ea: u32, write: bool) -> Result<u32, Fault> {
+    /// The page-table search (PEM 7.5.2, 7.6; Gekko manual 5.4). Gekko has no direct-store
+    /// segments (Gekko manual 8.1.3). There is no TLB model: every access searches the table,
+    /// so a PTE change is seen at once (a program that relies on a stale TLB entry is a COMPAT
+    /// entry). R is set on every hit, C on a permitted store (Gekko manual 5.4.1).
+    fn page_translate(&self, bus: &mut Bus, ea: u32, access: Access) -> Result<u32, Miss> {
+        let sr = self.sr[(ea >> 28) as usize];
+        if sr & SR_T != 0 {
+            return Err(Miss::DirectStore);
+        }
+        if access == Access::Fetch && sr & SR_N != 0 {
+            return Err(Miss::NoExecute);
+        }
+        let vsid = sr & 0x00FF_FFFF;
+        let page = (ea >> 12) & 0xFFFF;
+        let api = (ea >> 22) & 0x3F;
+        let hash1 = (vsid & 0x7_FFFF) ^ page;
+        for (h, hash) in [(0, hash1), (1, !hash1 & 0x7_FFFF)] {
+            let pteg = self.pteg_address(hash);
+            let want = 0x8000_0000 | (vsid << 7) | (h << 6) | api;
+            for i in 0..8 {
+                let pa = pteg + 8 * i;
+                if bus.read32(pa) != want {
+                    continue;
+                }
+                let mut w1 = bus.read32(pa + 4);
+                let key = if self.msr & msr::PR != 0 { sr & SR_KP != 0 } else { sr & SR_KS != 0 };
+                let pp = w1 & 3;
+                let allowed = match access {
+                    Access::Store => matches!((key, pp), (false, 0..=2) | (true, 2)),
+                    _ => !(key && pp == 0),
+                };
+                let mut update = PTE_R;
+                if access == Access::Store && allowed {
+                    update |= PTE_C;
+                }
+                if w1 & update != update {
+                    w1 |= update;
+                    bus.write32(pa + 4, w1);
+                }
+                if !allowed {
+                    return Err(Miss::Protection);
+                }
+                if access == Access::Fetch && w1 & PTE_G != 0 {
+                    return Err(Miss::NoExecute);
+                }
+                return Ok((w1 & 0xFFFF_F000) | (ea & 0xFFF));
+            }
+        }
+        Err(Miss::NotFound)
+    }
+
+    /// A PTEG's physical address from SDR1 and a 19-bit hash (PEM 7.6.1.4, Figure 7-21).
+    fn pteg_address(&self, hash: u32) -> u32 {
+        let org_hi = self.sdr1 & 0xFE00_0000;
+        let org_mid = (self.sdr1 >> 16) & 0x1FF;
+        let mask = self.sdr1 & 0x1FF;
+        org_hi | ((org_mid | ((hash >> 10) & mask)) << 16) | ((hash & 0x3FF) << 6)
+    }
+
+    /// Effective to physical for a data access: the BATs, then the page table (PEM 7.4.1). A
+    /// failure raises a DSI with DAR and DSISR set (PEM 6.4.3, Table 7-5; Gekko manual 8.1.3).
+    pub fn translate_data(&mut self, bus: &mut Bus, ea: u32, write: bool) -> Result<u32, Fault> {
         if self.msr & msr::DR == 0 {
             return Ok(ea);
         }
-        match Self::bat_translate(&self.dbat, self.msr & msr::PR != 0, ea) {
-            Some(pa) => Ok(pa),
-            None => {
+        let result = match Self::bat_translate(&self.dbat, self.msr & msr::PR != 0, ea) {
+            // Table 7-10: 00 no access, x1 read only, 10 read/write.
+            Some((pa, pp)) => {
+                if pp == 0 || (write && pp & 1 != 0) {
+                    Err(Miss::Protection)
+                } else {
+                    Ok(pa)
+                }
+            }
+            None => self.page_translate(bus, ea, if write { Access::Store } else { Access::Load }),
+        };
+        match result {
+            Ok(pa) => Ok(pa),
+            Err(miss) => {
                 self.dar = ea;
-                // DSISR[1]: no translation; DSISR[6]: a store (PEM 6.4.3).
-                self.dsisr = 0x4000_0000 | if write { 0x0200_0000 } else { 0 };
+                let cause = match miss {
+                    Miss::NotFound => DSISR_NOT_FOUND,
+                    Miss::Protection | Miss::NoExecute => DSISR_PROTECTION,
+                    Miss::DirectStore => DSISR_DIRECT_STORE,
+                };
+                self.dsisr = cause | if write { DSISR_STORE } else { 0 };
                 let pc = self.pc;
                 self.exception(vector::DSI, pc, 0);
                 Err(Fault)
@@ -368,15 +473,31 @@ impl Cpu {
         }
     }
 
-    pub fn translate_fetch(&mut self, ea: u32) -> Result<u32, Fault> {
+    /// Effective to physical for an instruction fetch; a failure raises an ISI with the cause in
+    /// SRR1 (PEM 6.4.4, Table 6-10).
+    pub fn translate_fetch(&mut self, bus: &mut Bus, ea: u32) -> Result<u32, Fault> {
         if self.msr & msr::IR == 0 {
             return Ok(ea);
         }
-        match Self::bat_translate(&self.ibat, self.msr & msr::PR != 0, ea) {
-            Some(pa) => Ok(pa),
-            None => {
-                // SRR1[1]: no translation (PEM 6.4.4).
-                self.exception(vector::ISI, ea, 0x4000_0000);
+        let result = match Self::bat_translate(&self.ibat, self.msr & msr::PR != 0, ea) {
+            Some((pa, pp)) => {
+                if pp == 0 {
+                    Err(Miss::Protection)
+                } else {
+                    Ok(pa)
+                }
+            }
+            None => self.page_translate(bus, ea, Access::Fetch),
+        };
+        match result {
+            Ok(pa) => Ok(pa),
+            Err(miss) => {
+                let cause = match miss {
+                    Miss::NotFound => 0x4000_0000,
+                    Miss::NoExecute | Miss::DirectStore => 0x1000_0000,
+                    Miss::Protection => 0x0800_0000,
+                };
+                self.exception(vector::ISI, ea, cause);
                 Err(Fault)
             }
         }
@@ -385,45 +506,45 @@ impl Cpu {
     // ---- memory -----------------------------------------------------------------------------------
 
     pub fn read8(&mut self, bus: &mut Bus, ea: u32) -> Result<u8, Fault> {
-        let pa = self.translate_data(ea, false)?;
+        let pa = self.translate_data(bus, ea, false)?;
         Ok(bus.read8(pa))
     }
 
     pub fn read16(&mut self, bus: &mut Bus, ea: u32) -> Result<u16, Fault> {
-        let pa = self.translate_data(ea, false)?;
+        let pa = self.translate_data(bus, ea, false)?;
         Ok(bus.read16(pa))
     }
 
     pub fn read32(&mut self, bus: &mut Bus, ea: u32) -> Result<u32, Fault> {
-        let pa = self.translate_data(ea, false)?;
+        let pa = self.translate_data(bus, ea, false)?;
         Ok(bus.read32(pa))
     }
 
     pub fn read64(&mut self, bus: &mut Bus, ea: u32) -> Result<u64, Fault> {
-        let pa = self.translate_data(ea, false)?;
+        let pa = self.translate_data(bus, ea, false)?;
         Ok(bus.read64(pa))
     }
 
     pub fn write8(&mut self, bus: &mut Bus, ea: u32, v: u8) -> Result<(), Fault> {
-        let pa = self.translate_data(ea, true)?;
+        let pa = self.translate_data(bus, ea, true)?;
         bus.write8(pa, v);
         Ok(())
     }
 
     pub fn write16(&mut self, bus: &mut Bus, ea: u32, v: u16) -> Result<(), Fault> {
-        let pa = self.translate_data(ea, true)?;
+        let pa = self.translate_data(bus, ea, true)?;
         bus.write16(pa, v);
         Ok(())
     }
 
     pub fn write32(&mut self, bus: &mut Bus, ea: u32, v: u32) -> Result<(), Fault> {
-        let pa = self.translate_data(ea, true)?;
+        let pa = self.translate_data(bus, ea, true)?;
         bus.write32(pa, v);
         Ok(())
     }
 
     pub fn write64(&mut self, bus: &mut Bus, ea: u32, v: u64) -> Result<(), Fault> {
-        let pa = self.translate_data(ea, true)?;
+        let pa = self.translate_data(bus, ea, true)?;
         bus.write64(pa, v);
         Ok(())
     }
@@ -452,7 +573,7 @@ impl Cpu {
         self.external_pending = bus.interrupt_line();
         self.check_interrupts();
         let pc = self.pc;
-        let pa = match self.translate_fetch(pc) {
+        let pa = match self.translate_fetch(bus, pc) {
             Ok(pa) => pa,
             Err(Fault) => {
                 self.cycles += 1;

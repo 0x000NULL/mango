@@ -789,7 +789,7 @@ impl Cpu {
         let (a, b) = (((op >> 16) & 31) as usize, ((op >> 11) & 31) as usize);
         let base = if a == 0 { 0 } else { self.gpr[a] };
         let ea = base.wrapping_add(self.gpr[b]) & !31;
-        if let Ok(pa) = self.translate_data(ea, true) {
+        if let Ok(pa) = self.translate_data(bus, ea, true) {
             bus.locked_cache_zero(pa);
         }
         Ok(())
