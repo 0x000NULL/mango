@@ -1,0 +1,15 @@
+[package]
+name = "mango-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Mango's GameCube emulator core: disc images, the boot HLE, the Gekko, the memory map and devices. No dependencies, no GPU."
+
+[dependencies]
+
+[features]
+default = []
+# Save states (M4).
+savestate = []

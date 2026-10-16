@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = ["mango-core", "mango-sw", "mango-gpu", "mango-jit", "mango-test", "mango-frontend", "mango-ffi"]
+exclude = ["tools"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Ethan Aldrich"]
+rust-version = "1.89"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package.mango-core]
+opt-level = 3
+
+[profile.release]
+debug = 1
+lto = "thin"
+codegen-units = 4
+
+# Shipped binaries and every speed number (`--profile dist`, never `--release`).
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = true
+debug = false

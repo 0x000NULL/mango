@@ -1,0 +1,11 @@
+[package]
+name = "mango-sw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Mango's reference renderer: Flipper's graphics pipeline on the CPU at 1x, exact and deterministic (the source of every hashed golden). Built at M2."
+
+[dependencies]
+mango-core = { path = "../mango-core" }

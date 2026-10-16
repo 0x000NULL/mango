@@ -1,0 +1,19 @@
+[package]
+name = "mango-frontend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Mango, the desktop player. Until M4 only the headless runner (--headless --frames N --dump out.png); the window, library and settings arrive on basket v0.6.0 at M4."
+
+[[bin]]
+name = "mango"
+path = "src/main.rs"
+
+[dependencies]
+mango-core = { path = "../mango-core" }
+mango-gpu = { path = "../mango-gpu" }
+mango-test = { path = "../mango-test" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }

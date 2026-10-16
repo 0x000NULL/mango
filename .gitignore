@@ -21,3 +21,7 @@ __pycache__/
 *.wav
 # Shader and pipeline caches
 /shadercache/
+
+# Our own test programs: built outputs are committed, the build tree is not
+!tests/roms/bin/**
+/tests/roms/build/

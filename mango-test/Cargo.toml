@@ -1,0 +1,29 @@
+[package]
+name = "mango-test"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+default-run = "mango-test"
+description = "Mango's headless harness: open a disc or DOL, run N fields, hash and dump the picture, read our test programs' mailbox; and mango-mkdisc, our DOL packer and disc builder."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "mango-test"
+path = "src/main.rs"
+
+[[bin]]
+name = "mango-mkdisc"
+path = "src/bin/mkdisc.rs"
+
+[dependencies]
+mango-core = { path = "../mango-core" }
+mango-sw = { path = "../mango-sw" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+png = "0.18"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }

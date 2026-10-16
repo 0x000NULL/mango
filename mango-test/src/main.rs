@@ -1,0 +1,103 @@
+//! mango-test: boot an image headless, run N fields, and check or dump what it shows.
+//! Exit 0 = pass, 1 = a check failed, 2 = an error.
+
+use anyhow::Result;
+use clap::Parser;
+use mango_core::tty;
+use mango_test::{boot, frame, frame_hash, write_png};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(about = "Mango's headless harness")]
+struct Args {
+    /// A disc (.iso/.gcm/.ciso, or inside a .zip) or a .dol.
+    image: PathBuf,
+    /// Fields to run.
+    #[arg(long, default_value_t = 60)]
+    frames: u32,
+    /// Write the last field's picture here.
+    #[arg(long)]
+    png: Option<PathBuf>,
+    /// Fail (exit 1) unless the last field's frame hash is this (16 hex digits).
+    #[arg(long)]
+    expect: Option<String>,
+    /// Print our test programs' mailbox text at the end, and fail if it reports a failure.
+    #[arg(long)]
+    tty: bool,
+    /// Print what the boot did (apploader, reads, report lines).
+    #[arg(long)]
+    boot: bool,
+    /// Print the first N instructions executed after boot (pc and opcode).
+    #[arg(long, default_value_t = 0)]
+    trace: u32,
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run() -> Result<bool> {
+    let args = Args::parse();
+    let mut gc = boot(&args.image)?;
+    if args.boot {
+        let b = &gc.boot;
+        if gc.disc.is_some() {
+            println!("apploader {:?}, {} reads", b.apploader_date, b.reads.len());
+            for (dst, len, off) in &b.reads {
+                println!("  read {len:#x} bytes from disc {off:#x} to {dst:08x}");
+            }
+            for line in &b.log {
+                println!("  apploader: {line}");
+            }
+        }
+        println!("entry {:08x}", b.entry);
+    }
+    for _ in 0..args.trace {
+        let pc = gc.cpu.pc;
+        let op = gc.bus.read32(pc & 0x01FF_FFFF);
+        println!("{pc:08x}  {op:08x}");
+        if let Err(h) = gc.cpu.step(&mut gc.bus) {
+            anyhow::bail!("the CPU stopped: {h:?}");
+        }
+    }
+    let mut ok = true;
+    for _ in 0..args.frames {
+        if let Err(h) = gc.run_frame() {
+            eprintln!("field {}: the CPU stopped: {h:x?}", gc.fields);
+            ok = false;
+            break;
+        }
+    }
+    let f = frame(&gc);
+    let hash = format!("{:016x}", frame_hash(&f));
+    println!("{} fields, {}x{}, frame {hash}", gc.fields, f.width, f.height);
+    if let Some(p) = &args.png {
+        write_png(&f, p)?;
+    }
+    if args.tty {
+        print!("{}", gc.tty());
+        match tty::status(&gc.bus) {
+            Some(tty::Status::Failed) => ok = false,
+            None => {
+                eprintln!("no mailbox: the program never started it");
+                ok = false;
+            }
+            _ => {}
+        }
+    }
+    if let Some(want) = &args.expect {
+        if !want.eq_ignore_ascii_case(&hash) {
+            eprintln!("frame {hash}, expected {want}");
+            ok = false;
+        }
+    }
+    Ok(ok)
+}
