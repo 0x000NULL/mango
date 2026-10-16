@@ -4,6 +4,7 @@
 //! The hardware register blocks this build does not model yet keep a plain register file, so a
 //! value written reads back; `unmodelled_io` counts those accesses.
 
+use crate::di::{DI_BASE, DI_SIZE, Di};
 use crate::dsp::{DSP_BASE, DSP_SIZE, Dsp};
 use crate::exi::{EXI_BASE, EXI_SIZE, Exi};
 use crate::pi::{Pi, int};
@@ -32,6 +33,7 @@ pub struct Bus {
     pub exi: Exi,
     pub dsp: Dsp,
     pub si: Si,
+    pub di: Di,
     /// The high half of a 16-bit write pair to a 32-bit register (EXI, SI), held for its low half.
     io32_high: Option<(u32, u16)>,
     /// The locked cache's 16 KB.
@@ -62,6 +64,7 @@ impl Bus {
             exi: Exi::new(),
             dsp: Dsp::new(),
             si: Si::new(),
+            di: Di::new(None),
             io32_high: None,
             locked: vec![0; LOCKED_SIZE as usize],
             io: vec![0; IO_SIZE as usize],
@@ -97,12 +100,16 @@ impl Bus {
         if self.si.interrupt() {
             s |= int::SI;
         }
+        if self.di.interrupt() {
+            s |= int::DI;
+        }
         s
     }
 
     /// Advance the devices that keep time on their own to `now` (the CPU calls it each step).
     pub fn tick(&mut self) {
         self.dsp.tick(self.now);
+        self.di.tick(self.now, &mut self.ram);
     }
 
     /// Emulated seconds since power-on (the CPU clock, 486 MHz), for the RTC.
@@ -256,7 +263,9 @@ impl Bus {
     // ---- 32-bit register blocks (EXI, SI) ----------------------------------------------------------
 
     fn is_io32(pa: u32) -> bool {
-        (EXI_BASE..EXI_BASE + EXI_SIZE).contains(&pa) || (SI_BASE..SI_BASE + SI_SIZE).contains(&pa)
+        (EXI_BASE..EXI_BASE + EXI_SIZE).contains(&pa)
+            || (SI_BASE..SI_BASE + SI_SIZE).contains(&pa)
+            || (DI_BASE..DI_BASE + DI_SIZE).contains(&pa)
     }
 
     fn io32_read(&mut self, pa: u32) -> Option<u32> {
@@ -266,6 +275,9 @@ impl Bus {
         if (SI_BASE..SI_BASE + SI_SIZE).contains(&pa) {
             return Some(self.si.read32(pa - SI_BASE));
         }
+        if (DI_BASE..DI_BASE + DI_SIZE).contains(&pa) {
+            return Some(self.di.read32(pa - DI_BASE));
+        }
         None
     }
 
@@ -273,6 +285,9 @@ impl Bus {
     fn io32_peek(&self, pa: u32) -> u32 {
         if (EXI_BASE..EXI_BASE + EXI_SIZE).contains(&pa) {
             return self.exi.read32(pa - EXI_BASE);
+        }
+        if (DI_BASE..DI_BASE + DI_SIZE).contains(&pa) {
+            return self.di.read32(pa - DI_BASE);
         }
         self.si.clone().read32(pa - SI_BASE)
     }
@@ -285,6 +300,11 @@ impl Bus {
         }
         if (SI_BASE..SI_BASE + SI_SIZE).contains(&pa) {
             self.si.write32(pa - SI_BASE, v);
+            return true;
+        }
+        if (DI_BASE..DI_BASE + DI_SIZE).contains(&pa) {
+            let now = self.now;
+            self.di.write32(pa - DI_BASE, v, now);
             return true;
         }
         false

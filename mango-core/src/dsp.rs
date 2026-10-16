@@ -127,6 +127,9 @@ impl Dsp {
                 let done = (now.saturating_sub(self.ai_block_start) / CYCLES_PER_SAMPLE) * 4;
                 (self.ai_len.saturating_sub(done as u32) / 32) as u16
             }
+            // AR_MODE: titles wait for bit 0 after ARAM init (Wind Waker); YAGCD gives no bits. Ours
+            // reads it as "ARAM ready", always set. Our choice: CLEAN-ROOM.
+            0x16 => self.ar_regs[3] | 1,
             o if (0x10..0x50).contains(&o) => self.ar_regs[((o - 0x10) / 2) as usize & 0x1F],
             _ => 0,
         }
@@ -288,6 +291,14 @@ mod tests {
         w(&mut d, &mut ram, 0x28, 0x8000);
         w(&mut d, &mut ram, 0x2A, 0x20);
         assert!(ram[0x100..0x120].iter().all(|&b| b == 0xAB));
+    }
+
+    #[test]
+    fn ar_mode_reads_ready() {
+        let mut d = Dsp::new();
+        let mut ram = vec![0u8; 0x10];
+        d.write16(0x16, 0, &mut ram, 0);
+        assert_eq!(d.read16(0x16, 0) & 1, 1);
     }
 
     #[test]

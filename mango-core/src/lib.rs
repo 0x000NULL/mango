@@ -4,6 +4,7 @@
 pub mod boot;
 pub mod bus;
 pub mod cpu;
+pub mod di;
 pub mod disc;
 pub mod dol;
 pub mod dsp;
@@ -22,7 +23,6 @@ use disc::Disc;
 pub struct Gamecube {
     pub cpu: Cpu,
     pub bus: Bus,
-    pub disc: Option<Disc>,
     pub boot: BootInfo,
     /// Fields run since boot.
     pub fields: u64,
@@ -34,7 +34,9 @@ impl Gamecube {
         let mut cpu = Cpu::new();
         let mut bus = Bus::new();
         let boot = boot::boot_disc(&mut cpu, &mut bus, &mut disc)?;
-        Ok(Gamecube { cpu, bus, disc: Some(disc), boot, fields: 0 })
+        // The disc stays in the drive, for the game's own reads.
+        bus.di.disc = Some(disc);
+        Ok(Gamecube { cpu, bus, boot, fields: 0 })
     }
 
     /// Power on and start a bare DOL (homebrew), with no disc in the drive.
@@ -42,7 +44,7 @@ impl Gamecube {
         let mut cpu = Cpu::new();
         let mut bus = Bus::new();
         let boot = boot::boot_dol(&mut cpu, &mut bus, dol)?;
-        Ok(Gamecube { cpu, bus, disc: None, boot, fields: 0 })
+        Ok(Gamecube { cpu, bus, boot, fields: 0 })
     }
 
     /// Run to the start of the next video field (the VI's frame line 0 or the second field's first

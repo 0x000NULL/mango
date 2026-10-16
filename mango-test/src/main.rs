@@ -49,7 +49,7 @@ fn run() -> Result<bool> {
     let mut gc = boot(&args.image)?;
     if args.boot {
         let b = &gc.boot;
-        if gc.disc.is_some() {
+        if gc.bus.di.disc.is_some() {
             println!("apploader {:?}, {} reads", b.apploader_date, b.reads.len());
             for (dst, len, off) in &b.reads {
                 println!("  read {len:#x} bytes from disc {off:#x} to {dst:08x}");
