@@ -1,17 +1,21 @@
 //! The Gekko (IBM PowerPC 750CL derivative), written from IBM's Gekko RISC Microprocessor User's
 //! Manual v1.2 and the PowerPC Microprocessor Family: Programming Environments manual (PEM).
 //!
-//! M0 scope: the user and supervisor integer instruction set, branches, the condition register,
-//! SPRs, the exceptions the boot path can raise, BAT address translation, the time base and the
-//! decrementer, and the floating-point loads and stores. FP arithmetic, paired singles, quantized
-//! loads and stores, and page-table translation are M1 (they halt with `Halt::Unimplemented`).
+//! The integer and branch units, the condition register, the SPRs, exceptions, BAT translation, the
+//! time base and the decrementer (`interp`); the FPU with the paired singles and quantized loads and
+//! stores (`fpu` on `softfloat`). Page-table translation is next (it halts with a DSI/ISI today).
 
 mod fp;
+mod fpu;
+#[cfg(test)]
+mod fpu_tests;
 mod interp;
+pub mod softfloat;
 #[cfg(test)]
 mod tests;
 
 pub use fp::{double_to_single, single_to_double};
+pub use fpu::fpscr;
 
 use crate::bus::Bus;
 
@@ -433,6 +437,13 @@ impl Cpu {
             self.step(bus)?;
         }
         Ok(())
+    }
+
+    /// Execute one instruction word as if it had been fetched at `pc` (tests and tools).
+    pub fn execute_one(&mut self, bus: &mut Bus, op: u32) -> Result<(), Halt> {
+        let pc = self.pc;
+        self.pc = pc.wrapping_add(4);
+        self.execute(bus, pc, op)
     }
 
     pub fn step(&mut self, bus: &mut Bus) -> Result<(), Halt> {

@@ -237,6 +237,11 @@ impl Cpu {
                 self.update_cr0(v);
             }
             31 => return self.op31(bus, pc, op),
+            4 => return self.op4(bus, pc, op),
+            59 => return self.op59(pc, op),
+            63 => return self.op63(pc, op),
+            56 | 57 => self.psq_d(bus, pc, op, true, op >> 26 == 57),
+            60 | 61 => self.psq_d(bus, pc, op, false, op >> 26 == 61),
             32..=55 => {
                 let _ = self.load_store_d(bus, pc, op);
             }

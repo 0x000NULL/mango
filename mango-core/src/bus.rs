@@ -15,11 +15,17 @@ pub const IO_SIZE: u32 = 0x1_0000;
 pub const VI_BASE: u32 = 0x0C00_2000;
 pub const PI_BASE: u32 = 0x0C00_3000;
 pub const GX_FIFO: u32 = 0x0C00_8000;
+/// The locked half of the data cache (Gekko manual 3.x, HID2[LCE]) as software addresses it: 16 KB
+/// at E0000000h, the address titles map it to with a BAT (YAGCD 4.1, "L2 Cache").
+pub const LOCKED_BASE: u32 = 0xE000_0000;
+pub const LOCKED_SIZE: u32 = 0x4000;
 
 pub struct Bus {
     pub ram: Vec<u8>,
     pub vi: Vi,
     pub pi: Pi,
+    /// The locked cache's 16 KB.
+    pub locked: Vec<u8>,
     /// The register file behind the blocks not yet modelled (offsets from IO_BASE).
     io: Vec<u8>,
     /// The CPU's cycle count at the current access (for registers that read the beam position).
@@ -41,6 +47,7 @@ impl Bus {
             ram: vec![0; RAM_SIZE],
             vi: Vi::new(),
             pi: Pi::new(),
+            locked: vec![0; LOCKED_SIZE as usize],
             io: vec![0; IO_SIZE as usize],
             now: 0,
             unmodelled_io: 0,
@@ -80,11 +87,29 @@ impl Bus {
         self.ram[a..a + 4].copy_from_slice(&v.to_be_bytes());
     }
 
+    fn locked_index(pa: u32) -> Option<usize> {
+        pa.checked_sub(LOCKED_BASE).filter(|o| *o < LOCKED_SIZE).map(|o| o as usize)
+    }
+
+    /// dcbz_l: zero the 32-byte line at `pa` (in the locked cache when it lies there; any other
+    /// address is zeroed in memory, an approximation: CLEAN-ROOM).
+    pub fn locked_cache_zero(&mut self, pa: u32) {
+        let pa = pa & !31;
+        if let Some(i) = Self::locked_index(pa) {
+            self.locked[i..i + 32].fill(0);
+        } else if (pa as usize) + 32 <= RAM_SIZE {
+            self.ram[pa as usize..pa as usize + 32].fill(0);
+        }
+    }
+
     // ---- sized accesses -------------------------------------------------------------------------
 
     pub fn read8(&mut self, pa: u32) -> u8 {
         if (pa as usize) < RAM_SIZE {
             return self.ram[pa as usize];
+        }
+        if let Some(i) = Self::locked_index(pa) {
+            return self.locked[i];
         }
         let h = self.read16(pa & !1);
         if pa & 1 == 0 { (h >> 8) as u8 } else { h as u8 }
@@ -97,6 +122,9 @@ impl Bus {
         }
         if (IO_BASE..IO_BASE + IO_SIZE).contains(&pa) {
             return self.io_read16(pa - IO_BASE);
+        }
+        if let Some(i) = Self::locked_index(pa) {
+            return u16::from_be_bytes([self.locked[i], self.locked[(i + 1) % LOCKED_SIZE as usize]]);
         }
         0
     }
@@ -116,6 +144,8 @@ impl Bus {
     pub fn write8(&mut self, pa: u32, v: u8) {
         if (pa as usize) < RAM_SIZE {
             self.ram[pa as usize] = v;
+        } else if let Some(i) = Self::locked_index(pa) {
+            self.locked[i] = v;
         } else if pa & !3 == GX_FIFO {
             self.gx_fifo_bytes += 1;
         } else if (IO_BASE..IO_BASE + IO_SIZE).contains(&pa) {
@@ -130,6 +160,9 @@ impl Bus {
         let a = pa as usize;
         if a + 1 < RAM_SIZE {
             self.ram[a..a + 2].copy_from_slice(&v.to_be_bytes());
+        } else if Self::locked_index(pa).is_some() {
+            self.write8(pa, (v >> 8) as u8);
+            self.write8(pa.wrapping_add(1), v as u8);
         } else if pa & !3 == GX_FIFO {
             self.gx_fifo_bytes += 2;
         } else if (IO_BASE..IO_BASE + IO_SIZE).contains(&pa) {

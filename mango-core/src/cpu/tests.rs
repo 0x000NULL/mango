@@ -156,6 +156,48 @@ fn mul_div() {
 }
 
 #[test]
+fn divide_overflow_sets_ov_and_so() {
+    // PEM 12, divw/divwu: the quotient is undefined for x/0 and 80000000h/-1 (ours: the sign fill
+    // for divw, 0 for divwu; CLEAN-ROOM "Our choices"), but OE=1 must set OV and SO, a later
+    // non-overflowing OE=1 op clears OV and leaves SO, and Rc=1 copies SO into CR0.
+    let divwo_ = xo_form(5, 3, 4, true, 491, true);
+    let divwuo_ = xo_form(6, 3, 4, true, 459, true);
+    let divw = xo_form(7, 3, 4, false, 491, false);
+    let addo = xo_form(8, 9, 9, true, 266, false);
+    let mut m = machine(&[divw, divwo_, divwuo_, addo]);
+    m.cpu.gpr[3] = (-9i32) as u32;
+    m.cpu.gpr[4] = 0;
+    m.cpu.gpr[9] = 1;
+    m.steps(1);
+    // OE=0: no OV, no SO.
+    assert_eq!(m.cpu.gpr[7], u32::MAX);
+    assert_eq!(m.cpu.xer & 0xC000_0000, 0);
+    m.steps(1);
+    assert_eq!(m.cpu.gpr[5], u32::MAX);
+    assert_eq!(m.cpu.xer & 0xC000_0000, 0xC000_0000, "SO OV");
+    assert_eq!(m.cpu.cr_field(0) & 1, 1, "CR0[SO]");
+    m.steps(1);
+    assert_eq!(m.cpu.gpr[6], 0);
+    assert_eq!(m.cpu.xer & 0xC000_0000, 0xC000_0000);
+    m.steps(1);
+    assert_eq!(m.cpu.gpr[8], 2);
+    assert_eq!(m.cpu.xer & 0xC000_0000, 0x8000_0000, "OV cleared, SO sticky");
+
+    // 80000000h / -1 overflows divw only; divwu of the same bits is 0 rem 80000000h.
+    let mut m = machine(&[divwo_, divwuo_]);
+    m.cpu.gpr[3] = 0x8000_0000;
+    m.cpu.gpr[4] = u32::MAX;
+    m.steps(1);
+    assert_eq!(m.cpu.gpr[5], u32::MAX);
+    assert_eq!(m.cpu.xer & 0x4000_0000, 0x4000_0000);
+    m.cpu.xer = 0;
+    m.steps(1);
+    assert_eq!(m.cpu.gpr[6], 0);
+    assert_eq!(m.cpu.xer & 0xC000_0000, 0);
+    assert_eq!(m.cpu.cr_field(0), 0b0010, "EQ, no SO");
+}
+
+#[test]
 fn compare_and_branch() {
     // cmpwi cr0,r3,5 ; blt +8 ; li r4,1 ; li r5,2
     let blt = (16 << 26) | (12 << 21) | (0 << 16) | 8;

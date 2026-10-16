@@ -1,0 +1,827 @@
+//! The floating-point unit's PowerPC semantics on top of `softfloat`: the NaN rules (PEM 3.3.1.7),
+//! the FPSCR (PEM 2.1.4, 3.3.6), suppression of enabled invalid and zero-divide results, non-IEEE
+//! mode (Gekko manual tables 2-21, 2-22), the paired singles and the quantized loads and stores
+//! (Gekko manual 2.3.4.3.12 and chapter 12).
+//!
+//! Our choices where the manuals leave a value undefined (each in CLEAN-ROOM):
+//! - fctiw/fctiwz and mffs put FFF80000h in the high word of frD;
+//! - a single-precision or paired-single result with a NaN operand carries that NaN with its low
+//!   29 fraction bits cleared (PEM 3.3.4: single results have them zero);
+//! - in paired-single mode a double-precision instruction leaves ps1 alone; frsp copies ps0 to ps1
+//!   like the single-precision instructions;
+//! - fres/frsqrte/ps_res/ps_rsqrte: the correctly rounded value with its fraction truncated to 12
+//!   bits (within the manuals' 1/4096), FR and FI cleared;
+//! - a paired-single instruction whose either half raises an enabled invalid or zero-divide
+//!   exception writes neither half.
+
+use super::softfloat::{self as sf, Env, Flags, Fmt, Round};
+use super::{Cpu, Fault, Halt, interp::HID2_PSE, msr, program, vector};
+use crate::bus::Bus;
+
+/// FPSCR bits (PEM table 2-4), LSB numbering.
+pub mod fpscr {
+    pub const FX: u32 = 1 << 31;
+    pub const FEX: u32 = 1 << 30;
+    pub const VX: u32 = 1 << 29;
+    pub const OX: u32 = 1 << 28;
+    pub const UX: u32 = 1 << 27;
+    pub const ZX: u32 = 1 << 26;
+    pub const XX: u32 = 1 << 25;
+    pub const VX_ALL: u32 = 0x01F8_0700; // VXSNAN..VXVC, VXSOFT, VXSQRT, VXCVI
+    pub const FR: u32 = 1 << 18;
+    pub const FI: u32 = 1 << 17;
+    pub const FPRF: u32 = 0x1F << 12;
+    pub const FPCC: u32 = 0xF << 12;
+    pub const VE: u32 = 1 << 7;
+    pub const OE: u32 = 1 << 6;
+    pub const UE: u32 = 1 << 5;
+    pub const ZE: u32 = 1 << 4;
+    pub const XE: u32 = 1 << 3;
+    pub const NI: u32 = 1 << 2;
+    /// The exception bits whose 0 -> 1 transition sets FX.
+    pub const EXCEPTIONS: u32 = OX | UX | ZX | XX | VX_ALL;
+}
+
+use fpscr::*;
+
+/// The high word our conversions put above an integer result (CLEAN-ROOM).
+const INT_HIGH: u64 = 0xFFF8_0000 << 32;
+const QUIET: u64 = 0x0008_0000_0000_0000;
+const LOW29: u64 = (1 << 29) - 1;
+const ONE: u64 = 0x3FF0_0000_0000_0000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ar {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    /// a * c + b, then the variants' negations: (negate product-sum, subtract b).
+    Madd {
+        neg: bool,
+        sub: bool,
+    },
+}
+
+/// One slot's result before it is committed.
+#[derive(Clone, Copy)]
+struct Slot {
+    value: u64,
+    flags: Flags,
+}
+
+/// FPRF for a result (PEM table 2-5), classed in its format.
+fn fprf(d: u64, fmt: Fmt) -> u32 {
+    let sign = d >> 63 != 0;
+    let class = if sf::is_nan(d) {
+        0b10001
+    } else if sf::is_inf(d) {
+        if sign { 0b01001 } else { 0b00101 }
+    } else if sf::is_zero(d) {
+        if sign { 0b10010 } else { 0b00010 }
+    } else {
+        let e = ((d >> 52) & 0x7FF) as i32 - 1023;
+        let denormal = match fmt {
+            Fmt::Double => e == -1023,
+            Fmt::Single => e < -126,
+        };
+        match (denormal, sign) {
+            (true, true) => 0b11000,
+            (true, false) => 0b10100,
+            (false, true) => 0b01000,
+            (false, false) => 0b00100,
+        }
+    };
+    class << 12
+}
+
+/// Non-IEEE mode's operand and result flush: a denormal of the format becomes a zero of its sign.
+fn flush(d: u64, fmt: Fmt) -> u64 {
+    if sf::is_zero(d) || sf::is_nan(d) || sf::is_inf(d) {
+        return d;
+    }
+    let e = ((d >> 52) & 0x7FF) as i32 - 1023;
+    let tiny = match fmt {
+        Fmt::Double => e == -1023,
+        Fmt::Single => e < -126,
+    };
+    if tiny { d & (1 << 63) } else { d }
+}
+
+fn quiet(d: u64, fmt: Fmt) -> u64 {
+    let q = d | QUIET;
+    if fmt == Fmt::Single { q & !LOW29 } else { q }
+}
+
+impl Cpu {
+    fn env(&self) -> Env {
+        Env { round: Round::from_rn(self.fpscr), oe: self.fpscr & OE != 0, ue: self.fpscr & UE != 0 }
+    }
+
+    /// Recompute the summaries VX and FEX (PEM table 2-4).
+    fn fpscr_summaries(&mut self) {
+        let f = self.fpscr;
+        let vx = if f & VX_ALL != 0 { VX } else { 0 };
+        let f = (f & !(VX | FEX)) | vx;
+        let fex = (f & VX != 0 && f & VE != 0)
+            || (f & OX != 0 && f & OE != 0)
+            || (f & UX != 0 && f & UE != 0)
+            || (f & ZX != 0 && f & ZE != 0)
+            || (f & XX != 0 && f & XE != 0);
+        self.fpscr = f | if fex { FEX } else { 0 };
+    }
+
+    /// Set exception bits (sticky), and FX for any that went from 0 to 1.
+    fn fpscr_raise(&mut self, bits: u32) {
+        let new = bits & !self.fpscr & EXCEPTIONS;
+        self.fpscr |= bits;
+        if new != 0 {
+            self.fpscr |= FX;
+        }
+    }
+
+    fn flags_bits(flags: &Flags) -> u32 {
+        let mut b = flags.invalid;
+        if flags.overflow {
+            b |= OX;
+        }
+        if flags.underflow {
+            b |= UX;
+        }
+        if flags.zero_divide {
+            b |= ZX;
+        }
+        if flags.inexact {
+            b |= XX;
+        }
+        b
+    }
+
+    /// Whether these flags call for the result to be suppressed (enabled invalid or zero divide).
+    fn suppressed(&self, flags: &Flags) -> bool {
+        (flags.invalid != 0 && self.fpscr & VE != 0) || (flags.zero_divide && self.fpscr & ZE != 0)
+    }
+
+    /// Commit an arithmetic instruction's status: exceptions, FR/FI, FPRF (unless suppressed).
+    fn fp_commit(&mut self, flags: Flags, fprf_of: Option<u32>) {
+        self.fpscr_raise(Self::flags_bits(&flags));
+        self.fpscr &= !(FR | FI);
+        if flags.inexact {
+            self.fpscr |= FI;
+        }
+        if flags.incremented {
+            self.fpscr |= FR;
+        }
+        if let Some(c) = fprf_of {
+            self.fpscr = (self.fpscr & !FPRF) | c;
+        }
+        self.fpscr_summaries();
+    }
+
+    /// After any instruction that changes the FPSCR: an enabled exception summary with MSR[FE0] or
+    /// MSR[FE1] set takes a floating-point enabled program exception at this instruction (every
+    /// non-ignore mode treated as precise).
+    fn fp_check_enabled(&mut self, pc: u32) {
+        if self.fpscr & FEX != 0 && self.msr & (msr::FE0 | msr::FE1) != 0 {
+            self.exception(vector::PROGRAM, pc, program::FP);
+        }
+    }
+
+    fn fp_record(&mut self, op: u32) {
+        if op & 1 != 0 {
+            let v = self.fpscr >> 28;
+            self.set_cr_field(1, v);
+        }
+    }
+
+    /// One arithmetic operation on doubles, PowerPC NaN rules first.
+    fn arith(&self, op: Ar, a: u64, b: u64, c: u64, fmt: Fmt) -> Slot {
+        let ni = self.fpscr & NI != 0;
+        let (a, b, c) = if ni { (flush(a, fmt), flush(b, fmt), flush(c, fmt)) } else { (a, b, c) };
+        let mut flags = Flags::default();
+        // The operands this operation reads, in priority order: frA, frB, frC.
+        let (ua, ub, uc) = match op {
+            Ar::Add | Ar::Sub | Ar::Div => (true, true, false),
+            Ar::Mul => (true, false, true),
+            Ar::Madd { .. } => (true, true, true),
+        };
+        let ops = [(ua, a), (ub, b), (uc, c)];
+        if ops.iter().any(|&(u, x)| u && sf::is_snan(x)) {
+            flags.invalid |= sf::vx::SNAN;
+        }
+        if let Some(&(_, nan)) = ops.iter().find(|&&(u, x)| u && sf::is_nan(x)) {
+            if let Ar::Madd { .. } = op {
+                // inf * 0 is invalid even when frB is a NaN.
+                if !sf::is_nan(a) && !sf::is_nan(c) && ((sf::is_inf(a) && sf::is_zero(c)) || (sf::is_zero(a) && sf::is_inf(c))) {
+                    flags.invalid |= sf::vx::IMZ;
+                }
+            }
+            return Slot { value: quiet(nan, fmt), flags };
+        }
+        let env = self.env();
+        let (mut v, f) = match op {
+            Ar::Add => sf::add(a, b, false, fmt, env),
+            Ar::Sub => sf::add(a, b, true, fmt, env),
+            Ar::Mul => sf::mul(a, c, fmt, env),
+            Ar::Div => sf::div(a, b, fmt, env),
+            Ar::Madd { neg, sub } => {
+                let b = if sub { b ^ (1 << 63) } else { b };
+                let (v, f) = sf::mul_add(a, c, b, fmt, env);
+                // The negative forms negate the rounded result; a generated QNaN keeps sign 0.
+                (if neg && !sf::is_nan(v) { v ^ (1 << 63) } else { v }, f)
+            }
+        };
+        flags.invalid |= f.invalid;
+        flags = Flags { invalid: flags.invalid, ..f };
+        if ni {
+            v = flush(v, fmt);
+        }
+        Slot { value: v, flags }
+    }
+
+    fn frd(op: u32) -> usize {
+        ((op >> 21) & 31) as usize
+    }
+    fn fra(op: u32) -> usize {
+        ((op >> 16) & 31) as usize
+    }
+    fn frb(op: u32) -> usize {
+        ((op >> 11) & 31) as usize
+    }
+    fn frc(op: u32) -> usize {
+        ((op >> 6) & 31) as usize
+    }
+
+    fn pse(&self) -> bool {
+        self.hid2 & HID2_PSE != 0
+    }
+
+    /// A scalar arithmetic instruction (opcode 59 or 63) and its commit.
+    fn scalar_arith(&mut self, pc: u32, op: u32, ar: Ar, fmt: Fmt) {
+        let (a, b, c) = (self.ps0[Self::fra(op)], self.ps0[Self::frb(op)], self.ps0[Self::frc(op)]);
+        let s = self.arith(ar, a, b, c, fmt);
+        if self.suppressed(&s.flags) {
+            self.fp_commit(Flags { inexact: false, incremented: false, ..s.flags }, None);
+        } else {
+            let d = Self::frd(op);
+            self.ps0[d] = s.value;
+            if fmt == Fmt::Single && self.pse() {
+                self.ps1[d] = s.value;
+            }
+            self.fp_commit(s.flags, Some(fprf(s.value, fmt)));
+        }
+        self.fp_record(op);
+        self.fp_check_enabled(pc);
+    }
+
+    /// fres / frsqrte / ps_res / ps_rsqrte: the estimate (CLEAN-ROOM) with its special cases
+    /// (Gekko manual 12, fres and frsqrte).
+    fn estimate(&self, x: u64, rsqrt: bool, fmt: Fmt) -> Slot {
+        let mut flags = Flags::default();
+        let x = if self.fpscr & NI != 0 { flush(x, fmt) } else { x };
+        let sign = x >> 63 != 0;
+        if sf::is_nan(x) {
+            if sf::is_snan(x) {
+                flags.invalid = sf::vx::SNAN;
+            }
+            return Slot { value: quiet(x, fmt), flags };
+        }
+        if sf::is_zero(x) {
+            flags.zero_divide = true;
+            return Slot { value: (x & (1 << 63)) | 0x7FF0_0000_0000_0000, flags };
+        }
+        if rsqrt && sign {
+            flags.invalid = sf::vx::SQRT;
+            return Slot { value: sf::DEFAULT_NAN, flags };
+        }
+        if sf::is_inf(x) {
+            return Slot { value: x & (1 << 63), flags };
+        }
+        let exact = if rsqrt { (1.0 / f64::from_bits(x).sqrt()).to_bits() } else { sf::div(ONE, x, Fmt::Double, Env::nearest()).0 };
+        // Round into the format (overflow and underflow as an arithmetic result would), then
+        // keep 12 fraction bits.
+        let (r, f) = sf::round_value(exact, fmt, self.env());
+        flags.overflow = f.overflow;
+        flags.underflow = f.underflow;
+        let v = if sf::is_inf(r) || sf::is_zero(r) { r } else { r & !((1u64 << 40) - 1) };
+        Slot { value: v, flags }
+    }
+
+    /// FPSCR[FPCC] and a CR field from a compare (PEM 4.2.2.3, fcmpu/fcmpo; Gekko ps_cmp*).
+    fn fp_compare(&mut self, a: u64, b: u64, ordered: bool, crf: u32) {
+        let ni = self.fpscr & NI != 0;
+        let (a, b) = if ni { (flush(a, Fmt::Double), flush(b, Fmt::Double)) } else { (a, b) };
+        let c = if sf::is_nan(a) || sf::is_nan(b) {
+            0b0001
+        } else {
+            match sf::compare(a, b) {
+                core::cmp::Ordering::Less => 0b1000,
+                core::cmp::Ordering::Greater => 0b0100,
+                core::cmp::Ordering::Equal => 0b0010,
+            }
+        };
+        self.fpscr = (self.fpscr & !FPCC) | (c << 12);
+        self.set_cr_field(crf, c);
+        let snan = sf::is_snan(a) || sf::is_snan(b);
+        let mut bits = 0;
+        if snan {
+            bits |= sf::vx::SNAN;
+            if ordered && self.fpscr & VE == 0 {
+                bits |= sf::vx::VC;
+            }
+        } else if ordered && (sf::is_nan(a) || sf::is_nan(b)) {
+            bits |= sf::vx::VC;
+        }
+        self.fpscr_raise(bits);
+        self.fpscr_summaries();
+    }
+
+    /// fctiw / fctiwz.
+    fn convert_to_int(&mut self, pc: u32, op: u32, round: Round) {
+        let x = self.ps0[Self::frb(op)];
+        let x = if self.fpscr & NI != 0 { flush(x, Fmt::Double) } else { x };
+        let (v, flags) = if sf::is_nan(x) {
+            let mut f = Flags { invalid: sf::vx::CVI, ..Flags::default() };
+            if sf::is_snan(x) {
+                f.invalid |= sf::vx::SNAN;
+            }
+            (i32::MIN, f)
+        } else {
+            sf::to_i32(x, round)
+        };
+        if self.suppressed(&flags) {
+            self.fp_commit(Flags { inexact: false, incremented: false, ..flags }, None);
+        } else {
+            self.ps0[Self::frd(op)] = INT_HIGH | v as u32 as u64;
+            // FPRF is undefined after a conversion: left as it was.
+            self.fp_commit(flags, None);
+        }
+        self.fp_record(op);
+        self.fp_check_enabled(pc);
+    }
+
+    /// Opcode 63: double-precision arithmetic, moves, compares, conversions and the FPSCR.
+    pub(super) fn op63(&mut self, pc: u32, op: u32) -> Result<(), Halt> {
+        if self.msr & msr::FP == 0 {
+            self.exception(vector::FP_UNAVAILABLE, pc, 0);
+            return Ok(());
+        }
+        let a_form = (op >> 1) & 0x1F;
+        match a_form {
+            22 => {
+                // fsqrt: optional, not on the Gekko (Gekko manual 2.3.1.2)
+                self.exception(vector::PROGRAM, pc, program::ILLEGAL);
+                return Ok(());
+            }
+            18 => return Ok(self.scalar_arith(pc, op, Ar::Div, Fmt::Double)),
+            20 => return Ok(self.scalar_arith(pc, op, Ar::Sub, Fmt::Double)),
+            21 => return Ok(self.scalar_arith(pc, op, Ar::Add, Fmt::Double)),
+            25 => return Ok(self.scalar_arith(pc, op, Ar::Mul, Fmt::Double)),
+            28 => return Ok(self.scalar_arith(pc, op, Ar::Madd { neg: false, sub: true }, Fmt::Double)),
+            29 => return Ok(self.scalar_arith(pc, op, Ar::Madd { neg: false, sub: false }, Fmt::Double)),
+            30 => return Ok(self.scalar_arith(pc, op, Ar::Madd { neg: true, sub: true }, Fmt::Double)),
+            31 => return Ok(self.scalar_arith(pc, op, Ar::Madd { neg: true, sub: false }, Fmt::Double)),
+            23 => {
+                // fsel: frA >= 0 (not NaN; -0 = +0) picks frC, else frB. No status.
+                let a = self.ps0[Self::fra(op)];
+                let pick = !sf::is_nan(a) && (sf::is_zero(a) || a >> 63 == 0);
+                self.ps0[Self::frd(op)] = if pick { self.ps0[Self::frc(op)] } else { self.ps0[Self::frb(op)] };
+                self.fp_record(op);
+                return Ok(());
+            }
+            26 => {
+                // frsqrte
+                let s = self.estimate(self.ps0[Self::frb(op)], true, Fmt::Double);
+                self.commit_estimate(pc, op, s, Fmt::Double, false);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let xo = (op >> 1) & 0x3FF;
+        let (d, b) = (Self::frd(op), self.ps0[Self::frb(op)]);
+        match xo {
+            0 => self.fp_compare(self.ps0[Self::fra(op)], b, false, (op >> 23) & 7),
+            32 => self.fp_compare(self.ps0[Self::fra(op)], b, true, (op >> 23) & 7),
+            12 => {
+                // frsp: frB NaN keeps its high bits (PEM 3.3.1.7: frB[0-34] || 29 zeros)
+                let (v, flags) = if sf::is_nan(b) {
+                    let f = Flags { invalid: if sf::is_snan(b) { sf::vx::SNAN } else { 0 }, ..Flags::default() };
+                    (quiet(b, Fmt::Single), f)
+                } else {
+                    let b = if self.fpscr & NI != 0 { flush(b, Fmt::Double) } else { b };
+                    let (v, f) = sf::round_value(b, Fmt::Single, self.env());
+                    (if self.fpscr & NI != 0 { flush(v, Fmt::Single) } else { v }, f)
+                };
+                if self.suppressed(&flags) {
+                    self.fp_commit(Flags::default(), None);
+                    self.fpscr_raise(flags.invalid);
+                    self.fpscr_summaries();
+                } else {
+                    self.ps0[d] = v;
+                    if self.pse() {
+                        self.ps1[d] = v;
+                    }
+                    self.fp_commit(flags, Some(fprf(v, Fmt::Single)));
+                }
+                self.fp_record(op);
+                self.fp_check_enabled(pc);
+            }
+            14 => self.convert_to_int(pc, op, Round::from_rn(self.fpscr)),
+            15 => self.convert_to_int(pc, op, Round::Zero),
+            40 => {
+                self.ps0[d] = b ^ (1 << 63);
+                self.fp_record(op);
+            }
+            72 => {
+                self.ps0[d] = b;
+                self.fp_record(op);
+            }
+            136 => {
+                self.ps0[d] = b | (1 << 63);
+                self.fp_record(op);
+            }
+            264 => {
+                self.ps0[d] = b & !(1 << 63);
+                self.fp_record(op);
+            }
+            583 => {
+                // mffs
+                self.ps0[d] = INT_HIGH | self.fpscr as u64;
+                self.fp_record(op);
+            }
+            64 => {
+                // mcrfs: copy a field to the CR, clearing its exception bits
+                let src = (op >> 18) & 7;
+                let shift = 28 - 4 * src;
+                let v = (self.fpscr >> shift) & 0xF;
+                self.set_cr_field((op >> 23) & 7, v);
+                let clear = (0xF << shift) & (FX | OX | UX | ZX | XX | VX_ALL);
+                self.fpscr &= !clear;
+                self.fpscr_summaries();
+            }
+            38 | 70 => {
+                // mtfsb1 / mtfsb0 (bits 1 and 2, FEX and VX, follow the summaries)
+                let bit = 0x8000_0000 >> ((op >> 21) & 31);
+                if xo == 38 {
+                    if bit & !(FEX | VX) != 0 {
+                        self.fpscr_raise(bit);
+                    }
+                } else {
+                    self.fpscr &= !(bit & !(FEX | VX));
+                }
+                self.fpscr_summaries();
+                self.fp_record(op);
+                self.fp_check_enabled(pc);
+            }
+            134 => {
+                // mtfsfi
+                let field = (op >> 23) & 7;
+                let imm = (op >> 12) & 0xF;
+                let shift = 28 - 4 * field;
+                let mut mask = 0xF << shift;
+                if field == 0 {
+                    mask &= !(FEX | VX);
+                }
+                self.fpscr = (self.fpscr & !mask) | ((imm << shift) & mask);
+                self.fpscr_summaries();
+                self.fp_record(op);
+                self.fp_check_enabled(pc);
+            }
+            711 => {
+                // mtfsf
+                let fm = (op >> 17) & 0xFF;
+                let mut mask = 0u32;
+                for i in 0..8 {
+                    if fm & (0x80 >> i) != 0 {
+                        mask |= 0xF000_0000 >> (4 * i);
+                    }
+                }
+                mask &= !(FEX | VX);
+                self.fpscr = (self.fpscr & !mask) | (b as u32 & mask);
+                self.fpscr_summaries();
+                self.fp_record(op);
+                self.fp_check_enabled(pc);
+            }
+            _ => return Err(Halt::Unimplemented { pc, op }),
+        }
+        Ok(())
+    }
+
+    fn commit_estimate(&mut self, pc: u32, op: u32, s: Slot, fmt: Fmt, both: bool) {
+        // FR and FI are undefined after an estimate: cleared.
+        let flags = Flags { inexact: false, incremented: false, ..s.flags };
+        if self.suppressed(&flags) {
+            self.fp_commit(flags, None);
+        } else {
+            let d = Self::frd(op);
+            self.ps0[d] = s.value;
+            if both || (fmt == Fmt::Single && self.pse()) {
+                self.ps1[d] = s.value;
+            }
+            self.fp_commit(flags, Some(fprf(s.value, fmt)));
+        }
+        self.fp_record(op);
+        self.fp_check_enabled(pc);
+    }
+
+    /// Opcode 59: single-precision arithmetic.
+    pub(super) fn op59(&mut self, pc: u32, op: u32) -> Result<(), Halt> {
+        if self.msr & msr::FP == 0 {
+            self.exception(vector::FP_UNAVAILABLE, pc, 0);
+            return Ok(());
+        }
+        let ar = match (op >> 1) & 0x1F {
+            18 => Ar::Div,
+            20 => Ar::Sub,
+            21 => Ar::Add,
+            25 => Ar::Mul,
+            28 => Ar::Madd { neg: false, sub: true },
+            29 => Ar::Madd { neg: false, sub: false },
+            30 => Ar::Madd { neg: true, sub: true },
+            31 => Ar::Madd { neg: true, sub: false },
+            22 => {
+                // fsqrts: optional, not on the Gekko (Gekko manual 2.3.1.2)
+                self.exception(vector::PROGRAM, pc, program::ILLEGAL);
+                return Ok(());
+            }
+            24 => {
+                let s = self.estimate(self.ps0[Self::frb(op)], false, Fmt::Single);
+                self.commit_estimate(pc, op, s, Fmt::Single, false);
+                return Ok(());
+            }
+            _ => return Err(Halt::Unimplemented { pc, op }),
+        };
+        self.scalar_arith(pc, op, ar, Fmt::Single);
+        Ok(())
+    }
+
+    /// Commit a paired-single arithmetic instruction: either half's exceptions, FR/FI from either,
+    /// FPRF from ps0 (Gekko manual 2.1.1, ps_add).
+    fn ps_commit(&mut self, pc: u32, op: u32, s0: Slot, s1: Slot) {
+        let both = Flags {
+            inexact: s0.flags.inexact || s1.flags.inexact,
+            incremented: s0.flags.incremented || s1.flags.incremented,
+            overflow: s0.flags.overflow || s1.flags.overflow,
+            underflow: s0.flags.underflow || s1.flags.underflow,
+            zero_divide: s0.flags.zero_divide || s1.flags.zero_divide,
+            invalid: s0.flags.invalid | s1.flags.invalid,
+        };
+        if self.suppressed(&s0.flags) || self.suppressed(&s1.flags) {
+            self.fp_commit(Flags { inexact: false, incremented: false, ..both }, None);
+        } else {
+            let d = Self::frd(op);
+            self.ps0[d] = s0.value;
+            self.ps1[d] = s1.value;
+            self.fp_commit(both, Some(fprf(s0.value, Fmt::Single)));
+        }
+        self.fp_record(op);
+        self.fp_check_enabled(pc);
+    }
+
+    /// Opcode 4: the paired singles, psq_lx/psq_stx and dcbz_l (Gekko manual chapter 12).
+    pub(super) fn op4(&mut self, bus: &mut Bus, pc: u32, op: u32) -> Result<(), Halt> {
+        let xo10 = (op >> 1) & 0x3FF;
+        if xo10 == 1014 {
+            return self.dcbz_l(bus, pc, op);
+        }
+        if !self.pse() {
+            self.exception(vector::PROGRAM, pc, program::ILLEGAL);
+            return Ok(());
+        }
+        if self.msr & msr::FP == 0 {
+            self.exception(vector::FP_UNAVAILABLE, pc, 0);
+            return Ok(());
+        }
+        // psq_lx / psq_stx / psq_lux / psq_stux: 6-bit extended opcodes.
+        match (op >> 1) & 0x3F {
+            6 | 7 | 38 | 39 => {
+                let xo = (op >> 1) & 0x3F;
+                let (a, b) = (((op >> 16) & 31) as usize, ((op >> 11) & 31) as usize);
+                let update = xo >= 38;
+                if update && a == 0 {
+                    self.exception(vector::PROGRAM, pc, program::ILLEGAL);
+                    return Ok(());
+                }
+                let base = if a == 0 { 0 } else { self.gpr[a] };
+                let ea = base.wrapping_add(self.gpr[b]);
+                let w = (op >> 10) & 1 != 0;
+                let i = ((op >> 7) & 7) as usize;
+                let r =
+                    if xo & 1 == 0 { self.psq_load(bus, Self::frd(op), ea, w, i) } else { self.psq_store(bus, Self::frd(op), ea, w, i) };
+                if r.is_ok() && update {
+                    self.gpr[a] = ea;
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        let (a, b, c) = (Self::fra(op), Self::frb(op), Self::frc(op));
+        let (a0, a1, b0, b1, c0, c1) = (self.ps0[a], self.ps1[a], self.ps0[b], self.ps1[b], self.ps0[c], self.ps1[c]);
+        let s = Fmt::Single;
+        let pair = |cpu: &mut Cpu, ar: Ar, x0: (u64, u64, u64), x1: (u64, u64, u64)| {
+            let s0 = cpu.arith(ar, x0.0, x0.1, x0.2, s);
+            let s1 = cpu.arith(ar, x1.0, x1.1, x1.2, s);
+            cpu.ps_commit(pc, op, s0, s1);
+        };
+        match (op >> 1) & 0x1F {
+            10 | 11 => {
+                // ps_sum0 / ps_sum1: one add, the other half moved
+                let sum = self.arith(Ar::Add, a0, b1, 0, s);
+                let moved = Slot { value: if (op >> 1) & 1 == 0 { c1 } else { c0 }, flags: Flags::default() };
+                if (op >> 1) & 0x1F == 10 {
+                    self.ps_commit(pc, op, sum, moved);
+                } else {
+                    // ps_sum1: FPRF still comes from ps0 (the moved frC(ps0))
+                    self.ps_commit(pc, op, moved, sum);
+                }
+                return Ok(());
+            }
+            12 => pair(self, Ar::Mul, (a0, 0, c0), (a1, 0, c0)),
+            13 => pair(self, Ar::Mul, (a0, 0, c1), (a1, 0, c1)),
+            14 => pair(self, Ar::Madd { neg: false, sub: false }, (a0, b0, c0), (a1, b1, c0)),
+            15 => pair(self, Ar::Madd { neg: false, sub: false }, (a0, b0, c1), (a1, b1, c1)),
+            18 => pair(self, Ar::Div, (a0, b0, 0), (a1, b1, 0)),
+            20 => pair(self, Ar::Sub, (a0, b0, 0), (a1, b1, 0)),
+            21 => pair(self, Ar::Add, (a0, b0, 0), (a1, b1, 0)),
+            25 => pair(self, Ar::Mul, (a0, 0, c0), (a1, 0, c1)),
+            28 => pair(self, Ar::Madd { neg: false, sub: true }, (a0, b0, c0), (a1, b1, c1)),
+            29 => pair(self, Ar::Madd { neg: false, sub: false }, (a0, b0, c0), (a1, b1, c1)),
+            30 => pair(self, Ar::Madd { neg: true, sub: true }, (a0, b0, c0), (a1, b1, c1)),
+            31 => pair(self, Ar::Madd { neg: true, sub: false }, (a0, b0, c0), (a1, b1, c1)),
+            23 => {
+                // ps_sel
+                let sel = |x: u64, yc: u64, yb: u64| if !sf::is_nan(x) && (sf::is_zero(x) || x >> 63 == 0) { yc } else { yb };
+                let d = Self::frd(op);
+                self.ps0[d] = sel(a0, c0, b0);
+                self.ps1[d] = sel(a1, c1, b1);
+                self.fp_record(op);
+            }
+            24 | 26 => {
+                let rs = (op >> 1) & 0x1F == 26;
+                let s0 = self.estimate(b0, rs, s);
+                let s1 = self.estimate(b1, rs, s);
+                let clean = |x: Slot| Slot { flags: Flags { inexact: false, incremented: false, ..x.flags }, ..x };
+                self.ps_commit(pc, op, clean(s0), clean(s1));
+            }
+            _ => return self.op4_x(pc, op),
+        }
+        Ok(())
+    }
+
+    /// Opcode 4's X-form moves and compares.
+    fn op4_x(&mut self, pc: u32, op: u32) -> Result<(), Halt> {
+        let (d, a, b) = (Self::frd(op), Self::fra(op), Self::frb(op));
+        let crf = (op >> 23) & 7;
+        match (op >> 1) & 0x3FF {
+            0 => self.fp_compare(self.ps0[a], self.ps0[b], false, crf),
+            32 => self.fp_compare(self.ps0[a], self.ps0[b], true, crf),
+            64 => self.fp_compare(self.ps1[a], self.ps1[b], false, crf),
+            96 => self.fp_compare(self.ps1[a], self.ps1[b], true, crf),
+            40 => self.ps_move(op, d, self.ps0[b] ^ (1 << 63), self.ps1[b] ^ (1 << 63)),
+            72 => self.ps_move(op, d, self.ps0[b], self.ps1[b]),
+            136 => self.ps_move(op, d, self.ps0[b] | (1 << 63), self.ps1[b] | (1 << 63)),
+            264 => self.ps_move(op, d, self.ps0[b] & !(1 << 63), self.ps1[b] & !(1 << 63)),
+            528 => self.ps_move(op, d, self.ps0[a], self.ps0[b]),
+            560 => self.ps_move(op, d, self.ps0[a], self.ps1[b]),
+            592 => self.ps_move(op, d, self.ps1[a], self.ps0[b]),
+            624 => self.ps_move(op, d, self.ps1[a], self.ps1[b]),
+            _ => return Err(Halt::Unimplemented { pc, op }),
+        }
+        Ok(())
+    }
+
+    fn ps_move(&mut self, op: u32, d: usize, v0: u64, v1: u64) {
+        self.ps0[d] = v0;
+        self.ps1[d] = v1;
+        self.fp_record(op);
+    }
+
+    /// psq_l / psq_lu (opcodes 56, 57).
+    pub(super) fn psq_d(&mut self, bus: &mut Bus, pc: u32, op: u32, load: bool, update: bool) {
+        let lsqe = self.hid2 & 0x8000_0000 != 0;
+        if !self.pse() || !lsqe {
+            self.exception(vector::PROGRAM, pc, program::ILLEGAL);
+            return;
+        }
+        if self.msr & msr::FP == 0 {
+            self.exception(vector::FP_UNAVAILABLE, pc, 0);
+            return;
+        }
+        let a = ((op >> 16) & 31) as usize;
+        if update && a == 0 {
+            self.exception(vector::PROGRAM, pc, program::ILLEGAL);
+            return;
+        }
+        let d12 = ((op & 0xFFF) << 20) as i32 >> 20;
+        let base = if a == 0 { 0 } else { self.gpr[a] };
+        let ea = base.wrapping_add(d12 as u32);
+        let w = (op >> 15) & 1 != 0;
+        let i = ((op >> 12) & 7) as usize;
+        let r = if load { self.psq_load(bus, Self::frd(op), ea, w, i) } else { self.psq_store(bus, Self::frd(op), ea, w, i) };
+        if r.is_ok() && update {
+            self.gpr[a] = ea;
+        }
+    }
+
+    /// The GQR's load or store type and scale (Gekko manual table 2-16).
+    fn gqr_field(&self, i: usize, load: bool) -> (u32, i32) {
+        let g = self.gqr[i];
+        let (ty, scale) = if load { ((g >> 16) & 7, (g >> 24) & 0x3F) } else { (g & 7, (g >> 8) & 0x3F) };
+        (ty, ((scale << 26) as i32) >> 26)
+    }
+
+    fn psq_load(&mut self, bus: &mut Bus, d: usize, ea: u32, w: bool, i: usize) -> Result<(), Fault> {
+        let (ty, scale) = self.gqr_field(i, true);
+        let size = match ty {
+            4 | 6 => 1,
+            5 | 7 => 2,
+            _ => 4,
+        };
+        let mut read = |cpu: &mut Cpu, addr: u32| -> Result<u64, Fault> {
+            Ok(match ty {
+                4 => dequantize(cpu.read8(bus, addr)? as i64, scale),
+                6 => dequantize(cpu.read8(bus, addr)? as i8 as i64, scale),
+                5 => dequantize(cpu.read16(bus, addr)? as i64, scale),
+                7 => dequantize(cpu.read16(bus, addr)? as i16 as i64, scale),
+                // Type 0 (and the reserved 1-3): the single passes unchanged (Gekko manual
+                // 2.3.4.3.12).
+                _ => sf_single(cpu.read32(bus, addr)?),
+            })
+        };
+        let v0 = read(self, ea)?;
+        let v1 = if w { ONE } else { read(self, ea.wrapping_add(size))? };
+        self.ps0[d] = v0;
+        self.ps1[d] = v1;
+        Ok(())
+    }
+
+    fn psq_store(&mut self, bus: &mut Bus, s: usize, ea: u32, w: bool, i: usize) -> Result<(), Fault> {
+        let (ty, scale) = self.gqr_field(i, false);
+        let (v0, v1) = (self.ps0[s], self.ps1[s]);
+        let size = match ty {
+            4 | 6 => 1,
+            5 | 7 => 2,
+            _ => 4,
+        };
+        let mut write = |cpu: &mut Cpu, addr: u32, v: u64| -> Result<(), Fault> {
+            match ty {
+                4 => cpu.write8(bus, addr, quantize(v, scale, 0, 255) as u8),
+                6 => cpu.write8(bus, addr, quantize(v, scale, -128, 127) as u8),
+                5 => cpu.write16(bus, addr, quantize(v, scale, 0, 65535) as u16),
+                7 => cpu.write16(bus, addr, quantize(v, scale, -32768, 32767) as u16),
+                _ => cpu.write32(bus, addr, super::double_to_single(v)),
+            }
+        };
+        write(self, ea, v0)?;
+        if !w {
+            write(self, ea.wrapping_add(size), v1)?;
+        }
+        Ok(())
+    }
+
+    /// dcbz_l: allocate a zeroed line in the locked cache (Gekko manual 12, dcbz_l); illegal unless
+    /// HID2[LCE].
+    fn dcbz_l(&mut self, bus: &mut Bus, pc: u32, op: u32) -> Result<(), Halt> {
+        if self.hid2 & 0x1000_0000 == 0 {
+            self.exception(vector::PROGRAM, pc, program::ILLEGAL);
+            return Ok(());
+        }
+        let (a, b) = (((op >> 16) & 31) as usize, ((op >> 11) & 31) as usize);
+        let base = if a == 0 { 0 } else { self.gpr[a] };
+        let ea = base.wrapping_add(self.gpr[b]) & !31;
+        if let Ok(pa) = self.translate_data(ea, true) {
+            bus.locked_cache_zero(pa);
+        }
+        Ok(())
+    }
+}
+
+/// A loaded single word in the FPR's double form.
+fn sf_single(w: u32) -> u64 {
+    super::single_to_double(w)
+}
+
+/// I * 2^-S as a double (exact: at most 16 significant bits scaled by a power of two).
+fn dequantize(i: i64, scale: i32) -> u64 {
+    (i as f64 * f64::powi(2.0, -scale)).to_bits()
+}
+
+/// ROUND(F * 2^S) toward zero, clamped; NaN and +inf give the positive limit, -inf the negative
+/// (Gekko manual 2.3.4.3.12).
+fn quantize(v: u64, scale: i32, lo: i64, hi: i64) -> i64 {
+    if sf::is_nan(v) {
+        return hi;
+    }
+    let f = f64::from_bits(v) * f64::powi(2.0, scale);
+    if f.is_infinite() {
+        return if f > 0.0 { hi } else { lo };
+    }
+    let t = f.trunc();
+    if t > hi as f64 {
+        hi
+    } else if t < lo as f64 {
+        lo
+    } else {
+        t as i64
+    }
+}
