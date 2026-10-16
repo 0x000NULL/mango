@@ -3,7 +3,7 @@
 /traces/
 .env
 __pycache__/
-# Discs, cards and saves are never committed (MANGOSTEEN_TESTS_DIR, MANGOSTEEN_ROMS)
+# Discs, cards and saves are never committed (MANGO_TESTS_DIR, MANGO_ROMS)
 *.iso
 *.gcm
 *.ciso
