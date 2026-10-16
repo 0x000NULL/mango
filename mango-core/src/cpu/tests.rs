@@ -303,6 +303,7 @@ fn unmapped_data_access_is_a_dsi() {
     m.cpu.gpr[3] = 0x4000_0000;
     m.steps(1);
     assert_eq!(m.cpu.pc, vector::DSI);
+    assert_eq!(m.cpu.srr0, ORG, "SRR0 = the faulting instruction");
     assert_eq!(m.cpu.dar, 0x4000_0000);
     assert_eq!(m.cpu.gpr[4], 0);
 }
@@ -370,7 +371,7 @@ fn page_fault_and_protection_dsi() {
     let mut m = paged(&[d_form(36, 5, 3, 0)], VSID);
     m.cpu.gpr[3] = 0x0000_9000;
     m.steps(1);
-    assert_eq!(m.cpu.pc, vector::DSI);
+    assert_eq!((m.cpu.pc, m.cpu.srr0), (vector::DSI, ORG));
     assert_eq!((m.cpu.dar, m.cpu.dsisr), (0x0000_9000, 0x4200_0000));
 
     // Key 1 (user state, Kp = 1) with PP = 01: loads allowed, stores a protection DSI
@@ -386,7 +387,7 @@ fn page_fault_and_protection_dsi() {
     m.steps(1);
     assert_eq!(m.cpu.gpr[5], 5);
     m.steps(1);
-    assert_eq!(m.cpu.pc, vector::DSI);
+    assert_eq!((m.cpu.pc, m.cpu.srr0), (vector::DSI, ORG + 4));
     assert_eq!(m.cpu.dsisr, 0x0A00_0000);
     assert_eq!(m.bus.ram_read32(pte + 4) & 0x180, 0x100, "R set, C clear");
 
@@ -415,6 +416,7 @@ fn bat_protection() {
     m.cpu.gpr[3] = 0x8010_0000;
     m.steps(2);
     assert_eq!((m.cpu.pc, m.cpu.dsisr, m.cpu.dar), (vector::DSI, 0x0A00_0000, 0x8010_0000));
+    assert_eq!(m.cpu.srr0, ORG + 4);
 }
 
 #[test]

@@ -470,7 +470,9 @@ impl Cpu {
                     Miss::DirectStore => DSISR_DIRECT_STORE,
                 };
                 self.dsisr = cause | if write { DSISR_STORE } else { 0 };
-                let pc = self.pc;
+                // SRR0 is the faulting instruction (PEM 6.4.3); data accesses happen only
+                // in loads, stores and cache ops, after step() has moved pc past them.
+                let pc = self.pc.wrapping_sub(4);
                 self.exception(vector::DSI, pc, 0);
                 Err(Fault)
             }

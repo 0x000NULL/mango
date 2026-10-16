@@ -9,6 +9,8 @@ pinned only after a contact sheet is reviewed.
 |---|---|---|---|
 | hello | hello.iso (HLE boot + our apploader), hello.dol | Reaches its main loop; the heartbeat counts one per field; the same picture both ways | `mango-test/tests/boot.rs` (M0) |
 
+| cputest | cputest.iso, cputest.dol | PASS: integer (libgcc 64-bit division, carries, strings, reservations, XER), FP (rounding modes, fused multiply-add, FPSCR, NaN priority, conversions, fres), paired singles and GQR quantization (clamping), exceptions (sc, trap, FP enabled, alignment, decrementer through its own handlers), the MMU (its own hashed page table, R/C, DSI on a miss and on PP = 11) | `mango-test/tests/cputest.rs` (M1) |
+
 The hello picture (paper, eight bars in the house colours, an ink rule, a seed-red square walking
 across) is not pinned yet: its golden goes with M2's contact sheet, and its FNV-1a 64 app golden
 with M7.
