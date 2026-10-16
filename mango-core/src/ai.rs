@@ -36,9 +36,11 @@ impl Ai {
         Ai { next_match: u64::MAX, ..Self::default() }
     }
 
-    /// The streaming sample rate: AFR 0 = 48 kHz, 1 = 32 kHz (YAGCD 5.10).
+    /// AISCNT counts stereo samples *output* (YAGCD 5.10), and the output is always 48 kHz: AFR
+    /// only sets the streaming input's rate, which the SRC converts to 48 kHz. Melee's AI
+    /// calibration confirms it: an interval of one 32 kHz sample makes it retry forever.
     fn rate(&self) -> u64 {
-        if self.cr & cr::AFR != 0 { 32_000 } else { 48_000 }
+        48_000
     }
 
     /// AISCNT at `now`.
@@ -134,8 +136,8 @@ mod tests {
         // Stopped: the counter holds.
         ai.write32(0x00, cr::AIINTMSK, 10_125 * 500);
         assert_eq!(ai.counter(10_125 * 900), 500);
-        // 32 kHz.
+        // AFR (a 32 kHz stream) leaves the output, and so the counter, at 48 kHz.
         ai.write32(0x00, cr::PSTAT | cr::AFR | cr::SCRESET, 0);
-        assert_eq!(ai.counter(15_187 * 2 + 1), 2);
+        assert_eq!(ai.counter(10_125 * 3), 3);
     }
 }

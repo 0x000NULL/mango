@@ -53,6 +53,30 @@ pub struct Dsp {
     pub mail_log: Vec<u32>,
     /// Reset, waiting to run.
     greeting_pending: bool,
+    /// A boot-task command whose value is the next mail.
+    boot_cmd: Option<u32>,
+    /// The task the CPU booted last.
+    pub task: Task,
+}
+
+/// A DSP task as the boot mails describe it.
+#[derive(Clone, Debug, Default)]
+pub struct Task {
+    pub iram_mmem: u32,
+    pub iram_addr: u32,
+    pub iram_len: u32,
+    pub dram_mmem: u32,
+    pub init_vector: u32,
+    /// FNV-1a 64 of the IRAM image (identifies the microcode).
+    pub ucode_hash: Option<u64>,
+    pub started: u32,
+}
+
+/// The mail a started task sends (see `hle_receive`).
+pub const TASK_INIT_MAIL: u32 = 0xDCD1_0000;
+
+fn fnv1a64(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01B3))
 }
 
 impl Default for Dsp {
@@ -77,6 +101,8 @@ impl Dsp {
             ai_block_start: 0,
             mail_log: Vec::new(),
             greeting_pending: false,
+            boot_cmd: None,
+            task: Task::default(),
         }
     }
 
@@ -144,7 +170,7 @@ impl Dsp {
                 let mail = self.to_dsp;
                 self.to_dsp &= !0x8000_0000;
                 self.mail_log.push(mail);
-                self.hle_receive(mail);
+                self.hle_receive(mail, ram);
             }
             0x0A => {
                 let status = self.csr & csr::STATUS & !v;
@@ -246,7 +272,35 @@ impl Dsp {
         self.send(RESET_MAIL);
     }
 
-    fn hle_receive(&mut self, _mail: u32) {}
+    /// Mail to the DSP. The boot-task mails (YAGCD 5.6.2.4) arrive as command/value pairs:
+    /// 80F3A001h main-memory IRAM image, 80F3C002h IRAM address, 80F3A002h length, 80F3B002h
+    /// DRAM image, 80F3D001h the init vector, which starts the task. A started task greets the
+    /// CPU with DCD10000h and DSPINT: the value Melee's DSP interrupt handler compares against
+    /// to call the task's init callback. The microcode is hashed (FNV-1a
+    /// 64 of the IRAM image) for the microcode HLE at M5.
+    fn hle_receive(&mut self, mail: u32, ram: &[u8]) {
+        if let Some(cmd) = self.boot_cmd.take() {
+            match cmd {
+                0x80F3_A001 => self.task.iram_mmem = mail,
+                0x80F3_C002 => self.task.iram_addr = mail,
+                0x80F3_A002 => self.task.iram_len = mail,
+                0x80F3_B002 => self.task.dram_mmem = mail,
+                0x80F3_D001 => {
+                    self.task.init_vector = mail;
+                    let (at, len) = ((self.task.iram_mmem & 0x01FF_FFFF) as usize, self.task.iram_len as usize);
+                    self.task.ucode_hash = ram.get(at..at + len).map(fnv1a64);
+                    self.task.started += 1;
+                    self.send(TASK_INIT_MAIL);
+                    self.interrupt_cpu();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if mail >> 16 == 0x80F3 {
+            self.boot_cmd = Some(mail);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -291,6 +345,27 @@ mod tests {
         w(&mut d, &mut ram, 0x28, 0x8000);
         w(&mut d, &mut ram, 0x2A, 0x20);
         assert!(ram[0x100..0x120].iter().all(|&b| b == 0xAB));
+    }
+
+    #[test]
+    fn boot_task_starts_and_greets() {
+        let mut d = Dsp::new();
+        let mut ram = vec![0u8; 0x200];
+        ram[0x100..0x110].fill(0x5A);
+        let mut mail = |d: &mut Dsp, ram: &mut Vec<u8>, m: u32| {
+            d.write16(0x00, (m >> 16) as u16, ram, 0);
+            d.write16(0x02, m as u16, ram, 0);
+        };
+        for m in [0x80F3_A001, 0x8000_0100, 0x80F3_C002, 0, 0x80F3_A002, 0x10, 0x80F3_B002, 0] {
+            mail(&mut d, &mut ram, m);
+        }
+        assert_eq!(d.task.started, 0);
+        mail(&mut d, &mut ram, 0x80F3_D001);
+        mail(&mut d, &mut ram, 0x10);
+        assert_eq!(d.task.started, 1);
+        assert_eq!(d.task.ucode_hash, Some(fnv1a64(&[0x5A; 16])));
+        assert_eq!((d.read16(0x04, 0), d.read16(0x06, 0)), (0xDCD1, 0x0000));
+        assert_ne!(d.csr & csr::DSPINT, 0);
     }
 
     #[test]
