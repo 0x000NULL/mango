@@ -102,6 +102,23 @@ impl Bus {
         }
     }
 
+    /// One 32-byte line of a locked-cache DMA (Gekko manual 9.3.1): from memory at `mem` into the
+    /// locked cache at `lc` (`load`), or back. `false` if `lc` misses the locked cache.
+    pub fn locked_dma_line(&mut self, mem: u32, lc: u32, load: bool) -> bool {
+        let Some(i) = Self::locked_index(lc & !31) else {
+            return false;
+        };
+        for k in 0..32 {
+            if load {
+                self.locked[i + k] = self.read8(mem + k as u32);
+            } else {
+                let v = self.locked[i + k];
+                self.write8(mem + k as u32, v);
+            }
+        }
+        true
+    }
+
     // ---- sized accesses -------------------------------------------------------------------------
 
     pub fn read8(&mut self, pa: u32) -> u8 {

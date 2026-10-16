@@ -440,6 +440,52 @@ fn instruction_fetch_through_the_page_table() {
 }
 
 #[test]
+fn locked_cache_dma() {
+    // Gekko manual 9.3.1: mtspr DMAU, DMAL (T = 1) moves cache lines between memory and the
+    // locked cache; LD = 1 loads. Two lines in (len 2), then the same two lines out elsewhere.
+    use crate::bus::LOCKED_BASE;
+    use crate::cpu::interp::{HID2_DCMERR, HID2_LCE};
+    let prog = [mtspr(922, 3), mtspr(923, 4), mtspr(922, 5), mtspr(923, 6), mtspr(923, 7)];
+    let mut m = machine(&prog);
+    m.cpu.hid2 = HID2_LCE;
+    for i in 0..64u32 {
+        m.bus.ram[0x1000 + i as usize] = i as u8 ^ 0x5A;
+    }
+    m.cpu.gpr[3] = 0x0000_1000;
+    m.cpu.gpr[4] = (LOCKED_BASE + 0x40) | (1 << 4) | (2 << 2) | 2;
+    m.cpu.gpr[5] = 0x0000_2000;
+    m.cpu.gpr[6] = (LOCKED_BASE + 0x40) | (2 << 2) | 2;
+    // A store from outside the locked cache: a look-up miss, nothing moves.
+    m.cpu.gpr[7] = 0x8000_0000 | (1 << 2) | 2;
+    m.steps(2);
+    assert_eq!(&m.bus.locked[0x40..0x80], &m.bus.ram[0x1000..0x1040]);
+    assert_eq!(m.cpu.dmal & 2, 0, "T clears once the command is taken");
+    m.steps(2);
+    assert_eq!(&m.bus.ram[0x2000..0x2040], &m.bus.ram[0x1000..0x1040]);
+    assert_eq!(m.cpu.hid2 & HID2_DCMERR, 0);
+    m.steps(1);
+    assert_ne!(m.cpu.hid2 & HID2_DCMERR, 0);
+
+    // HID2[LCE] = 0: the command is ignored and T forced to 0 (Gekko manual 2.1.2.8).
+    let mut m = machine(&prog[..2]);
+    m.bus.ram[0x1000] = 0xAA;
+    m.cpu.gpr[3] = 0x1000;
+    m.cpu.gpr[4] = LOCKED_BASE | (1 << 4) | (1 << 2) | 2;
+    m.steps(2);
+    assert_eq!((m.bus.locked[0], m.cpu.dmal & 3), (0, 0));
+
+    // A length of 0 is 128 lines: 4 KB.
+    let mut m = machine(&prog[..2]);
+    m.cpu.hid2 = HID2_LCE;
+    m.bus.ram[0x10000..0x11000].fill(0xC3);
+    m.cpu.gpr[3] = 0x10000;
+    m.cpu.gpr[4] = LOCKED_BASE | (1 << 4) | 2;
+    m.steps(2);
+    assert!(m.bus.locked[..0x1000].iter().all(|&b| b == 0xC3));
+    assert_eq!(m.bus.locked[0x1000], 0);
+}
+
+#[test]
 fn decrementer_interrupt() {
     // mtdec r3 ; then spin. With EE on, the exception arrives once DEC passes zero.
     let spin = 18 << 26; // b .

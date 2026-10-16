@@ -549,7 +549,7 @@ impl Cpu {
             }
             412 => logic(self, s | !self.gpr[b]),
             444 => logic(self, s | self.gpr[b]),
-            467 => return self.mtspr(pc, op),
+            467 => return self.mtspr(bus, pc, op),
             476 => logic(self, !(s & self.gpr[b])),
             512 => {
                 // mcrxr
@@ -825,7 +825,36 @@ impl Cpu {
         Ok(())
     }
 
-    fn mtspr(&mut self, pc: u32, op: u32) -> Result<(), Halt> {
+    /// A write to DMAL (Gekko manual 2.1.2.8, 9.3): with HID2[LCE], T enqueues a transfer of
+    /// DMA_LEN cache lines (0 = 128) between external memory at DMAU[MEM_ADDR] and the locked
+    /// cache at DMAL[LC_ADDR], and F flushes the queue. Our engine completes a command at once,
+    /// so the queue never holds one and F has nothing to discard (CLEAN-ROOM). A line outside
+    /// the locked cache is a look-up miss: no data, HID2[DCMERR] set (9.3.2.3; the machine check
+    /// its enable bit asks for is not raised yet).
+    fn dma_command(&mut self, bus: &mut Bus) {
+        if self.hid2 & HID2_LCE == 0 || self.dmal & DMAL_F != 0 {
+            self.dmal &= !(DMAL_T | DMAL_F);
+            return;
+        }
+        if self.dmal & DMAL_T == 0 {
+            return;
+        }
+        self.dmal &= !DMAL_T;
+        let mem = self.dmau & !31;
+        let lc = self.dmal & !31;
+        let lines = match ((self.dmau & 31) << 2) | ((self.dmal >> 2) & 3) {
+            0 => 128,
+            n => n,
+        };
+        let load = self.dmal & DMAL_LD != 0;
+        for i in 0..lines {
+            if !bus.locked_dma_line(mem.wrapping_add(32 * i), lc.wrapping_add(32 * i), load) {
+                self.hid2 |= HID2_DCMERR;
+            }
+        }
+    }
+
+    fn mtspr(&mut self, bus: &mut Bus, pc: u32, op: u32) -> Result<(), Halt> {
         let spr = Self::spr_number(op);
         if spr & 0x10 != 0 && !self.supervisor(pc) {
             return Ok(());
@@ -854,10 +883,14 @@ impl Cpu {
             528..=535 => self.ibat[spr as usize - 528] = v,
             536..=543 => self.dbat[spr as usize - 536] = v,
             912..=919 => self.gqr[spr as usize - 912] = v,
-            920 => self.hid2 = v,
+            // DMAQL (bits 4-7) is read only, and our queue is always empty.
+            920 => self.hid2 = v & !HID2_DMAQL,
             921 => self.wpar = v,
             922 => self.dmau = v,
-            923 => self.dmal = v,
+            923 => {
+                self.dmal = v;
+                self.dma_command(bus);
+            }
             952 => self.mmcr[0] = v,
             956 => self.mmcr[1] = v,
             953 => self.pmc[0] = v,
@@ -880,3 +913,10 @@ impl Cpu {
 
 /// HID2[PSE], paired-single enable (Gekko manual table 2-6: bit 2 in IBM numbering).
 pub const HID2_PSE: u32 = 0x2000_0000;
+pub const HID2_LCE: u32 = 0x1000_0000;
+const HID2_DMAQL: u32 = 0x0F00_0000;
+/// DMA cache miss error, sticky (Gekko manual table 2-6, bit 10).
+pub const HID2_DCMERR: u32 = 0x0020_0000;
+const DMAL_LD: u32 = 1 << 4;
+const DMAL_T: u32 = 1 << 1;
+const DMAL_F: u32 = 1 << 0;

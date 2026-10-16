@@ -782,7 +782,7 @@ impl Cpu {
     /// dcbz_l: allocate a zeroed line in the locked cache (Gekko manual 12, dcbz_l); illegal unless
     /// HID2[LCE].
     fn dcbz_l(&mut self, bus: &mut Bus, pc: u32, op: u32) -> Result<(), Halt> {
-        if self.hid2 & 0x1000_0000 == 0 {
+        if self.hid2 & super::interp::HID2_LCE == 0 {
             self.exception(vector::PROGRAM, pc, program::ILLEGAL);
             return Ok(());
         }
