@@ -199,3 +199,76 @@ impl Di {
         self.len = self.len.saturating_sub(n);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disc::MemSource;
+    use crate::disc::build::{DiscSpec, build_gcm};
+
+    fn drive() -> Di {
+        let code = [0u8; 32];
+        let dol = vec![0u8; 0x100];
+        let spec = DiscSpec {
+            id: *b"MNGE01",
+            name: "di test",
+            apploader_date: "2026/10/16",
+            apploader_code: &code,
+            apploader_entry: 0x8120_0000,
+            dol: &dol,
+            files: &[],
+        };
+        let disc = Disc::open(Box::new(MemSource(build_gcm(&spec)))).unwrap();
+        Di::new(Some(disc))
+    }
+
+    fn run(di: &mut Di, ram: &mut [u8], cmd: [u32; 3], mar: u32, len: u32, cr: u32) -> u64 {
+        di.write32(0x08, cmd[0], 0);
+        di.write32(0x0C, cmd[1], 0);
+        di.write32(0x10, cmd[2], 0);
+        di.write32(0x14, mar, 0);
+        di.write32(0x18, len, 0);
+        di.write32(0x1C, cr | CR_TSTART, 1000);
+        // Not done before its time; done after.
+        di.tick(1000, ram);
+        assert_eq!(di.read32(0x1C) & CR_TSTART, CR_TSTART);
+        let at = di.pending.unwrap();
+        di.tick(at, ram);
+        assert_eq!(di.read32(0x1C) & CR_TSTART, 0);
+        at - 1000
+    }
+
+    #[test]
+    fn disc_id_read_and_interrupt() {
+        let mut di = drive();
+        let mut ram = vec![0u8; 0x1000];
+        di.write32(0x00, sr::TCINTMASK, 0);
+        let took = run(&mut di, &mut ram, [0xA800_0040, 0, 0x20], 0x100, 0x20, 2);
+        assert_eq!(took, LATENCY_CYCLES + 32 * 486_000_000 / BYTES_PER_SECOND);
+        assert_eq!(&ram[0x100..0x106], b"MNGE01");
+        assert!(di.interrupt());
+        assert_eq!((di.read32(0x14), di.read32(0x18)), (0x120, 0), "DIMAR advanced, DILENGTH spent");
+        di.write32(0x00, sr::TCINTMASK | sr::TCINT, 0);
+        assert!(!di.interrupt());
+    }
+
+    #[test]
+    fn sector_read_and_errors() {
+        let mut di = drive();
+        let mut ram = vec![0u8; 0x1000];
+        // The disc header's magic word at 1Ch, read as part of the first 40h bytes (offset >> 2).
+        run(&mut di, &mut ram, [0xA800_0000, 0, 0x40], 0x200, 0x40, 2);
+        assert_eq!(&ram[0x21C..0x220], &[0xC2, 0x33, 0x9F, 0x3D]);
+        // Past the end: a device error, and E0h reports it.
+        di.write32(0x00, sr::DEINTMASK, 0);
+        run(&mut di, &mut ram, [0xA800_0000, 0x4000_0000, 0x20], 0x200, 0x20, 2);
+        assert_ne!(di.read32(0x00) & sr::DEINT, 0);
+        assert!(di.interrupt());
+        run(&mut di, &mut ram, [0xE000_0000, 0, 0], 0, 0, 0);
+        assert_eq!(di.read32(0x20), ERR_OUT_OF_RANGE);
+        // An unknown command.
+        run(&mut di, &mut ram, [0x7700_0000, 0, 0], 0, 0, 0);
+        run(&mut di, &mut ram, [0xE000_0000, 0, 0], 0, 0, 0);
+        assert_eq!(di.read32(0x20), ERR_INVALID_COMMAND);
+    }
+}
