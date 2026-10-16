@@ -46,6 +46,8 @@ fn hello_iso_reaches_its_main_loop() {
     assert_eq!(r(0xF8), 162_000_000);
     assert_eq!(r(0xFC), 486_000_000);
     assert_eq!(r(0x34), r(0x38));
+    // Our system call handler (CLEAN-ROOM): isync; rfi.
+    assert_eq!((r(0xC00), r(0xC04)), (0x4C00_012C, 0x4C00_0064));
     reaches_main_loop("hello.iso");
 }
 
