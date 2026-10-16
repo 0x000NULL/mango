@@ -1,6 +1,7 @@
 //! Mango's GameCube core: the Gekko, the memory map, the VI and PI, disc images, and the boot HLE.
 //! No dependencies and no GPU: the renderers (mango-sw, mango-gpu) sit beside it.
 
+pub mod ai;
 pub mod boot;
 pub mod bus;
 pub mod cpu;
@@ -9,6 +10,7 @@ pub mod disc;
 pub mod dol;
 pub mod dsp;
 pub mod exi;
+pub mod gx;
 pub mod pi;
 pub mod si;
 pub mod tty;

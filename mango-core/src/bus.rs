@@ -4,9 +4,11 @@
 //! The hardware register blocks this build does not model yet keep a plain register file, so a
 //! value written reads back; `unmodelled_io` counts those accesses.
 
+use crate::ai::{AI_BASE, AI_SIZE, Ai};
 use crate::di::{DI_BASE, DI_SIZE, Di};
 use crate::dsp::{DSP_BASE, DSP_SIZE, Dsp};
 use crate::exi::{EXI_BASE, EXI_SIZE, Exi};
+use crate::gx::{CP_BASE, CP_SIZE, Gx, PE_BASE, PE_SIZE};
 use crate::pi::{Pi, int};
 use crate::si::{SI_BASE, SI_SIZE, Si};
 use crate::vi::Vi;
@@ -34,6 +36,8 @@ pub struct Bus {
     pub dsp: Dsp,
     pub si: Si,
     pub di: Di,
+    pub gx: Gx,
+    pub ai: Ai,
     /// The high half of a 16-bit write pair to a 32-bit register (EXI, SI), held for its low half.
     io32_high: Option<(u32, u16)>,
     /// The locked cache's 16 KB.
@@ -45,7 +49,7 @@ pub struct Bus {
     pub unmodelled_io: u64,
     /// Accesses to unmodelled registers by physical address (reads, writes), for probes.
     pub unmodelled_log: std::collections::BTreeMap<u32, (u64, u64)>,
-    /// Bytes written to the GX FIFO (the command processor is M2).
+    /// Bytes written to the GX FIFO through the gather pipe.
     pub gx_fifo_bytes: u64,
 }
 
@@ -65,6 +69,8 @@ impl Bus {
             dsp: Dsp::new(),
             si: Si::new(),
             di: Di::new(None),
+            gx: Gx::new(),
+            ai: Ai::new(),
             io32_high: None,
             locked: vec![0; LOCKED_SIZE as usize],
             io: vec![0; IO_SIZE as usize],
@@ -103,6 +109,18 @@ impl Bus {
         if self.di.interrupt() {
             s |= int::DI;
         }
+        if self.gx.pe_token_interrupt() {
+            s |= int::PE_TOKEN;
+        }
+        if self.gx.pe_finish_interrupt() {
+            s |= int::PE_FINISH;
+        }
+        if self.gx.cp_interrupt() {
+            s |= int::CP;
+        }
+        if self.ai.interrupt() {
+            s |= int::AI;
+        }
         s
     }
 
@@ -110,6 +128,7 @@ impl Bus {
     pub fn tick(&mut self) {
         self.dsp.tick(self.now);
         self.di.tick(self.now, &mut self.ram);
+        self.ai.tick(self.now);
     }
 
     /// Emulated seconds since power-on (the CPU clock, 486 MHz), for the RTC.
@@ -219,7 +238,7 @@ impl Bus {
         } else if let Some(i) = Self::locked_index(pa) {
             self.locked[i] = v;
         } else if pa & !7 == GX_FIFO {
-            self.gx_fifo_bytes += 1;
+            self.gather(&[v]);
         } else if (IO_BASE..IO_BASE + IO_SIZE).contains(&pa) {
             // Byte writes to a 16-bit register replace that byte.
             let h = self.io_read16((pa & !1) - IO_BASE);
@@ -236,7 +255,7 @@ impl Bus {
             self.write8(pa, (v >> 8) as u8);
             self.write8(pa.wrapping_add(1), v as u8);
         } else if pa & !7 == GX_FIFO {
-            self.gx_fifo_bytes += 2;
+            self.gather(&v.to_be_bytes());
         } else if (IO_BASE..IO_BASE + IO_SIZE).contains(&pa) {
             self.io_write16(pa - IO_BASE, v);
         }
@@ -247,7 +266,7 @@ impl Bus {
         if a + 3 < RAM_SIZE {
             self.ram[a..a + 4].copy_from_slice(&v.to_be_bytes());
         } else if pa & !7 == GX_FIFO {
-            self.gx_fifo_bytes += 4;
+            self.gather(&v.to_be_bytes());
         } else if self.io32_write(pa, v) {
         } else {
             self.write16(pa, (v >> 16) as u16);
@@ -260,12 +279,31 @@ impl Bus {
         self.write32(pa.wrapping_add(4), v as u32);
     }
 
+    /// The write-gather pipe (YAGCD 5.4.1.1): bytes go to RAM at the PI FIFO's write pointer, which
+    /// wraps from the end (exclusive) to the base; the CP follows when linked.
+    fn gather(&mut self, bytes: &[u8]) {
+        self.gx_fifo_bytes += bytes.len() as u64;
+        let (base, end, mut wp) = self.pi.fifo();
+        for &b in bytes {
+            if (wp as usize) < RAM_SIZE {
+                self.ram[wp as usize] = b;
+            }
+            wp += 1;
+            if end > base && wp >= end {
+                wp = base;
+            }
+        }
+        self.pi.set_fifo_wp(wp);
+        self.gx.pi_wrote(wp, &mut self.ram);
+    }
+
     // ---- 32-bit register blocks (EXI, SI) ----------------------------------------------------------
 
     fn is_io32(pa: u32) -> bool {
         (EXI_BASE..EXI_BASE + EXI_SIZE).contains(&pa)
             || (SI_BASE..SI_BASE + SI_SIZE).contains(&pa)
             || (DI_BASE..DI_BASE + DI_SIZE).contains(&pa)
+            || (AI_BASE..AI_BASE + AI_SIZE).contains(&pa)
     }
 
     fn io32_read(&mut self, pa: u32) -> Option<u32> {
@@ -278,6 +316,9 @@ impl Bus {
         if (DI_BASE..DI_BASE + DI_SIZE).contains(&pa) {
             return Some(self.di.read32(pa - DI_BASE));
         }
+        if (AI_BASE..AI_BASE + AI_SIZE).contains(&pa) {
+            return Some(self.ai.read32(pa - AI_BASE, self.now));
+        }
         None
     }
 
@@ -288,6 +329,9 @@ impl Bus {
         }
         if (DI_BASE..DI_BASE + DI_SIZE).contains(&pa) {
             return self.di.read32(pa - DI_BASE);
+        }
+        if (AI_BASE..AI_BASE + AI_SIZE).contains(&pa) {
+            return self.ai.read32(pa - AI_BASE, self.now);
         }
         self.si.clone().read32(pa - SI_BASE)
     }
@@ -307,6 +351,11 @@ impl Bus {
             self.di.write32(pa - DI_BASE, v, now);
             return true;
         }
+        if (AI_BASE..AI_BASE + AI_SIZE).contains(&pa) {
+            let now = self.now;
+            self.ai.write32(pa - AI_BASE, v, now);
+            return true;
+        }
         false
     }
 
@@ -322,6 +371,12 @@ impl Bus {
         }
         if (DSP_BASE..DSP_BASE + DSP_SIZE).contains(&pa) {
             return self.dsp.read16(pa - DSP_BASE, self.now);
+        }
+        if (CP_BASE..CP_BASE + CP_SIZE).contains(&pa) {
+            return self.gx.cp_read16(pa - CP_BASE);
+        }
+        if (PE_BASE..PE_BASE + PE_SIZE).contains(&pa) {
+            return self.gx.pe_read16(pa - PE_BASE);
         }
         if let Some(r) = self.io32_read(pa & !3) {
             return if pa & 2 == 0 { (r >> 16) as u16 } else { r as u16 };
@@ -343,6 +398,12 @@ impl Bus {
         if (DSP_BASE..DSP_BASE + DSP_SIZE).contains(&pa) {
             let now = self.now;
             return self.dsp.write16(pa - DSP_BASE, v, &mut self.ram, now);
+        }
+        if (CP_BASE..CP_BASE + CP_SIZE).contains(&pa) {
+            return self.gx.cp_write16(pa - CP_BASE, v, &mut self.ram);
+        }
+        if (PE_BASE..PE_BASE + PE_SIZE).contains(&pa) {
+            return self.gx.pe_write16(pa - PE_BASE, v);
         }
         if Self::is_io32(pa) {
             // A 32-bit register written as halves: the high half waits for the low one; a lone
