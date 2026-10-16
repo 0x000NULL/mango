@@ -604,10 +604,7 @@ impl Cpu {
                 }
                 let base = if a == 0 { 0 } else { self.gpr[a] };
                 let ea = base.wrapping_add(self.gpr[b]);
-                let w = (op >> 10) & 1 != 0;
-                let i = ((op >> 7) & 7) as usize;
-                let r =
-                    if xo & 1 == 0 { self.psq_load(bus, Self::frd(op), ea, w, i) } else { self.psq_store(bus, Self::frd(op), ea, w, i) };
+                let r = if xo & 1 == 0 { self.psq_load(bus, pc, op, ea) } else { self.psq_store(bus, pc, op, ea) };
                 if r.is_ok() && update {
                     self.gpr[a] = ea;
                 }
@@ -715,9 +712,7 @@ impl Cpu {
         let d12 = ((op & 0xFFF) << 20) as i32 >> 20;
         let base = if a == 0 { 0 } else { self.gpr[a] };
         let ea = base.wrapping_add(d12 as u32);
-        let w = (op >> 15) & 1 != 0;
-        let i = ((op >> 12) & 7) as usize;
-        let r = if load { self.psq_load(bus, Self::frd(op), ea, w, i) } else { self.psq_store(bus, Self::frd(op), ea, w, i) };
+        let r = if load { self.psq_load(bus, pc, op, ea) } else { self.psq_store(bus, pc, op, ea) };
         if r.is_ok() && update {
             self.gpr[a] = ea;
         }
@@ -730,8 +725,12 @@ impl Cpu {
         (ty, ((scale << 26) as i32) >> 26)
     }
 
-    fn psq_load(&mut self, bus: &mut Bus, d: usize, ea: u32, w: bool, i: usize) -> Result<(), Fault> {
+    fn psq_load(&mut self, bus: &mut Bus, pc: u32, op: u32, ea: u32) -> Result<(), Fault> {
+        let (d, w, i) = psq_fields(op);
         let (ty, scale) = self.gqr_field(i, true);
+        if ty < 4 && ea & 3 != 0 {
+            return Err(self.alignment(pc, op, ea));
+        }
         let size = match ty {
             4 | 6 => 1,
             5 | 7 => 2,
@@ -755,8 +754,12 @@ impl Cpu {
         Ok(())
     }
 
-    fn psq_store(&mut self, bus: &mut Bus, s: usize, ea: u32, w: bool, i: usize) -> Result<(), Fault> {
+    fn psq_store(&mut self, bus: &mut Bus, pc: u32, op: u32, ea: u32) -> Result<(), Fault> {
+        let (s, w, i) = psq_fields(op);
         let (ty, scale) = self.gqr_field(i, false);
+        if ty < 4 && ea & 3 != 0 {
+            return Err(self.alignment(pc, op, ea));
+        }
         let (v0, v1) = (self.ps0[s], self.ps1[s]);
         let size = match ty {
             4 | 6 => 1,
@@ -788,12 +791,24 @@ impl Cpu {
         }
         let (a, b) = (((op >> 16) & 31) as usize, ((op >> 11) & 31) as usize);
         let base = if a == 0 { 0 } else { self.gpr[a] };
-        let ea = base.wrapping_add(self.gpr[b]) & !31;
-        if let Ok(pa) = self.translate_data(bus, ea, true) {
-            bus.locked_cache_zero(pa);
+        let ea = base.wrapping_add(self.gpr[b]);
+        if let Ok((pa, wimg)) = self.translate_data_wimg(bus, ea & !31, true) {
+            // As dcbz (Gekko manual 4.5.6).
+            if self.hid0 & super::interp::HID0_DCE == 0 || wimg & 0xC != 0 {
+                self.alignment(pc, op, ea);
+            } else {
+                bus.locked_cache_zero(pa);
+            }
         }
         Ok(())
     }
+}
+
+/// psq_*'s frD/frS, W and I fields: bits 16 and 17-19 in the D form, 21 and 22-24 in the X form
+/// (Gekko manual 12).
+fn psq_fields(op: u32) -> (usize, bool, usize) {
+    let d = ((op >> 21) & 31) as usize;
+    if op >> 26 == 4 { (d, (op >> 10) & 1 != 0, ((op >> 7) & 7) as usize) } else { (d, (op >> 15) & 1 != 0, ((op >> 12) & 7) as usize) }
 }
 
 /// A loaded single word in the FPR's double form.

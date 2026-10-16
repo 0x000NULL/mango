@@ -259,6 +259,11 @@ impl Cpu {
         if (48..=55).contains(&primary) && !self.fp_available(pc) {
             return Err(Fault);
         }
+        // Gekko manual 4.5.6: FP operands, lmw and stmw must be word-aligned; lmw and stmw in
+        // little-endian mode always take the exception.
+        if (46..=55).contains(&primary) && (ea & 3 != 0 || (primary < 48 && self.msr & msr::LE != 0)) {
+            return Err(self.alignment(pc, op, ea));
+        }
         match primary {
             32 | 33 => self.gpr[d] = self.read32(bus, ea)?,
             34 | 35 => self.gpr[d] = self.read8(bus, ea)? as u32,
@@ -605,11 +610,17 @@ impl Cpu {
                 self.supervisor(pc);
             }
             1014 => {
-                // dcbz: zero the 32-byte block
-                let ea = self.ea_x(op) & !31;
-                for i in 0..4 {
-                    if self.write64(bus, ea + i * 8, 0).is_err() {
-                        break;
+                // dcbz: zero the 32-byte block. With the data cache off (HID0[DCE] = 0), or on a
+                // write-through or cache-inhibited page, it is an alignment exception (Gekko
+                // manual 4.5.6).
+                let ea = self.ea_x(op);
+                if let Ok((pa, wimg)) = self.translate_data_wimg(bus, ea & !31, true) {
+                    if self.hid0 & HID0_DCE == 0 || wimg & 0xC != 0 {
+                        self.alignment(pc, op, ea);
+                    } else {
+                        for i in 0..4 {
+                            bus.write64((pa & !31) + i * 8, 0);
+                        }
                     }
                 }
             }
@@ -633,6 +644,14 @@ impl Cpu {
             return Some(Ok(()));
         }
         let update = matches!(xo, 55 | 119 | 183 | 247 | 311 | 375 | 439 | 567 | 631 | 695 | 759);
+        // Gekko manual 4.5.6: FP operands, lwarx and stwcx. must be word-aligned (eciwx/ecowx are
+        // not implemented); strings in little-endian mode always take the exception.
+        let word = fp || xo == 20 || xo == 150;
+        let string = matches!(xo, 533 | 597 | 661 | 725);
+        if (word && ea & 3 != 0) || (string && self.msr & msr::LE != 0) {
+            self.alignment(pc, op, ea);
+            return Some(Ok(()));
+        }
         let r: Result<(), Fault> = (|| {
             match xo {
                 23 | 55 => self.gpr[d] = self.read32(bus, ea)?,
@@ -914,6 +933,9 @@ impl Cpu {
 /// HID2[PSE], paired-single enable (Gekko manual table 2-6: bit 2 in IBM numbering).
 pub const HID2_PSE: u32 = 0x2000_0000;
 pub const HID2_LCE: u32 = 0x1000_0000;
+/// HID0's instruction and data cache enables (Gekko manual table 2-4, bits 16 and 17).
+pub const HID0_ICE: u32 = 0x0000_8000;
+pub const HID0_DCE: u32 = 0x0000_4000;
 const HID2_DMAQL: u32 = 0x0F00_0000;
 /// DMA cache miss error, sticky (Gekko manual table 2-6, bit 10).
 pub const HID2_DCMERR: u32 = 0x0020_0000;

@@ -344,3 +344,20 @@ fn fsqrt_is_illegal_on_the_gekko() {
         assert_ne!(c.srr1 & program::ILLEGAL, 0);
     }
 }
+
+#[test]
+fn psq_alignment_depends_on_the_gqr_type() {
+    // Gekko manual 4.5.6, note: a misaligned psq access is an alignment exception for type 0
+    // (float) and not for the integer types 4-7.
+    let (mut c, mut b) = rig();
+    c.hid2 = HID2_PSE | 0x8000_0000;
+    c.gqr[1] = 7 << 16; // load s16
+    c.gpr[3] = 0x2002;
+    let psq_l = |i: u32| (56 << 26) | (5 << 21) | (3 << 16) | (i << 12);
+    run(&mut c, &mut b, psq_l(1));
+    assert_eq!(c.pc, 0x1004);
+    run(&mut c, &mut b, psq_l(0)); // GQR0 = 0: float
+    assert_eq!((c.pc, c.dar), (vector::ALIGNMENT, 0x2002));
+    // D form 56 = 111000: bit 5 = 0, bits 1-4 = 1100; frD 5, rA 3.
+    assert_eq!(c.dsisr, (0b00_0_1100 << 10) | (5 << 5) | 3);
+}

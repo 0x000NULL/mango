@@ -16,6 +16,7 @@ mod tests;
 
 pub use fp::{double_to_single, single_to_double};
 pub use fpu::fpscr;
+pub use interp::{HID0_DCE, HID0_ICE};
 
 use crate::bus::Bus;
 
@@ -361,8 +362,8 @@ impl Cpu {
 
     // ---- address translation ---------------------------------------------------------------------
 
-    /// Block address translation (PEM 7.4). `Some((pa, pp))` if a valid BAT maps `ea`; `pp` is
-    /// the lower BAT's protection field.
+    /// Block address translation (PEM 7.4). `Some((pa, attrs))` if a valid BAT maps `ea`;
+    /// `attrs` holds the lower BAT's WIMG (bits 3-6) and PP (bits 0-1), as a PTE's word 1 does.
     fn bat_translate(bats: &[u32; 8], problem: bool, ea: u32) -> Option<(u32, u32)> {
         for i in 0..4 {
             let u = bats[2 * i];
@@ -374,7 +375,7 @@ impl Cpu {
             let bl = (u >> 2) & 0x7FF;
             let mask = !(bl << 17) & 0xFFFE_0000;
             if ea & mask == u & mask {
-                return Some(((l & mask) | (ea & !mask), l & 3));
+                return Some(((l & mask) | (ea & !mask), l & 0x7B));
             }
         }
         None
@@ -384,7 +385,7 @@ impl Cpu {
     /// segments (Gekko manual 8.1.3). There is no TLB model: every access searches the table,
     /// so a PTE change is seen at once (a program that relies on a stale TLB entry is a COMPAT
     /// entry). R is set on every hit, C on a permitted store (Gekko manual 5.4.1).
-    fn page_translate(&self, bus: &mut Bus, ea: u32, access: Access) -> Result<u32, Miss> {
+    fn page_translate(&self, bus: &mut Bus, ea: u32, access: Access) -> Result<(u32, u32), Miss> {
         let sr = self.sr[(ea >> 28) as usize];
         if sr & SR_T != 0 {
             return Err(Miss::DirectStore);
@@ -425,7 +426,7 @@ impl Cpu {
                 if access == Access::Fetch && w1 & PTE_G != 0 {
                     return Err(Miss::NoExecute);
                 }
-                return Ok((w1 & 0xFFFF_F000) | (ea & 0xFFF));
+                return Ok(((w1 & 0xFFFF_F000) | (ea & 0xFFF), w1 & 0x7B));
             }
         }
         Err(Miss::NotFound)
@@ -442,22 +443,25 @@ impl Cpu {
     /// Effective to physical for a data access: the BATs, then the page table (PEM 7.4.1). A
     /// failure raises a DSI with DAR and DSISR set (PEM 6.4.3, Table 7-5; Gekko manual 8.1.3).
     pub fn translate_data(&mut self, bus: &mut Bus, ea: u32, write: bool) -> Result<u32, Fault> {
+        self.translate_data_wimg(bus, ea, write).map(|(pa, _)| pa)
+    }
+
+    /// `translate_data` with the page's or block's WIMG bits (W = 8, I = 4, M = 2, G = 1). Real
+    /// mode gives 0: HID0[DCE] stands for the cache there (Gekko manual 2.1.2.3).
+    pub fn translate_data_wimg(&mut self, bus: &mut Bus, ea: u32, write: bool) -> Result<(u32, u32), Fault> {
         if self.msr & msr::DR == 0 {
-            return Ok(ea);
+            return Ok((ea, 0));
         }
         let result = match Self::bat_translate(&self.dbat, self.msr & msr::PR != 0, ea) {
             // Table 7-10: 00 no access, x1 read only, 10 read/write.
-            Some((pa, pp)) => {
-                if pp == 0 || (write && pp & 1 != 0) {
-                    Err(Miss::Protection)
-                } else {
-                    Ok(pa)
-                }
+            Some((pa, attrs)) => {
+                let pp = attrs & 3;
+                if pp == 0 || (write && pp & 1 != 0) { Err(Miss::Protection) } else { Ok((pa, attrs)) }
             }
             None => self.page_translate(bus, ea, if write { Access::Store } else { Access::Load }),
         };
         match result {
-            Ok(pa) => Ok(pa),
+            Ok((pa, attrs)) => Ok((pa, (attrs >> 3) & 0xF)),
             Err(miss) => {
                 self.dar = ea;
                 let cause = match miss {
@@ -480,14 +484,14 @@ impl Cpu {
             return Ok(ea);
         }
         let result = match Self::bat_translate(&self.ibat, self.msr & msr::PR != 0, ea) {
-            Some((pa, pp)) => {
-                if pp == 0 {
+            Some((pa, attrs)) => {
+                if attrs & 3 == 0 {
                     Err(Miss::Protection)
                 } else {
                     Ok(pa)
                 }
             }
-            None => self.page_translate(bus, ea, Access::Fetch),
+            None => self.page_translate(bus, ea, Access::Fetch).map(|(pa, _)| pa),
         };
         match result {
             Ok(pa) => Ok(pa),
@@ -501,6 +505,22 @@ impl Cpu {
                 Err(Fault)
             }
         }
+    }
+
+    /// Raise an alignment exception for the access `op` makes at `ea` (PEM 6.4.6, Table 6-12):
+    /// DAR = ea; DSISR[15-21] from the X form's bits 29-30, 25 and 21-24 (primary 31, and the
+    /// paired-single X forms under 4) or the D form's bits 5 and 1-4; then rD/rS and rA.
+    pub(super) fn alignment(&mut self, pc: u32, op: u32, ea: u32) -> Fault {
+        let primary = op >> 26;
+        let id = if primary == 31 || primary == 4 {
+            (((op >> 1) & 3) << 15) | (((op >> 6) & 1) << 14) | (((op >> 7) & 0xF) << 10)
+        } else {
+            ((primary & 1) << 14) | (((primary >> 1) & 0xF) << 10)
+        };
+        self.dar = ea;
+        self.dsisr = id | (((op >> 21) & 31) << 5) | ((op >> 16) & 31);
+        self.exception(vector::ALIGNMENT, pc, 0);
+        Fault
     }
 
     // ---- memory -----------------------------------------------------------------------------------

@@ -7,7 +7,7 @@
 //! Every constant here is from YAGCD or the PEM, or is our own choice; CLEAN-ROOM lists each.
 
 use crate::bus::Bus;
-use crate::cpu::{Cpu, Halt, msr};
+use crate::cpu::{Cpu, HID0_DCE, HID0_ICE, Halt, msr};
 use crate::disc::{APPLOADER_ADDRESS, BI2_SIZE, Disc, DiscError};
 use crate::dol::{DolError, DolHeader};
 use std::fmt;
@@ -107,8 +107,10 @@ fn physical(addr: u32) -> u32 {
 
 /// The machine state the IPL leaves before it starts the apploader: BATs mapping 80000000h
 /// (cached) and C0000000h (uncached) onto the first 256 MB, translation on, exceptions at 0,
-/// FP available (PEM 7.4 for the BAT encodings; the choice of BATs is ours).
+/// FP available, both L1 caches on (PEM 7.4 for the BAT encodings; the choice of BATs and of
+/// HID0 is ours).
 pub fn ipl_cpu_state(cpu: &mut Cpu) {
+    cpu.hid0 = HID0_ICE | HID0_DCE;
     cpu.ibat = [0x8000_1FFF, 0x0000_0002, 0, 0, 0, 0, 0, 0];
     cpu.dbat = [0x8000_1FFF, 0x0000_0002, 0xC000_1FFF, 0x0000_002A, 0, 0, 0, 0];
     cpu.msr = msr::FP | msr::ME | msr::IR | msr::DR | msr::RI;

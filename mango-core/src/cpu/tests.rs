@@ -486,6 +486,78 @@ fn locked_cache_dma() {
 }
 
 #[test]
+fn alignment_exceptions() {
+    // Gekko manual 4.5.6 lists the cases; PEM Table 6-12 the DAR/DSISR, checked against
+    // Table 6-13's codes (lwzu 00 1 0000, lwzux 11 1 0000, stwx 11 0 0010).
+    let check = |op: u32, ea: u32, dsisr: u32| {
+        let mut m = machine(&[op]);
+        m.cpu.gpr[3] = ea;
+        m.cpu.gpr[4] = 0;
+        m.cpu.gpr[7] = 0x1111_1111;
+        m.steps(1);
+        assert_eq!(m.cpu.pc, vector::ALIGNMENT, "{op:08x}");
+        assert_eq!((m.cpu.srr0, m.cpu.dar, m.cpu.dsisr), (ORG, ea, dsisr), "{op:08x}");
+        assert_eq!(m.cpu.gpr[3], ea, "no update");
+        assert_eq!(m.cpu.gpr[7], 0x1111_1111, "no load");
+        m
+    };
+    let rd_ra = |rd: u32, ra: u32| (rd << 5) | ra;
+    // lfd f7,0(r3) (D form 50 = 110010: bit 5 = 0, bits 1-4 = 1001)
+    check(d_form(50, 7, 3, 0), 0x8010_0002, (0b00_0_1001 << 10) | rd_ra(7, 3));
+    // lwzu-style update FP: lfsu f7,0(r3) (49 = 110001: bit 5 = 1, bits 1-4 = 1000)
+    check(d_form(49, 7, 3, 0), 0x8010_0001, (0b00_1_1000 << 10) | rd_ra(7, 3));
+    // lmw r7,0(r3) (46 = 101110)
+    check(d_form(46, 7, 3, 0), 0x8010_0002, (0b00_0_0111 << 10) | rd_ra(7, 3));
+    // stmw (47)
+    check(d_form(47, 7, 3, 0), 0x8010_0002, (0b00_1_0111 << 10) | rd_ra(7, 3));
+    // lwarx r7,r3,r4 (xo 20): 00 0 0000
+    check(x_form(7, 3, 4, 20, false), 0x8010_0001, rd_ra(7, 3));
+    // stwcx. (xo 150 = 0010010110) -> 10 0 0010
+    check(x_form(7, 3, 4, 150, true), 0x8010_0003, (0b10_0_0010 << 10) | rd_ra(7, 3));
+    // stfdx f7,r3,r4 (xo 727 = 1011010111) -> 11 0 1011
+    check(x_form(7, 3, 4, 727, false), 0x8010_0006, (0b11_0_1011 << 10) | rd_ra(7, 3));
+
+    // Integer accesses may be misaligned (Gekko manual 2.3.4.3.7): no exception.
+    let mut m = machine(&[d_form(32, 7, 3, 0)]);
+    m.bus.ram_write32(0x0010_0000, 0x0011_2233);
+    m.bus.ram_write32(0x0010_0004, 0x4455_6677);
+    m.cpu.gpr[3] = 0x8010_0001;
+    m.steps(1);
+    assert_eq!(m.cpu.gpr[7], 0x1122_3344);
+    // An aligned word FP load is fine.
+    let mut m = machine(&[d_form(48, 7, 3, 0)]);
+    m.cpu.gpr[3] = 0x8010_0004;
+    m.steps(1);
+    assert_eq!(m.cpu.pc, ORG + 4);
+}
+
+#[test]
+fn dcbz_needs_a_cached_page() {
+    // dcbz in cached memory zeroes the block; with HID0[DCE] off, or in the uncached
+    // C0000000h block (WIMG I = 1), it is an alignment exception (Gekko manual 4.5.6).
+    let dcbz = x_form(0, 0, 3, 1014, false);
+    let mut m = machine(&[dcbz]);
+    m.bus.ram[0x0010_0000..0x0010_0040].fill(0xEE);
+    m.cpu.gpr[3] = 0x8010_0024;
+    m.steps(1);
+    assert!(m.bus.ram[0x0010_0020..0x0010_0040].iter().all(|&b| b == 0));
+    assert_eq!(m.bus.ram[0x0010_001F], 0xEE);
+
+    let mut m = machine(&[dcbz]);
+    m.cpu.gpr[3] = 0xC010_0024;
+    m.steps(1);
+    assert_eq!((m.cpu.pc, m.cpu.dar), (vector::ALIGNMENT, 0xC010_0024));
+    // X form xo 1014 = 1111110110: 10 1 1111, and rA = 0.
+    assert_eq!(m.cpu.dsisr, 0b10_1_1111 << 10);
+
+    let mut m = machine(&[dcbz]);
+    m.cpu.hid0 = 0;
+    m.cpu.gpr[3] = 0x8010_0000;
+    m.steps(1);
+    assert_eq!(m.cpu.pc, vector::ALIGNMENT);
+}
+
+#[test]
 fn decrementer_interrupt() {
     // mtdec r3 ; then spin. With EE on, the exception arrives once DEC passes zero.
     let spin = 18 << 26; // b .
