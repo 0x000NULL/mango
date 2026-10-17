@@ -282,7 +282,7 @@ static void draw(void) {
     bp(0x4A, (175 << 10) | 175);
     bp(0x4B, phys(copied) >> 5);
     bp(0x4D, (88 / 4) * 32 >> 5);
-    bp(0x52, (4 << 3) | (1 << 9) | 3);
+    bp(0x52, (4 << 4) | (1 << 9) | 3); /* RGB565 (tex_format 4 in bits 4-6), 2:1 */
     texture(0, 4, 88, 88, copied, CLAMP_LINEAR);
     flat(20, 260, 180, 180, 0.5f, 0xFFFFFFFF);
 

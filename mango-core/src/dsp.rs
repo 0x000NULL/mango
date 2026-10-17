@@ -57,6 +57,9 @@ pub struct Dsp {
     boot_cmd: Option<u32>,
     /// The task the CPU booted last.
     pub task: Task,
+    /// A command arriving for a READY_AFTER_INIT microcode: words still to come, and its first.
+    cmd_left: u32,
+    cmd_first: Option<u32>,
 }
 
 /// A DSP task as the boot mails describe it.
@@ -85,6 +88,14 @@ const READY_AFTER_INIT: &[u64] = &[0x1997_EE43_D0E0_9515];
 /// that is not a command reply, so ours is F355FF00h (CLEAN-ROOM).
 pub const READY_MAIL: u32 = 0xF355_FF00;
 
+/// A task's request to the CPU (the DSP interrupt handler passes this mail to the task's
+/// request callback, which then reads one more mail).
+pub const TASK_REQUEST_MAIL: u32 = 0xDCD1_0004;
+
+/// A command reply, after TASK_REQUEST_MAIL: F355h (the high half Wind Waker's mail callback checks) and the
+/// command's id in the low half.
+pub const REPLY_BASE: u32 = 0xF355_0000;
+
 fn fnv1a64(data: &[u8]) -> u64 {
     data.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01B3))
 }
@@ -112,6 +123,8 @@ impl Dsp {
             mail_log: Vec::new(),
             greeting_pending: false,
             boot_cmd: None,
+            cmd_left: 0,
+            cmd_first: None,
 
             task: Task::default(),
         }
@@ -303,6 +316,27 @@ impl Dsp {
         self.interrupt_cpu();
     }
 
+    /// Wind Waker's command protocol (its send routine mails
+    /// the word count, then the words; the reply is DCD10004h, then F355h with the command's id,
+    /// the first word's high half, which its reply handler matches against the oldest
+    /// pending command). The command is
+    /// acknowledged as soon as its last word arrives; what it asks of the DSP is M5's.
+    fn zelda_mail(&mut self, mail: u32) {
+        if self.cmd_left == 0 {
+            self.cmd_left = mail;
+            self.cmd_first = None;
+            return;
+        }
+        self.cmd_first.get_or_insert(mail);
+        self.cmd_left -= 1;
+        if self.cmd_left == 0 {
+            let id = self.cmd_first.take().unwrap_or(0) >> 16;
+            self.send(TASK_REQUEST_MAIL);
+            self.send(REPLY_BASE | id);
+            self.interrupt_cpu();
+        }
+    }
+
     fn hle_receive(&mut self, mail: u32, ram: &[u8]) {
         if let Some(cmd) = self.boot_cmd.take() {
             match cmd {
@@ -319,6 +353,10 @@ impl Dsp {
                 }
                 _ => {}
             }
+            return;
+        }
+        if self.task.started > 0 && self.task.ucode_hash.is_some_and(|h| READY_AFTER_INIT.contains(&h)) {
+            self.zelda_mail(mail);
             return;
         }
         if mail >> 16 == 0x80F3 {
@@ -392,6 +430,24 @@ mod tests {
         assert_ne!(d.csr & csr::DSPINT, 0);
         // Nothing follows for a microcode not in READY_AFTER_INIT.
         assert_eq!(d.read16(0x04, 0) & 0x8000, 0);
+    }
+
+    #[test]
+    fn wind_wakers_commands_are_acknowledged_with_their_id() {
+        let mut d = Dsp::new();
+        let mut ram = vec![0u8; 0x10];
+        d.task.ucode_hash = Some(READY_AFTER_INIT[0]);
+        d.task.started = 1;
+        for m in [5u32, 0x8100_0040, 0x806A_19E0, 0x8039_8F20, 0x8039_8EE0] {
+            d.write16(0x00, (m >> 16) as u16, &mut ram, 0);
+            d.write16(0x02, m as u16, &mut ram, 0);
+        }
+        assert_eq!(d.read16(0x04, 0) & 0x8000, 0, "no reply before the last word");
+        d.write16(0x00, 0x806A, &mut ram, 0);
+        d.write16(0x02, 0x79E0, &mut ram, 0);
+        assert_eq!((d.read16(0x04, 0), d.read16(0x06, 0)), (0xDCD1, 0x0004));
+        assert_eq!((d.read16(0x04, 0), d.read16(0x06, 0)), (0xF355 | 0x8000, 0x8100));
+        assert_ne!(d.csr & csr::DSPINT, 0);
     }
 
     #[test]

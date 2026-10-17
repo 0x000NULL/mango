@@ -462,7 +462,10 @@ impl SwRenderer {
                 }
             }
         } else {
-            let fmt = (cmd >> 3) & 15;
+            // US6937245B1's tex_format code, as bits 4-6 with bit 3 its top bit (determined by
+            // testing: copies 01023Bh and 010263h with strides of 2560 and 5120 bytes per tile row
+            // only fit RG8 and RGBA8 at 320 texels that way; CLEAN-ROOM).
+            let fmt = ((cmd >> 4) & 7) | ((cmd >> 3) & 1) << 3;
             let mip = cmd & (1 << 9) != 0;
             let ccv = (cmd >> 15) & 3;
             let to_y = match ccv {

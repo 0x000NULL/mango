@@ -45,7 +45,7 @@ Exclusions, each a place where the Gekko differs from IEEE/TestFloat by its manu
 | Title | ID | Status |
 |---|---|---|
 | Super Smash Bros. Melee (v1.00) | GALE01 | M2 in progress: renders through mango-sw. It shows the no-memory-card prompt and "Continue without saving?". Port 1's A (`--press`) answers it. After OK it stops drawing (next: what it waits for) |
-| The Legend of Zelda: The Wind Waker | GZLE01 | M2 in progress: boots and sets up the GX (55 primitives, a black frame). Its microcode greets and posts its ready mail, then the title sends its first command (5 words) and waits for the reply. Parked until the Zelda-microcode HLE (M5) |
+| The Legend of Zelda: The Wind Waker | GZLE01 | M2: reaches and renders its title screen (logo, island, PRESS START) through mango-sw by field 1200, audio silent: the DSP HLE acknowledges its commands (CLEAN-ROOM) |
 | Metroid Prime (v1.00) | GM8E01 | not run yet |
 | Pikmin | GPIE01 | not run yet |
 | Luigi's Mansion | GLME01 | not run yet |
