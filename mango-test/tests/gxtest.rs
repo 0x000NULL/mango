@@ -39,3 +39,10 @@ fn gxtest_draws_its_scene() {
         assert!(near(got, want), "{what}: ({x}, {y}) is {got:02x?}, want {want:06x}");
     }
 }
+
+/// The golden, approved from the M2 contact sheet (2026-10-16).
+#[test]
+fn gxtest_golden() {
+    let gc = run(&repo_root().join("tests/roms/bin/gxtest.iso"), 30).unwrap();
+    assert_eq!(format!("{:016x}", mango_test::frame_hash(&frame(&gc))), "bcb3f13e590fba3f");
+}

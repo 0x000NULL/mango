@@ -10,6 +10,7 @@ b17f56fa46923acb58c1d483b17cdb47efea5d64 *tests/roms/common/mrt.c
 d919736bc21aeaaccca970830b5c77d39a073033 *tests/roms/common/mrt.h
 4f431462294ab33a3f516811e43571085013047c *tests/roms/cputest/cputest.c
 38a346e017e951e85712f1419c386e294b1d1825 *tests/roms/gxtest/gxtest.c
+06d5c7974192628518ff0b52347bd8e64e227b69 *tests/roms/hello/README.md
 4716c8121fe4bdc22cca8ca0c511c47fec129e36 *tests/roms/hello/hello.c
 5acda04640567d4c3d10c2a6631be9968617324b *mango-core/src/disc/build.rs
 e1e6e86c16006e04f247d35e01fa36bdce1b9132 *mango-test/src/mkdisc.rs

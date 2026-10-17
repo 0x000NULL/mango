@@ -187,3 +187,17 @@ pub fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
     let c = |v: i32| ((v + 0x8000) >> 16).clamp(0, 255) as u8;
     [c(r), c(g), c(b)]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xfb_address_is_32_byte_granular_without_the_page_offset_bit() {
+        // Melee's values (observed): bits 5-23 count when bit 28 is clear.
+        assert_eq!(Vi::fb_address(0x004E_EA80), 0x004E_EA80);
+        assert_eq!(Vi::fb_address(0x0058_4A9F), 0x0058_4A80);
+        // With bit 28 the field holds the address >> 5 (YAGCD).
+        assert_eq!(Vi::fb_address(0x1000_0000 | (0x004E_EA80 >> 5)), 0x004E_EA80);
+    }
+}

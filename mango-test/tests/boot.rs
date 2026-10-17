@@ -51,6 +51,14 @@ fn hello_iso_reaches_its_main_loop() {
     reaches_main_loop("hello.iso");
 }
 
+/// The golden after 30 fields, approved from the M2 contact sheet
+/// (2026-10-16). Bar 1 is paper on the paper background, so seven bars show.
+#[test]
+fn hello_golden() {
+    let gc = run(&bin("hello.iso"), 30).unwrap();
+    assert_eq!(format!("{:016x}", frame_hash(&frame(&gc))), "084b6ac0f305d218");
+}
+
 #[test]
 fn hello_dol_reaches_its_main_loop_with_the_same_picture() {
     // The DOL path skips the apploader, so the CPU's clock differs by the apploader's cycles: the

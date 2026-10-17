@@ -11,11 +11,11 @@ pinned only after a contact sheet is reviewed.
 
 | cputest | cputest.iso, cputest.dol | PASS: integer (libgcc 64-bit division, carries, strings, reservations, XER), FP (rounding modes, fused multiply-add, FPSCR, NaN priority, conversions, fres), paired singles and GQR quantization (clamping), exceptions (sc, trap, FP enabled, alignment, decrementer through its own handlers), the MMU (its own hashed page table, R/C, DSI on a miss and on PP = 11) | `mango-test/tests/cputest.rs` (M1) |
 
-| gxtest | gxtest.iso, gxtest.dol | PASS: drives the GP from YAGCD's registers (the FIFO through the gather pipe, CP/XF/BP state) and draws six cells: a Gouraud triangle, an RGB565 checker modulated by vertex color, three quads through the z test, alpha blending over ink, the alpha compare over a C8 texture through a TLUT, a CMPR texture and a konst color, then lines and points; one display copy to the XFB | `mango-test/tests/gxtest.rs` (M2: one pixel per feature; the hash after review) |
+| gxtest | gxtest.iso, gxtest.dol | PASS: drives the GP from YAGCD's registers (the FIFO through the gather pipe, CP/XF/BP state) and draws six cells: a Gouraud triangle, an RGB565 checker modulated by vertex color, three quads through the z test, alpha blending over ink, the alpha compare over a C8 texture through a TLUT, a CMPR texture and a konst color, then lines and points; one display copy to the XFB | `mango-test/tests/gxtest.rs` (M2): one pixel per feature, and the golden `bcb3f13e590fba3f` after 30 fields (approved 2026-10-16) |
 
-The hello picture (paper, eight bars in the house colours, an ink rule, a seed-red square walking
-across) is not pinned yet: its golden goes with M2's contact sheet, and its FNV-1a 64 app golden
-with M7.
+The hello picture (paper, seven visible bars, since bar 1 is paper on paper; an ink rule; a seed-red
+square walking across) is pinned: `084b6ac0f305d218` after 30 fields (`tests/boot.rs`, approved
+from the M2 contact sheet 2026-10-16). Its FNV-1a 64 app golden comes with M7.
 
 ## The FPU against TestFloat 3e (`mango-test/tests/testfloat.rs`)
 

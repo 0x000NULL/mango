@@ -460,3 +460,32 @@ impl Bus {
         self.io[o..o + 2].copy_from_slice(&v.to_be_bytes());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_gx_fifo_wraps_after_the_line_its_end_register_names() {
+        // A 64-byte FIFO at 1000h with its end registers at the last word (base + size - 4), as
+        // Melee programs them (observed); the CP linked and reading.
+        let mut bus = Bus::new();
+        let (base, end) = (0x1000u32, 0x103Cu32);
+        bus.write32(PI_BASE + 0x0C, base);
+        bus.write32(PI_BASE + 0x10, end);
+        bus.write32(PI_BASE + 0x14, base);
+        for (off, v) in [(0x20, base), (0x24, end), (0x34, base), (0x38, base)] {
+            bus.write16(0x0C00_0000 + off, v as u16);
+            bus.write16(0x0C00_0000 + off + 2, (v >> 16) as u16);
+        }
+        bus.write16(0x0C00_0002, 0x11);
+        // 40 BP writes of 5 bytes: 200 bytes, wrapping three times.
+        for i in 0..40u32 {
+            bus.write8(GX_FIFO, 0x61);
+            bus.write32(GX_FIFO, 0xF2 << 24 | i);
+        }
+        assert_eq!(bus.gx.commands, 40);
+        assert_eq!(bus.gx.state.bp[0xF2], 39);
+        assert_eq!(bus.pi.fifo().2, base + 200 % 0x40);
+    }
+}
