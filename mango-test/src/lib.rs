@@ -252,6 +252,130 @@ pub fn write_png(f: &Frame, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// mango-sw and mango-gpu behind one graphics processor (`--psnr-against-sw`): every call goes to
+/// mango-sw first, which alone writes RAM (copies), so the emulation is the reference one, then
+/// to mango-gpu. The VI's scan-out of RAM is mango-sw's frame; `Gamecube::renderer_frame` is
+/// mango-gpu's.
+pub struct Tee {
+    pub sw: mango_sw::SwRenderer,
+    pub gpu: mango_gpu::GpuRenderer,
+}
+
+impl mango_core::gx::Renderer for Tee {
+    fn draw(&mut self, state: &mango_core::gx::GxState, ram: &[u8], prim: mango_core::gx::Primitive, v: &[mango_core::gx::vertex::Vertex]) {
+        self.sw.draw(state, ram, prim, v);
+        self.gpu.draw(state, ram, prim, v);
+    }
+    fn efb_copy(&mut self, state: &mango_core::gx::GxState, ram: &mut [u8]) {
+        self.sw.efb_copy(state, ram);
+        self.gpu.efb_copy(state, ram);
+    }
+    fn bp_written(&mut self, state: &mango_core::gx::GxState, ram: &mut [u8], reg: u8) {
+        self.sw.bp_written(state, ram, reg);
+        self.gpu.bp_written(state, ram, reg);
+    }
+    fn frame(&mut self, layout: &mango_core::vi::ScanLayout, ram: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+        self.gpu.frame(layout, ram)
+    }
+}
+
+/// Opens and boots an image with both renderers (see `Tee`); the error says why the GPU did not
+/// open.
+pub fn boot_tee(path: &Path) -> Result<Gamecube> {
+    let mut gc = boot(path)?;
+    let gpu = mango_gpu::GpuRenderer::new().map_err(|e| anyhow::anyhow!("the GPU renderer: {e}"))?;
+    gc.bus.gx.renderer = Box::new(Tee { sw: mango_sw::SwRenderer::new(), gpu });
+    Ok(gc)
+}
+
+/// mango-gpu's frame (the renderer's picture, or the VI's scan-out of RAM where it holds none).
+pub fn gpu_frame(gc: &mut Gamecube) -> Frame {
+    let (width, height, rgba) = gc.renderer_frame();
+    Frame { width, height, rgba }
+}
+
+/// How close two frames are (M3's gate: docs/M3-DESIGN.md, COMPAT).
+#[derive(Clone, Copy, Debug)]
+pub struct Psnr {
+    /// Over the RGB of every pixel, in dB (infinite when identical).
+    pub whole: f64,
+    /// The worst 32x32 tile's (edge tiles are partial), and its top-left corner.
+    pub worst_tile: f64,
+    pub worst_at: (u32, u32),
+    /// Pixels that differ by more than 16 in some channel.
+    pub big_diffs: u64,
+}
+
+impl std::fmt::Display for Psnr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let db = |v: f64| if v.is_infinite() { "inf".to_string() } else { format!("{v:.2}") };
+        write!(
+            f,
+            "PSNR {} dB, worst 32x32 tile {} dB at ({}, {}), {} pixels off by more than 16",
+            db(self.whole),
+            db(self.worst_tile),
+            self.worst_at.0,
+            self.worst_at.1,
+            self.big_diffs
+        )
+    }
+}
+
+fn psnr_of(sum_sq: f64, samples: f64) -> f64 {
+    if sum_sq == 0.0 { f64::INFINITY } else { 10.0 * (255.0f64 * 255.0 / (sum_sq / samples)).log10() }
+}
+
+/// PSNR of `b` against `a` (the reference). Frames of different sizes are an error.
+pub fn psnr(a: &Frame, b: &Frame) -> Result<Psnr> {
+    if (a.width, a.height) != (b.width, b.height) {
+        bail!("frames differ in size: {}x{} and {}x{}", a.width, a.height, b.width, b.height);
+    }
+    let (w, h) = (a.width, a.height);
+    let tiles_x = w.div_ceil(32);
+    let mut tile_sq = vec![0f64; (tiles_x * h.div_ceil(32)) as usize];
+    let mut tile_n = vec![0f64; tile_sq.len()];
+    let (mut sum, mut big) = (0f64, 0u64);
+    for y in 0..h {
+        for x in 0..w {
+            let o = ((y * w + x) * 4) as usize;
+            let mut sq = 0f64;
+            let mut far = false;
+            for c in 0..3 {
+                let d = a.rgba[o + c] as f64 - b.rgba[o + c] as f64;
+                sq += d * d;
+                far |= d.abs() > 16.0;
+            }
+            sum += sq;
+            big += far as u64;
+            let t = ((y / 32) * tiles_x + x / 32) as usize;
+            tile_sq[t] += sq;
+            tile_n[t] += 3.0;
+        }
+    }
+    let (mut worst, mut worst_at) = (f64::INFINITY, (0, 0));
+    for (t, (&sq, &n)) in tile_sq.iter().zip(&tile_n).enumerate() {
+        let p = psnr_of(sq, n);
+        if p < worst {
+            worst = p;
+            worst_at = ((t as u32 % tiles_x) * 32, (t as u32 / tiles_x) * 32);
+        }
+    }
+    Ok(Psnr { whole: psnr_of(sum, (w * h * 3) as f64), worst_tile: worst, worst_at, big_diffs: big })
+}
+
+/// A heat map of `b` against `a`: black where equal, brighter with the largest channel difference
+/// (x4), red where it is over 16.
+pub fn diff_image(a: &Frame, b: &Frame) -> Frame {
+    let mut rgba = vec![0u8; a.rgba.len()];
+    for (i, (pa, pb)) in a.rgba.chunks_exact(4).zip(b.rgba.chunks_exact(4)).enumerate() {
+        let d = (0..3).map(|c| pa[c].abs_diff(pb[c])).max().unwrap_or(0);
+        let v = (d as u32 * 4).min(255) as u8;
+        let o = i * 4;
+        rgba[o..o + 4].copy_from_slice(&if d > 16 { [255, 0, 0, 255] } else { [v, v, v, 255] });
+    }
+    Frame { width: a.width, height: a.height, rgba }
+}
+
 /// Any open disc source, for tests that wrap images themselves.
 pub fn disc_from_bytes(bytes: Vec<u8>) -> Result<Disc> {
     let src: Box<dyn DiscSource> = Box::new(mango_core::disc::MemSource(bytes));

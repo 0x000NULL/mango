@@ -128,6 +128,28 @@ impl Vi {
         self.regs[i] = v;
     }
 
+    /// What the VI scans out: the picture size, whether it shows anything, and where each line
+    /// comes from (see `scan_out`).
+    pub fn layout(&self) -> ScanLayout {
+        let dcr = self.regs[(reg::DCR / 2) as usize];
+        let hsw = self.regs[(reg::HSW / 2) as usize] as u32;
+        let acv = (self.regs[(reg::VTR / 2) as usize] as u32 >> 4) & 0x3FF;
+        let width = ((hsw >> 8) & 0x7F) * 16;
+        let stride = (hsw & 0xFF) * 32;
+        let interlaced = dcr & 0x4 == 0;
+        let height = if interlaced { acv * 2 } else { acv };
+        let (width, height) = if width == 0 || height == 0 { (640, 480) } else { (width, height) };
+        ScanLayout {
+            width,
+            height,
+            stride,
+            interlaced,
+            enabled: dcr & 1 != 0 && stride != 0,
+            top: Self::fb_address(self.get32(reg::TFBL)),
+            bottom: Self::fb_address(self.get32(reg::BFBL)),
+        }
+    }
+
     /// The XFB address in a TFBL/BFBL value (YAGCD: with bit 28 the field holds the address
     /// shifted right by 5). Without it YAGCD gives bits 9-23 (512-byte aligned), but Melee
     /// programs 004EEA80h and 00584A80h, so bits 5-23 count: our reading, CLEAN-ROOM.
@@ -140,26 +162,17 @@ impl Vi {
     /// (bits 0-7), which is what YAGCD's default value 2850h (640 pixels, 2560 bytes: the two
     /// fields of a 640-wide frame interleaved) gives; an inference recorded in CLEAN-ROOM.
     pub fn scan_out(&self, ram: &[u8]) -> (u32, u32, Vec<u8>) {
-        let dcr = self.regs[(reg::DCR / 2) as usize];
-        let hsw = self.regs[(reg::HSW / 2) as usize] as u32;
-        let acv = (self.regs[(reg::VTR / 2) as usize] as u32 >> 4) & 0x3FF;
-        let width = ((hsw >> 8) & 0x7F) * 16;
-        let stride = (hsw & 0xFF) * 32;
-        let interlaced = dcr & 0x4 == 0;
-        let height = if interlaced { acv * 2 } else { acv };
-        let (width, height) = if width == 0 || height == 0 { (640, 480) } else { (width, height) };
+        let l = self.layout();
+        let (width, height) = (l.width, l.height);
         let mut out = vec![0u8; (width * height * 4) as usize];
         for p in out.chunks_exact_mut(4) {
             p[3] = 0xFF;
         }
-        if dcr & 1 == 0 || stride == 0 {
+        if !l.enabled {
             return (width, height, out);
         }
-        let top = Self::fb_address(self.get32(reg::TFBL));
-        let bottom = Self::fb_address(self.get32(reg::BFBL));
         for y in 0..height {
-            let (base, row) = if interlaced { (if y % 2 == 0 { top } else { bottom }, y / 2) } else { (top, y) };
-            let line = base as usize + (row * stride) as usize;
+            let line = l.line_address(y) as usize;
             for x in (0..width).step_by(2) {
                 let a = line + (x * 2) as usize;
                 if a + 4 > ram.len() {
@@ -172,6 +185,28 @@ impl Vi {
             }
         }
         (width, height, out)
+    }
+}
+
+/// The VI's picture: its size, whether it is on (DCR enable, a non-zero stride), the bytes between
+/// a field's lines, and the two fields' XFB addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanLayout {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub interlaced: bool,
+    pub enabled: bool,
+    pub top: u32,
+    pub bottom: u32,
+}
+
+impl ScanLayout {
+    /// The XFB address of picture line `y`: interlaced, even lines from the top field and odd
+    /// ones from the bottom.
+    pub fn line_address(&self, y: u32) -> u32 {
+        let (base, row) = if self.interlaced { (if y % 2 == 0 { self.top } else { self.bottom }, y / 2) } else { (self.top, y) };
+        base + row * self.stride
     }
 }
 

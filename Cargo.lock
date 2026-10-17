@@ -576,6 +576,8 @@ name = "mango-gpu"
 version = "0.1.0"
 dependencies = [
  "mango-core",
+ "mango-sw",
+ "naga",
  "pollster",
  "wgpu",
 ]
@@ -601,6 +603,7 @@ dependencies = [
  "anyhow",
  "clap",
  "mango-core",
+ "mango-gpu",
  "mango-sw",
  "png",
  "xxhash-rust",

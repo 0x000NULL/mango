@@ -66,9 +66,18 @@ impl Gamecube {
         }
     }
 
-    /// The picture on screen as RGBA: (width, height, pixels).
+    /// The picture on screen as RGBA: (width, height, pixels), scanned out of RAM.
     pub fn frame(&self) -> (u32, u32, Vec<u8>) {
         self.bus.vi.scan_out(&self.bus.ram)
+    }
+
+    /// The picture on screen from the renderer when it holds the XFB (the GPU), else as `frame`.
+    pub fn renderer_frame(&mut self) -> (u32, u32, Vec<u8>) {
+        let layout = self.bus.vi.layout();
+        match self.bus.gx.renderer.frame(&layout, &self.bus.ram) {
+            Some(f) => f,
+            None => self.frame(),
+        }
     }
 
     /// The text our own test programs print (see `tty`).

@@ -4,7 +4,7 @@
 use anyhow::Result;
 use clap::Parser;
 use mango_core::tty;
-use mango_test::{Press, boot, frame, frame_hash, run_field, write_png};
+use mango_test::{Press, boot, boot_tee, diff_image, frame, frame_hash, gpu_frame, psnr, run_field, write_png};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -34,6 +34,15 @@ struct Args {
     /// Hold buttons on port 1: FIELD:BUTTONS[:LEN], e.g. 300:A or 900:START:10 (repeatable).
     #[arg(long)]
     press: Vec<Press>,
+    /// Run mango-gpu beside mango-sw and report the last field's PSNR against it (M3).
+    #[arg(long)]
+    psnr_against_sw: bool,
+    /// With --psnr-against-sw: write mango-gpu's picture here.
+    #[arg(long)]
+    gpu_png: Option<PathBuf>,
+    /// With --psnr-against-sw: write a difference heat map here.
+    #[arg(long)]
+    psnr_diff: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -49,7 +58,7 @@ fn main() -> ExitCode {
 
 fn run() -> Result<bool> {
     let args = Args::parse();
-    let mut gc = boot(&args.image)?;
+    let mut gc = if args.psnr_against_sw { boot_tee(&args.image)? } else { boot(&args.image)? };
     if args.boot {
         let b = &gc.boot;
         if gc.bus.di.disc.is_some() {
@@ -84,6 +93,16 @@ fn run() -> Result<bool> {
     println!("{} fields, {}x{}, frame {hash}", gc.fields, f.width, f.height);
     if let Some(p) = &args.png {
         write_png(&f, p)?;
+    }
+    if args.psnr_against_sw {
+        let g = gpu_frame(&mut gc);
+        println!("mango-gpu against mango-sw: {}", psnr(&f, &g)?);
+        if let Some(p) = &args.gpu_png {
+            write_png(&g, p)?;
+        }
+        if let Some(p) = &args.psnr_diff {
+            write_png(&diff_image(&f, &g), p)?;
+        }
     }
     if args.tty {
         print!("{}", gc.tty());

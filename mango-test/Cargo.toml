@@ -22,6 +22,7 @@ path = "src/bin/mkdisc.rs"
 [dependencies]
 mango-core = { path = "../mango-core" }
 mango-sw = { path = "../mango-sw" }
+mango-gpu = { path = "../mango-gpu" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }

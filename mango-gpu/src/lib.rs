@@ -1,9 +1,26 @@
-//! Mango's GPU renderer (M3), on wgpu: see docs/M3-DESIGN.md. Being built. Until it draws,
-//! `available()` stays false, so every caller falls back to the reference renderer and says so.
+//! Mango's GPU renderer (M3), on wgpu: see docs/M3-DESIGN.md. Being built: draws (the TEV,
+//! fog, alpha compare, z, blending), EFB clears and copies to the XFB work; textures, indirect
+//! textures, EFB-to-texture copies and the render scale arrive in the next steps, so
+//! `available()` stays false and the frontend keeps the reference renderer.
+//!
+//! The geometry and the BP side state come from mango-sw (`geom`, `Shadow`), so the two renderers
+//! differ only in rasterization, the shader's arithmetic and the pixel engine. Draws are batched
+//! and submitted at each EFB copy. An EFB-to-XFB copy goes into an XFB pool on the GPU, keyed by
+//! its destination; `frame` takes the VI's scan-out of RAM and replaces the lines the pool holds,
+//! so a game that draws its XFB on the CPU still shows (and a pool entry whose RAM has since been
+//! written by the CPU is dropped).
 
 pub mod device;
 
-/// Whether the GPU renderer can be used: it draws (not yet) and a hardware adapter opens.
+use mango_core::gx::vertex::Vertex;
+use mango_core::gx::{GxState, Primitive, Renderer};
+use mango_core::vi::ScanLayout;
+use mango_sw::geom::{self, ScreenVertex};
+use mango_sw::{EFB_HEIGHT, EFB_WIDTH, Fog, Shadow};
+use std::collections::HashMap;
+
+/// Whether the GPU renderer can be used: it draws everything (not yet) and a hardware adapter
+/// opens.
 pub fn available() -> bool {
     false
 }
@@ -12,4 +29,854 @@ pub fn available() -> bool {
 /// with the reason when it does not.
 pub fn adapter_opens() -> Result<String, String> {
     device::open().map(|g| g.info.to_string())
+}
+
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// Floats per vertex: position (x, y, z, 1/w), two colors and eight texture coordinates, each a
+/// vec4.
+const VERTEX_FLOATS: usize = 44;
+/// The uber shader's `Draw` block in bytes, and the stride between blocks (the dynamic-offset
+/// alignment).
+const DRAW_BYTES: u64 = 576;
+const CLEAR_BYTES: u64 = 32;
+/// The initial and maximum z: 0xFFFFFF over 2^24.
+const Z_FAR: f32 = 16_777_215.0 / 16_777_216.0;
+
+/// What a pipeline is built for: the pixel engine's fixed-function state.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct PipeKey {
+    blend: Option<BlendKey>,
+    write_mask: u32,
+    /// The z compare (0-7), or None for no test.
+    depth_compare: Option<u32>,
+    depth_write: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct BlendKey {
+    color: (u8, u8, u8),
+    alpha: (u8, u8, u8),
+}
+
+enum Cmd {
+    Draw { key: PipeKey, first: u32, count: u32, uniform: u32, scissor: [u32; 4], blend_constant: f64 },
+    Clear { uniform: u32, scissor: [u32; 4] },
+}
+
+/// One EFB-to-XFB copy held on the GPU.
+struct XfbEntry {
+    dest: u32,
+    stride: u32,
+    width: u32,
+    height: u32,
+    texture: wgpu::Texture,
+    /// The texture read back (RGBA, `width` x `height`), once something asks for it.
+    pixels: Option<Vec<u8>>,
+    /// A hash of the RAM the copy covers, at the time of the copy.
+    ram_hash: u64,
+}
+
+pub struct GpuRenderer {
+    gpu: device::Gpu,
+    shadow: Shadow,
+    scale: u32,
+    _efb: wgpu::Texture,
+    efb_view: wgpu::TextureView,
+    _efb_depth: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    uber: wgpu::ShaderModule,
+    draw_layout: wgpu::PipelineLayout,
+    uniform_layout: wgpu::BindGroupLayout,
+    clear_layout: wgpu::BindGroupLayout,
+    pipelines: HashMap<PipeKey, wgpu::RenderPipeline>,
+    clear_pipeline: wgpu::RenderPipeline,
+    copy_layout: wgpu::BindGroupLayout,
+    copy_pipeline: wgpu::ComputePipeline,
+    verts: Vec<f32>,
+    uniforms: Vec<u8>,
+    cmds: Vec<Cmd>,
+    vbuf: Option<wgpu::Buffer>,
+    ubuf: Option<wgpu::Buffer>,
+    xfb: Vec<XfbEntry>,
+    /// Diagnostics.
+    pub draws: u64,
+    pub copies: u64,
+}
+
+fn align(n: u64, to: u64) -> u64 {
+    n.div_ceil(to) * to
+}
+
+fn words(v: &[u32]) -> Vec<u8> {
+    v.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// A fast hash of RAM bytes (FNV-1a over 64-bit words): only to notice CPU writes.
+fn ram_hash(ram: &[u8], from: u32, len: u32) -> u64 {
+    let (a, b) = (from as usize, (from as usize + len as usize).min(ram.len()));
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    if a >= b {
+        return h;
+    }
+    let bytes = &ram[a..b];
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        h = (h ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x100_0000_01B3);
+    }
+    for &x in chunks.remainder() {
+        h = (h ^ x as u64).wrapping_mul(0x100_0000_01B3);
+    }
+    h
+}
+
+impl GpuRenderer {
+    /// Opens the GPU and builds the EFB at 1x (the scale setting arrives with step 5).
+    pub fn new() -> Result<GpuRenderer, String> {
+        let gpu = device::open()?;
+        let dev = &gpu.device;
+        let scale = 1;
+        let size = wgpu::Extent3d { width: EFB_WIDTH as u32 * scale, height: EFB_HEIGHT as u32 * scale, depth_or_array_layers: 1 };
+        let efb = dev.create_texture(&wgpu::TextureDescriptor {
+            label: Some("efb"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: COLOR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let efb_depth = dev.create_texture(&wgpu::TextureDescriptor {
+            label: Some("efb depth"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let efb_view = efb.create_view(&Default::default());
+        let depth_view = efb_depth.create_view(&Default::default());
+
+        let uber = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("uber"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("uber.wgsl").into()),
+        });
+        let clear = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("clear"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("clear.wgsl").into()),
+        });
+        let copy = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("copy"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("copy.wgsl").into()),
+        });
+
+        let uniform_entry = |size: u64, vis: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: vis,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: wgpu::BufferSize::new(size),
+            },
+            count: None,
+        };
+        let uniform_layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("draw uniforms"),
+            entries: &[uniform_entry(DRAW_BYTES, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+        });
+        let clear_layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("clear uniforms"),
+            entries: &[uniform_entry(CLEAR_BYTES, wgpu::ShaderStages::FRAGMENT)],
+        });
+        let draw_layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("draw"),
+            bind_group_layouts: &[Some(&uniform_layout)],
+            immediate_size: 0,
+        });
+        let clear_pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("clear"),
+            bind_group_layouts: &[Some(&clear_layout)],
+            immediate_size: 0,
+        });
+        let clear_pipeline = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("clear"),
+            layout: Some(&clear_pl),
+            vertex: wgpu::VertexState { module: &clear, entry_point: Some("vs_clear"), compilation_options: Default::default(), buffers: &[] },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &clear,
+                entry_point: Some("fs_clear"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let copy_layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("copy"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: COLOR_FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let copy_pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("copy"),
+            bind_group_layouts: &[Some(&copy_layout)],
+            immediate_size: 0,
+        });
+        let copy_pipeline = dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("copy"),
+            layout: Some(&copy_pl),
+            module: &copy,
+            entry_point: Some("cs"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let mut r = GpuRenderer {
+            gpu,
+            shadow: Shadow::default(),
+            scale,
+            _efb: efb,
+            efb_view,
+            _efb_depth: efb_depth,
+            depth_view,
+            uber,
+            draw_layout,
+            uniform_layout,
+            clear_layout,
+            pipelines: HashMap::new(),
+            clear_pipeline,
+            copy_layout,
+            copy_pipeline,
+            verts: Vec::new(),
+            uniforms: Vec::new(),
+            cmds: Vec::new(),
+            vbuf: None,
+            ubuf: None,
+            xfb: Vec::new(),
+            draws: 0,
+            copies: 0,
+        };
+        // mango-sw's initial EFB: color 0, z at the far end.
+        let full = [0, 0, EFB_WIDTH as u32 - 1, EFB_HEIGHT as u32 - 1];
+        r.push_clear([0.0; 4], Z_FAR, full);
+        r.flush(None);
+        Ok(r)
+    }
+
+    /// The adapter this renderer uses.
+    pub fn adapter(&self) -> &device::AdapterSummary {
+        &self.gpu.info
+    }
+
+    fn uniform_stride(&self) -> u64 {
+        self.gpu.device.limits().min_uniform_buffer_offset_alignment as u64
+    }
+
+    fn push_uniform(&mut self, bytes: &[u8]) -> u32 {
+        let at = align(self.uniforms.len() as u64, self.uniform_stride());
+        self.uniforms.resize(at as usize, 0);
+        self.uniforms.extend_from_slice(bytes);
+        at as u32
+    }
+
+    fn push_clear(&mut self, color: [f32; 4], z: f32, scissor: [u32; 4]) {
+        let mut b: Vec<u8> = color.iter().flat_map(|c| c.to_le_bytes()).collect();
+        b.extend([z, 0.0, 0.0, 0.0].iter().flat_map(|c| c.to_le_bytes()));
+        let uniform = self.push_uniform(&b);
+        self.cmds.push(Cmd::Clear { uniform, scissor });
+    }
+
+    /// The `Draw` block for this draw (uber.wgsl's layout).
+    fn draw_block(&self, state: &GxState) -> Vec<u8> {
+        let bp = &state.bp;
+        let mut w = vec![0u32; (DRAW_BYTES / 4) as usize];
+        let n = ((bp[0x00] >> 10) & 15) + 1;
+        for s in 0..16usize {
+            let tref = (bp[0x28 + s / 2] >> (12 * (s & 1))) & 0xFFF;
+            let ksel = bp[0xF6 + s / 2] >> (10 * (s & 1));
+            w[4 * s] = bp[0xC0 + 2 * s];
+            w[4 * s + 1] = bp[0xC1 + 2 * s];
+            w[4 * s + 2] = tref;
+            w[4 * s + 3] = ((ksel >> 4) & 31) | ((ksel >> 9) & 31) << 5;
+        }
+        for t in 0..4usize {
+            let (lo, hi) = (bp[0xF6 + 2 * t], bp[0xF7 + 2 * t]);
+            w[64 + 4 * t..68 + 4 * t].copy_from_slice(&[lo & 3, (lo >> 2) & 3, hi & 3, (hi >> 2) & 3]);
+        }
+        for i in 0..4 {
+            for c in 0..4 {
+                w[80 + 4 * i + c] = self.shadow.tev_regs[i][c] as u32;
+                w[96 + 4 * i + c] = self.shadow.konst[i][c] as u32;
+            }
+        }
+        let const_alpha = if bp[0x42] & 0x100 != 0 { 0x100 | (bp[0x42] & 0xFF) } else { 0 };
+        w[112..116].copy_from_slice(&[n, bp[0xF3], bp[0x43] & 7, const_alpha]);
+        let fog = Fog::new(state);
+        let (center, samples) = fog.range.unwrap_or((0.0, [0.0; 10]));
+        w[116..120].copy_from_slice(&[fog.sel, fog.ortho as u32, fog.b_shf, fog.range.is_some() as u32]);
+        w[120..124].copy_from_slice(&[fog.a.to_bits(), fog.b_mag.to_bits(), fog.c.to_bits(), center.to_bits()]);
+        w[124..128].copy_from_slice(&[fog.color[0].to_bits(), fog.color[1].to_bits(), fog.color[2].to_bits(), 0]);
+        for (i, k) in samples.iter().enumerate() {
+            w[128 + i] = k.to_bits();
+        }
+        w[140..144].copy_from_slice(&[(EFB_WIDTH as f32).to_bits(), (EFB_HEIGHT as f32).to_bits(), (self.scale as f32).to_bits(), 0]);
+        words(&w)
+    }
+
+    /// The pixel engine's state for a draw: blending (or what of the logic ops a blend can do),
+    /// the write mask, z.
+    fn pipe_key(state: &GxState) -> (PipeKey, f64) {
+        let (zmode, cmode0, cmode1, fmt) = (state.bp[0x40], state.bp[0x41], state.bp[0x42], state.bp[0x43] & 7);
+        // Factors: 0 zero, 1 one, 2 src, 3 1-src, 4 src alpha, 5 1-src alpha, 6 dst alpha,
+        // 7 1-dst alpha, 8 dst, 9 1-dst, 10 constant. Ops: 0 add, 1 reverse subtract.
+        let gx = |f: u32, source: bool| -> u8 {
+            match f {
+                0 => 0,
+                1 => 1,
+                // "The other side's color".
+                2 => if source { 8 } else { 2 },
+                3 => if source { 9 } else { 3 },
+                4 => 4,
+                5 => 5,
+                6 => 6,
+                _ => 7,
+            }
+        };
+        let mut blend = None;
+        let mut write_mask = 0;
+        if cmode0 & 0x08 != 0 {
+            write_mask |= 0b0111;
+        }
+        let alpha_kept = fmt == 1;
+        let const_alpha = cmode1 & 0x100 != 0;
+        if alpha_kept && (cmode0 & 0x10 != 0 || const_alpha) {
+            write_mask |= 0b1000;
+        }
+        if cmode0 & 1 != 0 {
+            let c = if cmode0 & (1 << 11) != 0 { (1, 1, 1) } else { (gx((cmode0 >> 8) & 7, true), gx((cmode0 >> 5) & 7, false), 0) };
+            blend = Some(BlendKey { color: c, alpha: c });
+        } else if cmode0 & 2 != 0 {
+            // Logic ops: wgpu has none; the ones a blend can express (the rest take the
+            // programmable path, a later step, and draw as a copy until then).
+            let c = match (cmode0 >> 12) & 15 {
+                0 => Some((0, 0, 0)),
+                5 => Some((0, 1, 0)),
+                _ => None,
+            };
+            blend = c.map(|c| BlendKey { color: c, alpha: c });
+        }
+        // PE_CMODE1's constant alpha replaces the blended alpha: the shader writes it (misc.w),
+        // and the alpha component is a plain write. A color blend by source alpha then sees the
+        // constant, not the TEV's alpha: the programmable path's case (a later step).
+        if const_alpha && let Some(b) = blend.as_mut() {
+            b.alpha = (1, 0, 0);
+        }
+        let blend_constant = 0.0;
+        let _ = cmode1;
+        let ztest = zmode & 1 != 0;
+        let key = PipeKey {
+            blend,
+            write_mask,
+            depth_compare: ztest.then_some((zmode >> 1) & 7),
+            depth_write: ztest && zmode & 0x10 != 0,
+        };
+        (key, blend_constant)
+    }
+
+    fn pipeline(&mut self, key: PipeKey) -> &wgpu::RenderPipeline {
+        if !self.pipelines.contains_key(&key) {
+            let factor = |f: u8| match f {
+                0 => wgpu::BlendFactor::Zero,
+                1 => wgpu::BlendFactor::One,
+                2 => wgpu::BlendFactor::Src,
+                3 => wgpu::BlendFactor::OneMinusSrc,
+                4 => wgpu::BlendFactor::SrcAlpha,
+                5 => wgpu::BlendFactor::OneMinusSrcAlpha,
+                6 => wgpu::BlendFactor::DstAlpha,
+                7 => wgpu::BlendFactor::OneMinusDstAlpha,
+                8 => wgpu::BlendFactor::Dst,
+                9 => wgpu::BlendFactor::OneMinusDst,
+                _ => wgpu::BlendFactor::Constant,
+            };
+            let component = |(s, d, op): (u8, u8, u8)| wgpu::BlendComponent {
+                src_factor: factor(s),
+                dst_factor: factor(d),
+                operation: if op == 1 { wgpu::BlendOperation::ReverseSubtract } else { wgpu::BlendOperation::Add },
+            };
+            let compare = |c: u32| match c {
+                0 => wgpu::CompareFunction::Never,
+                1 => wgpu::CompareFunction::Less,
+                2 => wgpu::CompareFunction::Equal,
+                3 => wgpu::CompareFunction::LessEqual,
+                4 => wgpu::CompareFunction::Greater,
+                5 => wgpu::CompareFunction::NotEqual,
+                6 => wgpu::CompareFunction::GreaterEqual,
+                _ => wgpu::CompareFunction::Always,
+            };
+            let attrs: Vec<wgpu::VertexAttribute> = (0..11)
+                .map(|i| wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 16 * i as u64, shader_location: i })
+                .collect();
+            let p = self.gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("uber"),
+                layout: Some(&self.draw_layout),
+                vertex: wgpu::VertexState {
+                    module: &self.uber,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: (VERTEX_FLOATS * 4) as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &attrs,
+                    })],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(key.depth_write),
+                    depth_compare: Some(key.depth_compare.map(compare).unwrap_or(wgpu::CompareFunction::Always)),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.uber,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: COLOR_FORMAT,
+                        blend: key.blend.map(|b| wgpu::BlendState { color: component(b.color), alpha: component(b.alpha) }),
+                        write_mask: wgpu::ColorWrites::from_bits_truncate(key.write_mask),
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+            self.pipelines.insert(key, p);
+        }
+        &self.pipelines[&key]
+    }
+
+    /// Upload the batch and record it (and `then`, a copy, after it) in one submission.
+    fn flush(&mut self, then: Option<&dyn Fn(&GpuRenderer, &mut wgpu::CommandEncoder)>) {
+        let dev = self.gpu.device.clone();
+        let queue = self.gpu.queue.clone();
+        let grow = |buf: &mut Option<wgpu::Buffer>, need: u64, usage: wgpu::BufferUsages, label: &str| {
+            if buf.as_ref().is_none_or(|b| b.size() < need) {
+                *buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: align(need.max(1 << 16), 1 << 16).next_power_of_two(),
+                    usage: usage | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+            }
+        };
+        if !self.cmds.is_empty() {
+            let vbytes: Vec<u8> = self.verts.iter().flat_map(|f| f.to_le_bytes()).collect();
+            // Room for one more block past the last offset, as the binding size demands.
+            self.uniforms.resize(self.uniforms.len() + DRAW_BYTES as usize, 0);
+            grow(&mut self.vbuf, vbytes.len() as u64, wgpu::BufferUsages::VERTEX, "vertices");
+            grow(&mut self.ubuf, self.uniforms.len() as u64, wgpu::BufferUsages::UNIFORM, "uniforms");
+            if !vbytes.is_empty() {
+                queue.write_buffer(self.vbuf.as_ref().unwrap(), 0, &vbytes);
+            }
+            queue.write_buffer(self.ubuf.as_ref().unwrap(), 0, &self.uniforms);
+        }
+        let keys: Vec<PipeKey> = self.cmds.iter().filter_map(|c| if let Cmd::Draw { key, .. } = c { Some(*key) } else { None }).collect();
+        for k in keys {
+            self.pipeline(k);
+        }
+        let mut enc = dev.create_command_encoder(&Default::default());
+        if !self.cmds.is_empty() {
+            let ubuf = self.ubuf.as_ref().unwrap();
+            let binding = |size: u64| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: ubuf, offset: 0, size: wgpu::BufferSize::new(size) });
+            let draw_bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("draw uniforms"),
+                layout: &self.uniform_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: binding(DRAW_BYTES) }],
+            });
+            let clear_bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("clear uniforms"),
+                layout: &self.clear_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: binding(CLEAR_BYTES) }],
+            });
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("efb"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.efb_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if let Some(v) = self.vbuf.as_ref() {
+                pass.set_vertex_buffer(0, v.slice(..));
+            }
+            let s = self.scale;
+            for c in &self.cmds {
+                match c {
+                    Cmd::Draw { key, first, count, uniform, scissor, blend_constant } => {
+                        pass.set_pipeline(&self.pipelines[key]);
+                        pass.set_bind_group(0, &draw_bg, &[*uniform]);
+                        pass.set_scissor_rect(scissor[0] * s, scissor[1] * s, (scissor[2] - scissor[0] + 1) * s, (scissor[3] - scissor[1] + 1) * s);
+                        pass.set_blend_constant(wgpu::Color { r: *blend_constant, g: *blend_constant, b: *blend_constant, a: *blend_constant });
+                        pass.draw(*first..*first + *count, 0..1);
+                    }
+                    Cmd::Clear { uniform, scissor } => {
+                        pass.set_pipeline(&self.clear_pipeline);
+                        pass.set_bind_group(0, &clear_bg, &[*uniform]);
+                        pass.set_scissor_rect(scissor[0] * s, scissor[1] * s, (scissor[2] - scissor[0] + 1) * s, (scissor[3] - scissor[1] + 1) * s);
+                        pass.draw(0..3, 0..1);
+                    }
+                }
+            }
+        }
+        if let Some(f) = then {
+            f(self, &mut enc);
+        }
+        queue.submit([enc.finish()]);
+        self.verts.clear();
+        self.uniforms.clear();
+        self.cmds.clear();
+    }
+
+    /// An EFB-to-XFB copy into the pool (mango-sw's display copy).
+    fn xfb_copy(&mut self, state: &GxState, ram: &[u8]) {
+        let cmd = state.bp[0x52];
+        let (sx, sy) = (state.bp[0x49] & 0x3FF, (state.bp[0x49] >> 10) & 0x3FF);
+        let (w, h) = ((state.bp[0x4A] & 0x3FF) + 1, ((state.bp[0x4A] >> 10) & 0x3FF) + 1);
+        let dest = ((state.bp[0x4B] & 0x00FF_FFFF) << 5) & 0x01FF_FFFF;
+        let stride = (state.bp[0x4D] & 0x3FF) * 32;
+        let scale = if cmd & (1 << 10) != 0 { (state.bp[0x4E] & 0x1FF).max(1) as f32 } else { 256.0 };
+        let out_h = ((h as f32) * 256.0 / scale) as u32;
+        let pair_w = w & !1;
+        if pair_w == 0 || out_h == 0 {
+            return;
+        }
+        let gamma = (cmd >> 7) & 3;
+        let (f0, f1) = (state.bp[0x53], state.bp[0x54]);
+        let c = |v: u32, k: u32| (v >> (6 * k)) & 0x3F;
+        let weights = [c(f0, 0) + c(f0, 1), c(f0, 2) + c(f0, 3) + c(f1, 0), c(f1, 1) + c(f1, 2)];
+        let mut k = vec![0u32; 16 + 256];
+        k[0..4].copy_from_slice(&[sx, sy, pair_w, out_h]);
+        k[4..8].copy_from_slice(&[cmd & 1, (cmd >> 1) & 1, (state.bp[0x43] & 7 == 3) as u32, h]);
+        k[8..12].copy_from_slice(&[weights[0], weights[1], weights[2], (gamma != 0) as u32]);
+        k[12] = (scale / 256.0).to_bits();
+        let g = if gamma == 1 { 1.7f32 } else { 2.2 };
+        for v in 0..256u32 {
+            // mango-sw's gamma, the same expression.
+            k[16 + v as usize] = if gamma != 0 { (255.0 * (v as f32 / 255.0).powf(1.0 / g) + 0.5) as u8 as u32 } else { v };
+        }
+        let dev = self.gpu.device.clone();
+        let texture = dev.create_texture(&wgpu::TextureDescriptor {
+            label: Some("xfb"),
+            size: wgpu::Extent3d { width: pair_w, height: out_h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: COLOR_FORMAT,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let kbuf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("copy params"),
+            size: (k.len() * 4) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.gpu.queue.write_buffer(&kbuf, 0, &words(&k));
+        let out_view = texture.create_view(&Default::default());
+        let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("copy"),
+            layout: &self.copy_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: kbuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.efb_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.depth_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&out_view) },
+            ],
+        });
+        let groups = (pair_w / 2).div_ceil(8);
+        let rows = out_h.div_ceil(8);
+        self.flush(Some(&|r: &GpuRenderer, enc: &mut wgpu::CommandEncoder| {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&r.copy_pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(groups, rows, 1);
+        }));
+        let entry = XfbEntry {
+            dest,
+            stride,
+            width: pair_w,
+            height: out_h,
+            texture,
+            pixels: None,
+            ram_hash: ram_hash(ram, dest, out_h * stride),
+        };
+        // A copy to the same place replaces the old one; overlapping ones are dropped.
+        let end = dest + out_h * stride;
+        self.xfb.retain(|e| e.dest + e.height * e.stride <= dest || e.dest >= end);
+        self.xfb.push(entry);
+    }
+
+    /// Read an XFB entry back (once).
+    fn read_back(&mut self, i: usize) {
+        if self.xfb[i].pixels.is_some() {
+            return;
+        }
+        let (w, h) = (self.xfb[i].width, self.xfb[i].height);
+        let row = align(w as u64 * 4, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64);
+        let dev = &self.gpu.device;
+        let buf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: row * h as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = dev.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &self.xfb[i].texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: Some(h) },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        self.gpu.queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = dev.poll(wgpu::PollType::wait_indefinitely());
+        let mapped = slice.get_mapped_range().expect("readback mapped");
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h as usize {
+            px.extend_from_slice(&mapped[y * row as usize..y * row as usize + (w * 4) as usize]);
+        }
+        drop(mapped);
+        buf.unmap();
+        self.xfb[i].pixels = Some(px);
+    }
+}
+
+impl Renderer for GpuRenderer {
+    fn draw(&mut self, state: &GxState, _ram: &[u8], prim: Primitive, vertices: &[Vertex]) {
+        let tris = geom::triangles(state, prim, vertices);
+        if tris.is_empty() {
+            return;
+        }
+        let (s0, s1) = (state.bp[0x20], state.bp[0x21]);
+        let sc = [((s0 >> 12) & 0x7FF) as i32 - 342, (s0 & 0x7FF) as i32 - 342, ((s1 >> 12) & 0x7FF) as i32 - 342, (s1 & 0x7FF) as i32 - 342];
+        let (x0, y0) = (sc[0].max(0), sc[1].max(0));
+        let (x1, y1) = (sc[2].min(EFB_WIDTH as i32 - 1), sc[3].min(EFB_HEIGHT as i32 - 1));
+        if x0 > x1 || y0 > y1 {
+            return;
+        }
+        self.draws += 1;
+        let first = (self.verts.len() / VERTEX_FLOATS) as u32;
+        let push = |verts: &mut Vec<f32>, v: &ScreenVertex| {
+            verts.extend_from_slice(&[v.x, v.y, v.z, v.attr[0]]);
+            verts.extend_from_slice(&v.attr[1..9]);
+            for t in 0..8 {
+                verts.extend_from_slice(&v.attr[9 + 3 * t..12 + 3 * t]);
+                verts.push(0.0);
+            }
+        };
+        for t in &tris {
+            for v in t {
+                push(&mut self.verts, v);
+            }
+        }
+        let block = self.draw_block(state);
+        let uniform = self.push_uniform(&block);
+        let (key, blend_constant) = Self::pipe_key(state);
+        self.cmds.push(Cmd::Draw {
+            key,
+            first,
+            count: 3 * tris.len() as u32,
+            uniform,
+            scissor: [x0 as u32, y0 as u32, x1 as u32, y1 as u32],
+            blend_constant,
+        });
+    }
+
+    fn efb_copy(&mut self, state: &GxState, ram: &mut [u8]) {
+        self.copies += 1;
+        let cmd = state.bp[0x52];
+        if cmd & (1 << 14) != 0 {
+            self.xfb_copy(state, ram);
+        }
+        // EFB-to-texture copies arrive with step 4.
+        if cmd & (1 << 11) != 0 {
+            let (sx, sy) = (state.bp[0x49] & 0x3FF, (state.bp[0x49] >> 10) & 0x3FF);
+            let (w, h) = ((state.bp[0x4A] & 0x3FF) + 1, ((state.bp[0x4A] >> 10) & 0x3FF) + 1);
+            let (x1, y1) = ((sx + w).min(EFB_WIDTH as u32), (sy + h).min(EFB_HEIGHT as u32));
+            if sx < x1 && sy < y1 {
+                let (ar, gb, zc) = (state.bp[0x4F], state.bp[0x50], state.bp[0x51] & 0x00FF_FFFF);
+                let c = mango_sw::quantize(state.bp[0x43] & 7, [ar as u8, (gb >> 8) as u8, gb as u8, (ar >> 8) as u8]);
+                self.push_clear(c.map(|v| v as f32), zc as f32 / 16_777_216.0, [sx, sy, x1 - 1, y1 - 1]);
+            }
+        }
+        self.flush(None);
+    }
+
+    fn bp_written(&mut self, state: &GxState, ram: &mut [u8], reg: u8) {
+        self.shadow.bp_written(state, ram, reg);
+    }
+
+    fn frame(&mut self, layout: &ScanLayout, ram: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+        if !layout.enabled {
+            return None;
+        }
+        // Drop the entries the CPU has written over since their copy.
+        self.xfb.retain(|e| ram_hash(ram, e.dest, e.height * e.stride) == e.ram_hash);
+        if self.xfb.is_empty() {
+            return None;
+        }
+        let (width, height) = (layout.width, layout.height);
+        // The VI's own scan-out of RAM first (a game's CPU-drawn lines), then the pool's lines.
+        let mut out = vec![0u8; (width * height * 4) as usize];
+        for p in out.chunks_exact_mut(4) {
+            p[3] = 0xFF;
+        }
+        for y in 0..height {
+            let line = layout.line_address(y);
+            let held = self.xfb.iter().position(|e| line >= e.dest && line < e.dest + e.height * e.stride && (line - e.dest) % e.stride.max(1) == 0);
+            match held {
+                Some(i) => {
+                    self.read_back(i);
+                    let e = &self.xfb[i];
+                    let row = (line - e.dest) / e.stride.max(1);
+                    let px = e.pixels.as_ref().unwrap();
+                    let n = width.min(e.width) as usize * 4;
+                    let src = &px[(row * e.width * 4) as usize..][..n];
+                    let o = (y * width * 4) as usize;
+                    out[o..o + n].copy_from_slice(src);
+                }
+                None => {
+                    for x in (0..width).step_by(2) {
+                        let a = (line + x * 2) as usize;
+                        if a + 4 > ram.len() {
+                            continue;
+                        }
+                        let (y1, cb, y2, cr) = (ram[a], ram[a + 1], ram[a + 2], ram[a + 3]);
+                        let o = ((y * width + x) * 4) as usize;
+                        out[o..o + 3].copy_from_slice(&mango_core::vi::ycbcr_to_rgb(y1, cb, cr));
+                        out[o + 4..o + 7].copy_from_slice(&mango_core::vi::ycbcr_to_rgb(y2, cb, cr));
+                    }
+                }
+            }
+        }
+        Some((width, height, out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every shader parses and validates with naga (no GPU needed: CI's Linux runner has none).
+    #[test]
+    fn shaders_validate() {
+        for (name, src) in [("uber", include_str!("uber.wgsl")), ("clear", include_str!("clear.wgsl")), ("copy", include_str!("copy.wgsl"))] {
+            let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}.wgsl: {}", e.emit_to_string(src)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::default())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{name}.wgsl: {}", e.emit_to_string(src)));
+        }
+    }
+
+    /// The Draw block's size matches uber.wgsl's struct (naga's layout of it).
+    #[test]
+    fn draw_block_matches_the_shader() {
+        let src = include_str!("uber.wgsl");
+        let module = naga::front::wgsl::parse_str(src).unwrap();
+        let draw = module.types.iter().find(|(_, t)| t.name.as_deref() == Some("Draw")).expect("struct Draw").1;
+        let naga::TypeInner::Struct { span, .. } = draw.inner else { panic!() };
+        assert_eq!(span as u64, DRAW_BYTES);
+        let clear_src = include_str!("clear.wgsl");
+        let clear = naga::front::wgsl::parse_str(clear_src).unwrap();
+        let c = clear.types.iter().find(|(_, t)| t.name.as_deref() == Some("Clear")).unwrap().1;
+        let naga::TypeInner::Struct { span, .. } = c.inner else { panic!() };
+        assert_eq!(span as u64, CLEAR_BYTES);
+    }
+
+    #[test]
+    fn logic_ops_that_blends_express() {
+        let mut st = GxState::default();
+        // Logic op clear (0): zero; noop (5): keep the destination.
+        st.bp[0x41] = 0x02 | 0x08;
+        assert_eq!(GpuRenderer::pipe_key(&st).0.blend, Some(BlendKey { color: (0, 0, 0), alpha: (0, 0, 0) }));
+        st.bp[0x41] = 0x02 | 0x08 | (5 << 12);
+        assert_eq!(GpuRenderer::pipe_key(&st).0.blend, Some(BlendKey { color: (0, 1, 0), alpha: (0, 1, 0) }));
+        // Blend: source alpha, inverse source alpha (sf 4, df 5).
+        st.bp[0x41] = 0x01 | 0x08 | (4 << 8) | (5 << 5);
+        assert_eq!(GpuRenderer::pipe_key(&st).0.blend, Some(BlendKey { color: (4, 5, 0), alpha: (4, 5, 0) }));
+        // RGB8 never writes alpha; RGBA6 does when asked.
+        st.bp[0x41] |= 0x10;
+        assert_eq!(GpuRenderer::pipe_key(&st).0.write_mask, 0b0111);
+        st.bp[0x43] = 1;
+        assert_eq!(GpuRenderer::pipe_key(&st).0.write_mask, 0b1111);
+    }
+}
+
+/// Put the GPU renderer behind `gc`'s graphics processor, or say why not.
+pub fn install(gc: &mut mango_core::Gamecube) -> Result<String, String> {
+    let r = GpuRenderer::new()?;
+    let name = r.adapter().to_string();
+    gc.bus.gx.renderer = Box::new(r);
+    Ok(name)
 }

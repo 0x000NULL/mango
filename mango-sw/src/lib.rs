@@ -17,6 +17,7 @@
 //! 0/6/12/18, BP 54h bits 0/6/12), applied as line above (W0+W1), line (W2-W4), line below
 //! (W5+W6) over 64.
 
+pub mod geom;
 pub mod ind;
 pub mod tev;
 pub mod tex;
@@ -25,9 +26,9 @@ pub mod xform;
 use mango_core::Gamecube;
 use mango_core::gx::vertex::Vertex;
 use mango_core::gx::{GxState, Primitive, Renderer};
+use geom::ScreenVertex;
 use tev::Tev;
 use tex::{TLUT_BYTES, TexMap};
-use xform::XfVertex;
 
 pub const EFB_WIDTH: usize = 640;
 pub const EFB_HEIGHT: usize = 528;
@@ -42,25 +43,53 @@ pub fn install(gc: &mut Gamecube) {
     gc.bus.gx.renderer = Box::new(SwRenderer::new());
 }
 
-/// Interpolants per vertex: 1/w, two colors (RGBA), eight texture coordinates (s, t, q), all
-/// divided by w; then screen z (not divided).
-const N_ATTR: usize = 1 + 8 + 24;
+/// The state BP writes leave outside GxState's register file: the TLUT (TMEM's palette half,
+/// loaded by BP 65h) and the TEV's color registers and konst colors (BP E0h-E7h, each write
+/// setting two components of a register or a konst color). Both renderers keep one.
+#[derive(Clone)]
+pub struct Shadow {
+    pub tlut: Vec<u8>,
+    pub tev_regs: [[i32; 4]; 4],
+    pub konst: [[i32; 4]; 4],
+}
 
-#[derive(Clone, Copy)]
-struct ScreenVertex {
-    x: f32,
-    y: f32,
-    z: f32,
-    attr: [f32; N_ATTR],
+impl Default for Shadow {
+    fn default() -> Self {
+        Shadow { tlut: vec![0; TLUT_BYTES], tev_regs: [[0; 4]; 4], konst: [[0; 4]; 4] }
+    }
+}
+
+impl Shadow {
+    pub fn bp_written(&mut self, state: &GxState, ram: &[u8], reg: u8) {
+        match reg {
+            0x65 => tex::load_tlut(state, ram, &mut self.tlut),
+            0xE0..=0xE7 => {
+                // TEV_REGISTERL/H n: type bit 23 picks the konst color (1) or the register (0).
+                let v = state.bp[reg as usize];
+                let n = ((reg - 0xE0) / 2) as usize;
+                let lo = (v & 0x7FF) as i32;
+                let hi = ((v >> 12) & 0x7FF) as i32;
+                let s11 = |x: i32| (x << 21) >> 21;
+                let target = if v & (1 << 23) != 0 { &mut self.konst[n] } else { &mut self.tev_regs[n] };
+                let (a, b) = if reg & 1 == 0 { (0, 3) } else { (2, 1) };
+                if v & (1 << 23) != 0 {
+                    target[a] = lo & 0xFF;
+                    target[b] = hi & 0xFF;
+                } else {
+                    target[a] = s11(lo);
+                    target[b] = s11(hi);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 pub struct SwRenderer {
     /// RGBA8 per pixel, already reduced to the EFB format's precision.
     color: Vec<[u8; 4]>,
     depth: Vec<u32>,
-    tlut: Vec<u8>,
-    tev_regs: [[i32; 4]; 4],
-    konst: [[i32; 4]; 4],
+    shadow: Shadow,
     /// Diagnostics.
     pub triangles: u64,
     pub pixels: u64,
@@ -93,9 +122,7 @@ impl SwRenderer {
         SwRenderer {
             color: vec![[0, 0, 0, 0]; EFB_WIDTH * EFB_HEIGHT],
             depth: vec![0x00FF_FFFF; EFB_WIDTH * EFB_HEIGHT],
-            tlut: vec![0; TLUT_BYTES],
-            tev_regs: [[0; 4]; 4],
-            konst: [[0; 4]; 4],
+            shadow: Shadow::default(),
             triangles: 0,
             pixels: 0,
             copies: 0,
@@ -119,7 +146,7 @@ impl SwRenderer {
         let scissor =
             [((s0 >> 12) & 0x7FF) as i32 - 342, (s0 & 0x7FF) as i32 - 342, ((s1 >> 12) & 0x7FF) as i32 - 342, (s1 & 0x7FF) as i32 - 342];
         DrawState {
-            tev: Tev::new(state, self.tev_regs, self.konst),
+            tev: Tev::new(state, self.shadow.tev_regs, self.shadow.konst),
             maps,
             tex_scale,
             scissor,
@@ -133,68 +160,8 @@ impl SwRenderer {
         }
     }
 
-    fn to_screen(state: &GxState, v: &XfVertex) -> ScreenVertex {
-        let s = xform::to_screen(state, v.clip);
-        let inv_w = 1.0 / v.clip[3];
-        let mut attr = [0.0; N_ATTR];
-        attr[0] = inv_w;
-        for c in 0..2 {
-            for i in 0..4 {
-                attr[1 + 4 * c + i] = v.color[c][i] * inv_w;
-            }
-        }
-        for t in 0..8 {
-            for i in 0..3 {
-                attr[9 + 3 * t + i] = v.tex[t][i] * inv_w;
-            }
-        }
-        ScreenVertex { x: s[0], y: s[1], z: s[2], attr }
-    }
-
-    /// Clip a triangle against the near plane (z >= -w) and draw what is left.
-    fn triangle(&mut self, state: &GxState, ram: &[u8], ds: &DrawState, tri: [&XfVertex; 3], cull: bool) {
-        let inside = |v: &XfVertex| v.clip[2] + v.clip[3] >= 0.0 && v.clip[3] > 1e-7;
-        let mut poly: Vec<XfVertex> = tri.iter().map(|v| **v).collect();
-        if !tri.iter().all(|v| inside(v)) {
-            let mut out = Vec::with_capacity(4);
-            for i in 0..poly.len() {
-                let (a, b) = (&poly[i], &poly[(i + 1) % poly.len()]);
-                let (da, db) = (a.clip[2] + a.clip[3], b.clip[2] + b.clip[3]);
-                if da >= 0.0 {
-                    out.push(*a);
-                }
-                if (da >= 0.0) != (db >= 0.0) {
-                    let t = da / (da - db);
-                    out.push(lerp_vertex(a, b, t));
-                }
-            }
-            poly = out.into_iter().filter(|v| v.clip[3] > 1e-7).collect();
-        }
-        if poly.len() < 3 {
-            return;
-        }
-        let sv: Vec<ScreenVertex> = poly.iter().map(|v| Self::to_screen(state, v)).collect();
-        for i in 1..sv.len() - 1 {
-            self.raster(state, ram, ds, [sv[0], sv[i], sv[i + 1]], cull);
-        }
-    }
-
-    fn raster(&mut self, state: &GxState, ram: &[u8], ds: &DrawState, mut v: [ScreenVertex; 3], cull: bool) {
-        let area = (v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y);
-        if area == 0.0 || !area.is_finite() {
-            return;
-        }
-        if cull {
-            match (state.bp[0x00] >> 14) & 3 {
-                1 if area < 0.0 => return,
-                2 if area > 0.0 => return,
-                3 => return,
-                _ => {}
-            }
-        }
-        if area < 0.0 {
-            v.swap(1, 2);
-        }
+    /// One triangle from `geom` (culled, positive area).
+    fn raster(&mut self, ram: &[u8], ds: &DrawState, v: [ScreenVertex; 3]) {
         self.triangles += 1;
         let [sx0, sy0, sx1, sy1] = ds.scissor;
         let minx = v.iter().map(|p| p.x).fold(f32::MAX, f32::min).floor().max(sx0.max(0) as f32) as i32;
@@ -222,7 +189,7 @@ impl SwRenderer {
             [a, b, f0 - a * x0 - b * y0]
         };
         let zp = plane(v[0].z, v[1].z, v[2].z);
-        let ap: Vec<[f32; 3]> = (0..N_ATTR).map(|i| plane(v[0].attr[i], v[1].attr[i], v[2].attr[i])).collect();
+        let ap: Vec<[f32; 3]> = (0..geom::N_ATTR).map(|i| plane(v[0].attr[i], v[1].attr[i], v[2].attr[i])).collect();
         let eval = |p: &[f32; 3], x: f32, y: f32| p[0] * x + p[1] * y + p[2];
 
         for py in miny..maxy {
@@ -272,7 +239,7 @@ impl SwRenderer {
             (s / q * ds.tex_scale[t][0], tt / q * ds.tex_scale[t][1])
         };
         let maps = &ds.maps;
-        let tlut = &self.tlut;
+        let tlut = &self.shadow.tlut;
         let mut prev = (0.0, 0.0);
         let color = ds.tev.shade(&ras, |s, st| {
             let m = &maps[st.tex_map.unwrap_or(0)];
@@ -323,60 +290,6 @@ impl SwRenderer {
             out[3] = ds.cmode1 as u8;
         }
         self.color[at] = quantize(ds.fmt, out);
-    }
-
-    fn draw_points_and_lines(&mut self, state: &GxState, ram: &[u8], ds: &DrawState, xv: &[XfVertex], prim: Primitive) {
-        let lp = state.bp[0x22];
-        let line_w = ((lp & 0xFF) as f32 / 6.0).max(1.0);
-        let point_w = (((lp >> 8) & 0xFF) as f32 / 6.0).max(1.0);
-        let quad = |this: &mut Self, a: &XfVertex, b: &XfVertex, width: f32, point: bool| {
-            let (sa, sb) = (xform::to_screen(state, a.clip), xform::to_screen(state, b.clip));
-            let h = width / 2.0;
-            // Offsets in screen pixels, turned back into clip space at each vertex's w.
-            let (ox, oy) = if point {
-                (h, h)
-            } else if (sb[0] - sa[0]).abs() >= (sb[1] - sa[1]).abs() {
-                (0.0, h)
-            } else {
-                (h, 0.0)
-            };
-            let vx = f32::from_bits(state.xf_reg(0x1A));
-            let vy = f32::from_bits(state.xf_reg(0x1B));
-            let shift = |v: &XfVertex, dx: f32, dy: f32| {
-                let mut o = *v;
-                if vx != 0.0 {
-                    o.clip[0] += dx / vx * v.clip[3];
-                }
-                if vy != 0.0 {
-                    o.clip[1] += dy / vy * v.clip[3];
-                }
-                o
-            };
-            let (p0, p1, p2, p3) = if point {
-                (shift(a, -ox, -oy), shift(a, ox, -oy), shift(a, ox, oy), shift(a, -ox, oy))
-            } else {
-                (shift(a, -ox, -oy), shift(b, -ox, -oy), shift(b, ox, oy), shift(a, ox, oy))
-            };
-            this.triangle(state, ram, ds, [&p0, &p1, &p2], false);
-            this.triangle(state, ram, ds, [&p0, &p2, &p3], false);
-        };
-        match prim {
-            Primitive::Lines => {
-                for p in xv.chunks_exact(2) {
-                    quad(self, &p[0], &p[1], line_w, false);
-                }
-            }
-            Primitive::LineStrip => {
-                for p in xv.windows(2) {
-                    quad(self, &p[0], &p[1], line_w, false);
-                }
-            }
-            _ => {
-                for p in xv {
-                    quad(self, p, p, point_w, true);
-                }
-            }
-        }
     }
 
     /// BP 52h.
@@ -514,7 +427,7 @@ impl SwRenderer {
 }
 
 /// Pixels between range-adjustment samples: ten of them span a 640-wide screen's half.
-const RANGE_STEP: f32 = 32.0;
+pub const RANGE_STEP: f32 = 32.0;
 
 /// Fog (US6580430B1, YAGCD TEV_FOG_PARAM_0-3 and TEV_FOG_COLOR): screen z to eye z, times the
 /// range adjustment, less c, clamped to 0-1, through one of the five density functions, then the
@@ -523,16 +436,16 @@ const RANGE_STEP: f32 = 32.0;
 /// (centre in bits 0-9, biased by 342 like screen x; enable bit 10) and E9h-EDh (two 12-bit
 /// samples each, low first): Wind Waker's values, observed.
 #[derive(Clone, Copy, Debug)]
-struct Fog {
-    sel: u32,
-    ortho: bool,
-    a: f32,
-    b_mag: f32,
-    b_shf: u32,
-    c: f32,
-    color: [f32; 3],
+pub struct Fog {
+    pub sel: u32,
+    pub ortho: bool,
+    pub a: f32,
+    pub b_mag: f32,
+    pub b_shf: u32,
+    pub c: f32,
+    pub color: [f32; 3],
     /// Range adjustment (US6580430B1): the screen x centre and the ten u4.8 samples, or None.
-    range: Option<(f32, [f32; 10])>,
+    pub range: Option<(f32, [f32; 10])>,
 }
 
 fn s11e8(v: u32) -> f32 {
@@ -541,7 +454,7 @@ fn s11e8(v: u32) -> f32 {
 }
 
 impl Fog {
-    fn new(state: &GxState) -> Fog {
+    pub fn new(state: &GxState) -> Fog {
         let p3 = state.bp[0xF1];
         let col = state.bp[0xF2];
         Fog {
@@ -591,24 +504,6 @@ impl Fog {
         let mix = |i: usize| (c[i] as f32 * (1.0 - f) + self.color[i] * f + 0.5).clamp(0.0, 255.0) as u8;
         [mix(0), mix(1), mix(2), c[3]]
     }
-}
-
-fn lerp_vertex(a: &XfVertex, b: &XfVertex, t: f32) -> XfVertex {
-    let mut o = *a;
-    for i in 0..4 {
-        o.clip[i] = a.clip[i] + (b.clip[i] - a.clip[i]) * t;
-    }
-    for c in 0..2 {
-        for i in 0..4 {
-            o.color[c][i] = a.color[c][i] + (b.color[c][i] - a.color[c][i]) * t;
-        }
-    }
-    for k in 0..8 {
-        for i in 0..3 {
-            o.tex[k][i] = a.tex[k][i] + (b.tex[k][i] - a.tex[k][i]) * t;
-        }
-    }
-    o
 }
 
 fn compare(func: u32, a: u32, b: u32) -> bool {
@@ -676,7 +571,7 @@ fn blend(cmode: u32, src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
 }
 
 /// Reduce a color to the EFB format's precision (and back to 8 bits by bit replication).
-fn quantize(fmt: u32, c: [u8; 4]) -> [u8; 4] {
+pub fn quantize(fmt: u32, c: [u8; 4]) -> [u8; 4] {
     let q = |v: u8, bits: u32| {
         let k = v >> (8 - bits);
         (((k as u32) << (8 - bits)) | ((k as u32) >> (2 * bits - 8).min(bits))) as u8
@@ -775,31 +670,8 @@ fn store_texel(ram: &mut [u8], dest: usize, stride: usize, fmt: u32, x: u32, y: 
 impl Renderer for SwRenderer {
     fn draw(&mut self, state: &GxState, ram: &[u8], prim: Primitive, vertices: &[Vertex]) {
         let ds = self.draw_state(state);
-        let xv: Vec<XfVertex> = vertices.iter().map(|v| xform::transform(state, v)).collect();
-        match prim {
-            Primitive::Triangles => {
-                for t in xv.chunks_exact(3) {
-                    self.triangle(state, ram, &ds, [&t[0], &t[1], &t[2]], true);
-                }
-            }
-            Primitive::Quads => {
-                for q in xv.chunks_exact(4) {
-                    self.triangle(state, ram, &ds, [&q[0], &q[1], &q[2]], true);
-                    self.triangle(state, ram, &ds, [&q[0], &q[2], &q[3]], true);
-                }
-            }
-            Primitive::TriangleStrip => {
-                for i in 2..xv.len() {
-                    let t = if i % 2 == 0 { [&xv[i - 2], &xv[i - 1], &xv[i]] } else { [&xv[i - 1], &xv[i - 2], &xv[i]] };
-                    self.triangle(state, ram, &ds, t, true);
-                }
-            }
-            Primitive::TriangleFan => {
-                for i in 2..xv.len() {
-                    self.triangle(state, ram, &ds, [&xv[0], &xv[i - 1], &xv[i]], true);
-                }
-            }
-            _ => self.draw_points_and_lines(state, ram, &ds, &xv, prim),
+        for t in geom::triangles(state, prim, vertices) {
+            self.raster(ram, &ds, t);
         }
     }
 
@@ -808,27 +680,7 @@ impl Renderer for SwRenderer {
     }
 
     fn bp_written(&mut self, state: &GxState, ram: &mut [u8], reg: u8) {
-        match reg {
-            0x65 => tex::load_tlut(state, ram, &mut self.tlut),
-            0xE0..=0xE7 => {
-                // TEV_REGISTERL/H n: type bit 23 picks the konst color (1) or the register (0).
-                let v = state.bp[reg as usize];
-                let n = ((reg - 0xE0) / 2) as usize;
-                let lo = (v & 0x7FF) as i32;
-                let hi = ((v >> 12) & 0x7FF) as i32;
-                let s11 = |x: i32| (x << 21) >> 21;
-                let target = if v & (1 << 23) != 0 { &mut self.konst[n] } else { &mut self.tev_regs[n] };
-                let (a, b) = if reg & 1 == 0 { (0, 3) } else { (2, 1) };
-                if v & (1 << 23) != 0 {
-                    target[a] = lo & 0xFF;
-                    target[b] = hi & 0xFF;
-                } else {
-                    target[a] = s11(lo);
-                    target[b] = s11(hi);
-                }
-            }
-            _ => {}
-        }
+        self.shadow.bp_written(state, ram, reg);
     }
 }
 

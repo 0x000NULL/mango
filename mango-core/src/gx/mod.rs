@@ -117,6 +117,11 @@ pub trait Renderer: Send {
     fn efb_copy(&mut self, _state: &GxState, _ram: &mut [u8]) {}
     /// A BP register was written (after the state update).
     fn bp_written(&mut self, _state: &GxState, _ram: &mut [u8], _reg: u8) {}
+    /// The picture the VI shows, when the renderer holds it (a GPU renderer keeps the XFB on
+    /// the GPU): (width, height, RGBA). `None` means the VI scans the XFB out of RAM.
+    fn frame(&mut self, _layout: &crate::vi::ScanLayout, _ram: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+        None
+    }
 }
 
 /// The renderer that draws nothing.
