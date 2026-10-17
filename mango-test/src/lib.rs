@@ -275,6 +275,10 @@ impl mango_core::gx::Renderer for Tee {
         self.gpu.bp_written(state, ram, reg);
     }
     fn frame(&mut self, layout: &mango_core::vi::ScanLayout, ram: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+        // A measurement of mango-sw against its own fallback would pass and mean nothing.
+        if let Some(why) = self.gpu.lost() {
+            panic!("mango-gpu gave up during the comparison: {why}");
+        }
         self.gpu.frame(layout, ram)
     }
 }

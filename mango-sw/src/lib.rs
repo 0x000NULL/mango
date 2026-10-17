@@ -119,10 +119,15 @@ struct DrawState {
 
 impl SwRenderer {
     pub fn new() -> Self {
+        Self::with_shadow(Shadow::default())
+    }
+
+    /// A fresh EFB with BP side state already loaded (mango-gpu's fallback takes over its own).
+    pub fn with_shadow(shadow: Shadow) -> Self {
         SwRenderer {
             color: vec![[0, 0, 0, 0]; EFB_WIDTH * EFB_HEIGHT],
             depth: vec![0x00FF_FFFF; EFB_WIDTH * EFB_HEIGHT],
-            shadow: Shadow::default(),
+            shadow,
             triangles: 0,
             pixels: 0,
             copies: 0,

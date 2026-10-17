@@ -1,7 +1,9 @@
-//! Mango's GPU renderer (M3), on wgpu: see docs/M3-DESIGN.md. Being built: draws (the TEV,
-//! fog, alpha compare, z, blending), EFB clears and copies to the XFB work; textures, indirect
-//! textures, EFB-to-texture copies and the render scale arrive in the next steps, so
-//! `available()` stays false and the frontend keeps the reference renderer.
+//! Mango's GPU renderer (M3), on wgpu: see docs/M3-DESIGN.md.
+//!
+//! Without a hardware adapter `install` fails and the frontend keeps mango-sw. A device lost (or
+//! any GPU error) later hands the rest of the session to mango-sw: `lost` says why, and the
+//! renderer forwards everything to a mango-sw it builds from its own BP side state. The EFB's
+//! contents at that moment are gone, so the picture comes back with the next field drawn.
 //!
 //! The geometry and the BP side state come from mango-sw (`geom`, `Shadow`), so the two renderers
 //! differ only in rasterization, the shader's arithmetic and the pixel engine. Draws are batched
@@ -22,10 +24,28 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Whether the GPU renderer can be used: it draws everything (not yet) and a hardware adapter
-/// opens.
+/// Whether the GPU renderer can be used here: a hardware adapter opens.
 pub fn available() -> bool {
-    false
+    adapter_opens().is_ok()
+}
+
+/// A handle on the renderer's device after it is installed: whether it is lost, and a way to
+/// lose it on purpose (tests of the device-lost path).
+#[derive(Clone)]
+pub struct DeviceLoss {
+    device: wgpu::Device,
+    lost: Arc<Mutex<Option<String>>>,
+}
+
+impl DeviceLoss {
+    pub fn why(&self) -> Option<String> {
+        self.lost.lock().unwrap().clone()
+    }
+
+    pub fn trigger(&self) {
+        self.lost.lock().unwrap().get_or_insert_with(|| "the device was destroyed (forced)".to_string());
+        self.device.destroy();
+    }
 }
 
 /// Whether a hardware adapter opens here (or a software one, with MANGO_GPU_ALLOW_SOFTWARE=1),
@@ -134,6 +154,10 @@ enum LineSource {
 
 pub struct GpuRenderer {
     gpu: device::Gpu,
+    /// Why the device is gone (set by wgpu's device-lost and uncaptured-error callbacks), and
+    /// the mango-sw that draws from then on.
+    lost: Arc<Mutex<Option<String>>>,
+    fallback: Option<mango_sw::SwRenderer>,
     shadow: Shadow,
     scale: u32,
     efb: wgpu::Texture,
@@ -223,6 +247,15 @@ impl GpuRenderer {
             return Err(format!("render scale {scale}: 1 to 4"));
         }
         let gpu = device::open()?;
+        let lost: Arc<Mutex<Option<String>>> = Arc::default();
+        let l = lost.clone();
+        gpu.device.set_device_lost_callback(move |reason, msg| {
+            l.lock().unwrap().get_or_insert_with(|| format!("the device was lost ({reason:?}): {msg}"));
+        });
+        let l = lost.clone();
+        gpu.device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            l.lock().unwrap().get_or_insert_with(|| format!("a GPU error: {e}"));
+        }));
         let dev = &gpu.device;
         let size = wgpu::Extent3d { width: EFB_WIDTH as u32 * scale, height: EFB_HEIGHT as u32 * scale, depth_or_array_layers: 1 };
         let efb = dev.create_texture(&wgpu::TextureDescriptor {
@@ -414,6 +447,8 @@ impl GpuRenderer {
 
         let mut r = GpuRenderer {
             gpu,
+            lost,
+            fallback: None,
             shadow: Shadow::default(),
             scale,
             efb,
@@ -466,6 +501,27 @@ impl GpuRenderer {
     /// The adapter this renderer uses.
     pub fn adapter(&self) -> &device::AdapterSummary {
         &self.gpu.info
+    }
+
+    /// Why the GPU was given up for mango-sw, once it has been.
+    pub fn lost(&self) -> Option<String> {
+        self.lost.lock().unwrap().clone()
+    }
+
+    pub fn device_loss(&self) -> DeviceLoss {
+        DeviceLoss { device: self.gpu.device.clone(), lost: self.lost.clone() }
+    }
+
+    /// mango-sw, once the device is gone: built on first need from our BP side state (TLUT, TEV
+    /// registers, konst colors), so the next draws come out as mango-sw's would. The GPU is not
+    /// touched again.
+    fn fallen_back(&mut self) -> Option<&mut mango_sw::SwRenderer> {
+        if self.fallback.is_none() {
+            let why = self.lost.lock().unwrap().clone()?;
+            eprintln!("mango-gpu: {why}; the software renderer draws from here on");
+            self.fallback = Some(mango_sw::SwRenderer::with_shadow(self.shadow.clone()));
+        }
+        self.fallback.as_mut()
     }
 
     /// A texture with these RGBA8 levels.
@@ -1204,6 +1260,9 @@ impl GpuRenderer {
 
 impl Renderer for GpuRenderer {
     fn draw(&mut self, state: &GxState, ram: &[u8], prim: Primitive, vertices: &[Vertex]) {
+        if let Some(sw) = self.fallen_back() {
+            return sw.draw(state, ram, prim, vertices);
+        }
         let tris = geom::triangles(state, prim, vertices);
         if tris.is_empty() {
             return;
@@ -1290,6 +1349,9 @@ impl Renderer for GpuRenderer {
     }
 
     fn efb_copy(&mut self, state: &GxState, ram: &mut [u8]) {
+        if let Some(sw) = self.fallen_back() {
+            return sw.efb_copy(state, ram);
+        }
         self.copies += 1;
         let cmd = state.bp[0x52];
         if cmd & (1 << 14) != 0 {
@@ -1317,10 +1379,16 @@ impl Renderer for GpuRenderer {
     }
 
     fn bp_written(&mut self, state: &GxState, ram: &mut [u8], reg: u8) {
+        if let Some(sw) = self.fallen_back() {
+            return sw.bp_written(state, ram, reg);
+        }
         self.shadow.bp_written(state, ram, reg);
     }
 
     fn frame(&mut self, layout: &ScanLayout, ram: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+        if let Some(sw) = self.fallen_back() {
+            return sw.frame(layout, ram);
+        }
         if !layout.enabled {
             return None;
         }

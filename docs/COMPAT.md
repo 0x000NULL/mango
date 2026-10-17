@@ -93,6 +93,12 @@ which softens bloom and other copy-sourced effects (Wind Waker's composite, gxte
 dome). This goes away when GPU-resident scaled copies land. Texture-sourced detail (glyphs, art)
 stays at the texture's own resolution, as it should.
 
+**The fallback** (`tests/gpu.rs`, forced): with no hardware adapter the frontend draws with
+mango-sw. A lost device, or a GPU error, hands the rest of the session to mango-sw, carrying over
+the BP side state. The EFB's contents at that moment are lost, so a program that never redraws
+(gxtest) keeps a blank picture. One that redraws every field is exact again a field later: hello
+lost at field 15 and Wind Waker lost at 1100 both reach their goldens.
+
 ## Our choices to check against titles (mango-sw)
 
 Each is listed in CLEAN-ROOM with its reasoning; a title that disagrees overturns it.

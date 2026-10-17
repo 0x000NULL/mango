@@ -64,15 +64,45 @@ fn gpu_alone_with_deferred_frames() {
         let path = bin.join(name);
         let sw = frame(&mango_test::run(&path, 30).unwrap());
         let mut gc = mango_test::boot(&path).unwrap();
-        mango_gpu::install(&mut gc).unwrap();
+        let r = mango_gpu::GpuRenderer::new().unwrap();
+        let device = r.device_loss();
+        gc.bus.gx.renderer = Box::new(r);
         let mut last = None;
         for _ in 0..30 {
             run_field(&mut gc, &[]).unwrap();
             last = Some(gpu_frame(&mut gc));
         }
+        // Its fallback would pass this trivially.
+        assert_eq!(device.why(), None, "{name}: mango-gpu gave up");
         let p = psnr(&sw, &last.unwrap()).unwrap();
         println!("{name} alone, deferred: {p}");
         assert!(p.whole >= OURS.0 && p.worst_tile >= OURS.1, "{name} alone, deferred: {p}");
+    }
+}
+
+/// The device-lost path, forced: from the loss on, mango-sw draws, so the pictures are its
+/// goldens exactly. gxtest2 loses the device before it draws anything (every draw, copy and BP
+/// write then goes to the fallback); hello loses it halfway, while its XFB is on the CPU.
+#[test]
+fn a_lost_device_falls_back_to_mango_sw() {
+    if !gpu() {
+        return;
+    }
+    let bin = repo_root().join("tests/roms/bin");
+    for (name, lose_at, golden) in [("gxtest2.iso", 0, "dc9b75207061b34c"), ("hello.iso", 15, "084b6ac0f305d218")] {
+        let mut gc = mango_test::boot(&bin.join(name)).unwrap();
+        let r = mango_gpu::GpuRenderer::new().unwrap();
+        let device = r.device_loss();
+        gc.bus.gx.renderer = Box::new(r);
+        for f in 0..30 {
+            if f == lose_at {
+                device.trigger();
+            }
+            run_field(&mut gc, &[]).unwrap();
+            gpu_frame(&mut gc);
+        }
+        assert!(device.why().is_some(), "{name}: the loss was not seen");
+        assert_eq!(format!("{:016x}", frame_hash(&gpu_frame(&mut gc))), golden, "{name} after a lost device");
     }
 }
 
@@ -89,4 +119,31 @@ fn the_titles_meet_the_threshold() {
     check(&dir.join(ww), 1200, &[], "2a97ac2d4269dd82", TITLES);
     let melee = "Super Smash Bros. Melee (v1.00)/Super Smash Bros. Melee (v1.00).iso";
     check(&dir.join(melee), 1900, &["400:A", "700:A", "1300:START"], "0a1e3736f7c51258", TITLES);
+}
+
+/// A title that loses the device a hundred fields before its checkpoint draws every field, so by
+/// then mango-sw (handed the GPU's BP side state) shows the golden exactly.
+#[test]
+fn a_title_survives_a_lost_device() {
+    if !gpu() {
+        return;
+    }
+    let Some(dir) = roms_dir() else {
+        eprintln!("MANGO_ROMS is unset: skipping the titles");
+        return;
+    };
+    let ww = "Legend of Zelda, The - The Wind Waker/Legend of Zelda, The - The Wind Waker.iso";
+    let mut gc = mango_test::boot(&dir.join(ww)).unwrap();
+    let r = mango_gpu::GpuRenderer::new().unwrap();
+    let device = r.device_loss();
+    gc.bus.gx.renderer = Box::new(r);
+    for f in 0..1200 {
+        if f == 1100 {
+            assert_eq!(device.why(), None, "mango-gpu gave up before the forced loss");
+            device.trigger();
+        }
+        run_field(&mut gc, &[]).unwrap();
+        gpu_frame(&mut gc);
+    }
+    assert_eq!(format!("{:016x}", frame_hash(&gpu_frame(&mut gc))), "2a97ac2d4269dd82", "Wind Waker after a lost device");
 }
