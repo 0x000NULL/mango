@@ -11,6 +11,7 @@ d919736bc21aeaaccca970830b5c77d39a073033 *tests/roms/common/mrt.h
 4f431462294ab33a3f516811e43571085013047c *tests/roms/cputest/cputest.c
 38a346e017e951e85712f1419c386e294b1d1825 *tests/roms/gxtest/gxtest.c
 558c9853e0d91154d9ac9712545ee510954ec139 *tests/roms/gxtest2/gxtest2.c
+2885760291f7db8afe6a4c1f577d09517202a628 *tests/roms/gxtest3/gxtest3.c
 06d5c7974192628518ff0b52347bd8e64e227b69 *tests/roms/hello/README.md
 4716c8121fe4bdc22cca8ca0c511c47fec129e36 *tests/roms/hello/hello.c
 5acda04640567d4c3d10c2a6631be9968617324b *mango-core/src/disc/build.rs
@@ -23,5 +24,7 @@ fd6abe17e8b3e0e4be25eaa5007b2cbcb01870ed *tests/roms/bin/gxtest.dol
 2fb2c5a9b5656642f832d99b4f14627377039eec *tests/roms/bin/gxtest.iso
 ea1e3061f380c5d9344866c3e388aed54da9e9e4 *tests/roms/bin/gxtest2.dol
 dcf44fc4cacc0cf3e089514673bf5105569d696d *tests/roms/bin/gxtest2.iso
+6351b1834f2486d4a2639601c4b2395573db1499 *tests/roms/bin/gxtest3.dol
+bd826cf510998122e5e9f5d46e8e363feda3964d *tests/roms/bin/gxtest3.iso
 112b8fcdfb1eed1f48ca876a29b0a5588224ab8c *tests/roms/bin/hello.dol
 8eb6a4a9342881fd900677e37b3f23373e284e2e *tests/roms/bin/hello.iso

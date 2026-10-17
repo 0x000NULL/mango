@@ -13,6 +13,7 @@ pinned only after a contact sheet is reviewed.
 
 | gxtest | gxtest.iso, gxtest.dol | PASS: drives the GP from YAGCD's registers (the FIFO through the gather pipe, CP/XF/BP state) and draws six cells: a Gouraud triangle, an RGB565 checker modulated by vertex color, three quads through the z test, alpha blending over ink, the alpha compare over a C8 texture through a TLUT, a CMPR texture and a konst color, then lines and points; one display copy to the XFB | `mango-test/tests/gxtest.rs` (M2): one pixel per feature, and the golden `bcb3f13e590fba3f` after 30 fields (approved 2026-10-16) |
 | gxtest2 | gxtest2.iso, gxtest2.dol | PASS: a lit dome (register material and ambient, one clamped diffuse light), RGBA8 and I4 textures, IA8 blended over RGB5A3, an EFB-to-RGB565-texture copy with the 2:1 box filter drawn back with linear filtering, linear fog over six depths, a checker warped by an indirect IA8 map | `mango-test/tests/gxtest2.rs` (M2): hand-derived pixels, and the golden `dc9b75207061b34c` after 30 fields (approved 2026-10-17) |
+| gxtest3 | gxtest3.iso, gxtest3.dol | PASS: logic ops (XOR, OR, AND, NOT d; clear, copy, no-op), a source-alpha blend into RGBA6 and RGB565 (quantized after it), constant alpha (PE_CMODE1) under a source-alpha blend shown through a destination-alpha blend, early z writing z under a failing alpha compare, the subtract blend | `mango-test/tests/gxtest3.rs` (M3): hand-derived pixels; mango-sw's frame `f600839b196f2b92` after 30 fields, awaiting review |
 
 The hello picture (paper, seven visible bars, since bar 1 is paper on paper; an ink rule; a seed-red
 square walking across) is pinned: `084b6ac0f305d218` after 30 fields (`tests/boot.rs`, approved
@@ -65,6 +66,7 @@ MANGO_ROMS); `mango-test --psnr-against-sw` measures one run.
 | hello, 30 fields | identical | owed |
 | gxtest, 30 fields | 94.35 dB, worst tile 70.22 dB | owed |
 | gxtest2, 30 fields | identical | owed |
+| gxtest3, 30 fields | identical | owed |
 | Wind Waker title, 1200 fields | 49.67 dB, worst tile 43.25 dB | owed |
 | Melee title, 1900 fields | 88.53 dB, worst tile 70.45 dB | owed |
 
@@ -75,11 +77,21 @@ equations at the pixel centre and runs the TEV in integer arithmetic, with mango
 on textures that mango-sw's code decoded. The remaining differences are float evaluation order
 on the GPU (fused multiply-adds) and the fixed-function blend's rounding.
 
-Not yet GPU-exact (each takes the programmable path, a later M3 step): logic ops other than
-clear and no-op (others draw as a copy); post-blend quantization for RGBA6/RGB565; a color blend
-by source alpha while PE_CMODE1's constant alpha is on; early z with an alpha test that can fail.
+The pixel engine's corners that wgpu's blending cannot express take the programmable path: logic
+ops other than clear, copy and no-op; RGBA6/RGB565 quantization after a blend; a blend by source
+alpha while PE_CMODE1's constant alpha is on. The shader reads a snapshot of the destination,
+taken before each triangle so overlapping triangles see each other as in mango-sw, and runs
+mango-sw's blend, masks and quantization. Early z that writes z under an alpha compare that can
+fail takes a depth pass (no alpha compare) and then a color pass that tests z for equality.
+gxtest3 covers all of them.
 EFB-to-texture copies go through RAM (read back, mango-sw's copy); GPU-resident copies come with
 the speed work.
+
+Render scale 2x-4x (upscale contact sheets for Wind Waker and Melee approved
+2026-10-17, at 03784ad). **Known upscale limit:** EFB-to-texture copies are 1x at scale > 1,
+which softens bloom and other copy-sourced effects (Wind Waker's composite, gxtest2's copied
+dome). This goes away when GPU-resident scaled copies land. Texture-sourced detail (glyphs, art)
+stays at the texture's own resolution, as it should.
 
 ## Our choices to check against titles (mango-sw)
 

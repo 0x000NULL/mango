@@ -46,6 +46,9 @@ struct Draw {
     ind_stage: array<vec4<u32>, 4>,
     // Per indirect stage: the coordinate's s and t scales (1 / 2^SS, 1 / 2^TS).
     ind_k: array<vec4<f32>, 4>,
+    // x: bit 0 skips the alpha compare (early z's depth pass), bit 1 blends here (the
+    // programmable path, reading `dst`); y: PE_CMODE0; z: PE_CMODE1.
+    pe: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> d: Draw;
@@ -85,6 +88,8 @@ fn covered(base: u32, fx: f32, fy: f32) -> bool {
 @group(1) @binding(5) var tex5: texture_2d<f32>;
 @group(1) @binding(6) var tex6: texture_2d<f32>;
 @group(1) @binding(7) var tex7: texture_2d<f32>;
+// The programmable path's destination: the EFB as it was before this triangle.
+@group(1) @binding(8) var dst_tex: texture_2d<f32>;
 
 struct In {
     // x, y in EFB pixels; the triangle's index in `planes`.
@@ -384,6 +389,65 @@ fn sample(m: u32, u: f32, v: f32, lod_in: f32) -> vec4<i32> {
     return vec4<i32>(clamp(c + 0.5, vec4<f32>(0.0), vec4<f32>(255.0)));
 }
 
+// mango-sw's blend factor: `other` is the other side's color.
+fn factor(f: u32, other: vec4<u32>, i: u32, src: vec4<u32>, dst: vec4<u32>) -> u32 {
+    switch f {
+        case 0u: { return 0u; }
+        case 1u: { return 255u; }
+        case 2u: { return other[i]; }
+        case 3u: { return 255u - other[i]; }
+        case 4u: { return src.w; }
+        case 5u: { return 255u - src.w; }
+        case 6u: { return dst.w; }
+        default: { return 255u - dst.w; }
+    }
+}
+
+fn logic(op: u32, s: u32, d: u32) -> u32 {
+    switch op {
+        case 0u: { return 0u; }
+        case 1u: { return s & d; }
+        case 2u: { return s & ~d; }
+        case 3u: { return s; }
+        case 4u: { return ~s & d; }
+        case 5u: { return d; }
+        case 6u: { return s ^ d; }
+        case 7u: { return s | d; }
+        case 8u: { return ~(s | d); }
+        case 9u: { return ~(s ^ d); }
+        case 10u: { return ~d; }
+        case 11u: { return s | ~d; }
+        case 12u: { return ~s; }
+        case 13u: { return ~s | d; }
+        case 14u: { return ~(s & d); }
+        default: { return 0xFFu; }
+    }
+}
+
+// mango-sw's blend (PE_CMODE0): the blend, the subtract mode, or a logic op, in integers.
+fn blend_sw(cm: u32, src: vec4<u32>, dst: vec4<u32>) -> vec4<u32> {
+    var o = src;
+    if ((cm & 1u) != 0u) {
+        if ((cm & (1u << 11u)) != 0u) {
+            return vec4<u32>(max(vec4<i32>(dst) - vec4<i32>(src), vec4<i32>(0)));
+        }
+        let sf = (cm >> 8u) & 7u;
+        let df = (cm >> 5u) & 7u;
+        for (var i = 0u; i < 4u; i = i + 1u) {
+            let v = src[i] * factor(sf, dst, i, src, dst) + dst[i] * factor(df, src, i, src, dst);
+            o[i] = min((v + 127u) / 255u, 255u);
+        }
+        return o;
+    }
+    if ((cm & 2u) != 0u) {
+        let op = (cm >> 12u) & 15u;
+        for (var i = 0u; i < 4u; i = i + 1u) {
+            o[i] = logic(op, src[i], dst[i]) & 0xFFu;
+        }
+    }
+    return o;
+}
+
 struct Out {
     @location(0) color: vec4<f32>,
     @builtin(frag_depth) depth: f32,
@@ -545,10 +609,25 @@ fn fs(v: Varyings) -> Out {
     let z = u32(clamp(ev(base, 0u, fx, fy), 0.0, 16777215.0));
     let x = u32(fx);
     color = fog(color, z, x);
-    if (!alpha_pass(color.w)) {
+    if ((d.pe.x & 1u) == 0u && !alpha_pass(color.w)) {
         discard;
     }
     var out: Out;
+    if ((d.pe.x & 2u) != 0u) {
+        // The programmable path: mango-sw's pixel engine after the tests, exactly (the
+        // pipeline writes everything, unblended).
+        let dst = vec4<u32>(round(textureLoad(dst_tex, vec2<i32>(v.clip.xy), 0) * 255.0));
+        var o = blend_sw(d.pe.y, color, dst);
+        if ((d.pe.y & 0x08u) == 0u) { o = vec4<u32>(dst.xyz, o.w); }
+        if ((d.pe.y & 0x10u) == 0u) { o.w = dst.w; }
+        if ((d.pe.z & 0x100u) != 0u) { o.w = d.pe.z & 0xFFu; }
+        out.color = vec4<f32>(quantize(d.misc.z, o)) / 255.0;
+        out.depth = f32(z) / 16777216.0;
+        return out;
+    }
+    // The fixed-function path. PE_CMODE1's constant alpha is what the pixel's alpha becomes; a
+    // blend by source alpha with it on takes the programmable path above, so here it can be
+    // the output alpha.
     if ((d.misc.w & 0x100u) != 0u) {
         color.w = d.misc.w & 0xFFu;
     }

@@ -41,7 +41,7 @@ const VERTEX_WORDS: usize = 3;
 const PLANES: usize = 1 + geom::N_ATTR + 2;
 /// The uber shader's `Draw` block in bytes, and the stride between blocks (the dynamic-offset
 /// alignment).
-const DRAW_BYTES: u64 = 1376;
+const DRAW_BYTES: u64 = 1392;
 const CLEAR_BYTES: u64 = 32;
 /// The initial and maximum z: 0xFFFFFF over 2^24.
 const Z_FAR: f32 = 16_777_215.0 / 16_777_216.0;
@@ -62,7 +62,13 @@ struct BlendKey {
     alpha: (u8, u8, u8),
 }
 
+/// uber.wgsl's `pe.x` bits.
+const PE_SKIP_ALPHA_TEST: u32 = 1;
+const PE_PROGRAMMABLE: u32 = 2;
+
 enum Cmd {
+    /// Copy this EFB rectangle (1x pixels, inclusive) to `dst` for the programmable path.
+    Snapshot { rect: [u32; 4] },
     Draw { key: PipeKey, first: u32, count: u32, uniform: u32, scissor: [u32; 4], blend_constant: f64, textures: [u32; 8] },
     Clear { uniform: u32, scissor: [u32; 4] },
 }
@@ -105,6 +111,9 @@ pub struct GpuRenderer {
     scale: u32,
     efb: wgpu::Texture,
     efb_view: wgpu::TextureView,
+    /// The programmable path's destination snapshot (EFB-sized).
+    dst: wgpu::Texture,
+    dst_view: wgpu::TextureView,
     efb_depth: wgpu::Texture,
     depth_view: wgpu::TextureView,
     uber: wgpu::ShaderModule,
@@ -204,6 +213,17 @@ impl GpuRenderer {
             view_formats: &[],
         });
         let efb_view = efb.create_view(&Default::default());
+        let dst = dev.create_texture(&wgpu::TextureDescriptor {
+            label: Some("efb snapshot"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: COLOR_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let dst_view = dst.create_view(&Default::default());
         let depth_view = efb_depth.create_view(&Default::default());
 
         let uber = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -249,7 +269,7 @@ impl GpuRenderer {
             label: Some("clear uniforms"),
             entries: &[uniform_entry(CLEAR_BYTES, wgpu::ShaderStages::FRAGMENT)],
         });
-        let tex_entries: Vec<wgpu::BindGroupLayoutEntry> = (0..8)
+        let tex_entries: Vec<wgpu::BindGroupLayoutEntry> = (0..9)
             .map(|i| wgpu::BindGroupLayoutEntry {
                 binding: i,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -365,6 +385,8 @@ impl GpuRenderer {
             scale,
             efb,
             efb_view,
+            dst,
+            dst_view,
             efb_depth,
             depth_view,
             uber,
@@ -511,7 +533,7 @@ impl GpuRenderer {
     }
 
     /// The `Draw` block for this draw (uber.wgsl's layout).
-    fn draw_block(&self, state: &GxState, tops: &[u32; 8]) -> Vec<u8> {
+    fn draw_block(&self, state: &GxState, tops: &[u32; 8], pe: u32) -> Vec<u8> {
         let bp = &state.bp;
         let mut w = vec![0u32; (DRAW_BYTES / 4) as usize];
         let n = ((bp[0x00] >> 10) & 15) + 1;
@@ -580,7 +602,32 @@ impl GpuRenderer {
             w[312 + 4 * i..316 + 4 * i].copy_from_slice(&[map as u32, coord as u32, if i == 0 { ind.stages as u32 } else { 0 }, 0]);
             w[328 + 4 * i..332 + 4 * i].copy_from_slice(&[ks.to_bits(), kt.to_bits(), 0, 0]);
         }
+        w[344..348].copy_from_slice(&[pe, bp[0x41], bp[0x42], 0]);
         words(&w)
+    }
+
+    /// Whether a draw's pixel engine needs the programmable path: what wgpu's blending cannot
+    /// do exactly (logic ops other than clear, copy and no-op; RGBA6/RGB565's quantization after a
+    /// blend; a blend by source alpha while PE_CMODE1's constant alpha replaces it).
+    fn needs_programmable(state: &GxState) -> bool {
+        let (cm0, cm1, fmt) = (state.bp[0x41], state.bp[0x42], state.bp[0x43] & 7);
+        let blending = cm0 & 1 != 0;
+        let logic = !blending && cm0 & 2 != 0 && !matches!((cm0 >> 12) & 15, 0 | 3 | 5);
+        let post_quantize = blending && matches!(fmt, 1 | 2);
+        let (sf, df) = ((cm0 >> 8) & 7, (cm0 >> 5) & 7);
+        let src_alpha = blending && cm0 & (1 << 11) == 0 && (matches!(sf, 4 | 5) || matches!(df, 4 | 5));
+        logic || post_quantize || (cm1 & 0x100 != 0 && src_alpha)
+    }
+
+    /// Early z that writes z, under an alpha compare that can fail: mango-sw writes z before
+    /// the alpha test, which a discard cannot express, so it takes a depth pass and a color pass.
+    fn early_z_split(&self, state: &GxState) -> bool {
+        let zmode = state.bp[0x40];
+        if state.bp[0x43] & 0x40 == 0 || zmode & 1 == 0 || zmode & 0x10 == 0 {
+            return false;
+        }
+        let tev = mango_sw::tev::Tev::new(state, self.shadow.tev_regs, self.shadow.konst);
+        (0..=255u8).any(|a| !tev.alpha_pass(a))
     }
 
     /// The pixel engine's state for a draw: blending (or what of the logic ops a blend can do),
@@ -760,7 +807,7 @@ impl GpuRenderer {
             self.cmds.iter().filter_map(|c| if let Cmd::Draw { textures, .. } = c { Some(*textures) } else { None }).collect();
         for ids in sets {
             if !self.tex_groups.contains_key(&ids) {
-                let entries: Vec<wgpu::BindGroupEntry> = ids
+                let mut entries: Vec<wgpu::BindGroupEntry> = ids
                     .iter()
                     .enumerate()
                     .map(|(i, id)| wgpu::BindGroupEntry {
@@ -768,6 +815,7 @@ impl GpuRenderer {
                         resource: wgpu::BindingResource::TextureView(&self.textures[id].view),
                     })
                     .collect();
+                entries.push(wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&self.dst_view) });
                 let g = dev.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("textures"),
                     layout: &self.tex_layout,
@@ -795,59 +843,74 @@ impl GpuRenderer {
                 layout: &self.clear_layout,
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: binding(CLEAR_BYTES) }],
             });
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("efb"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.efb_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            if let Some(v) = self.vbuf.as_ref() {
-                pass.set_vertex_buffer(0, v.slice(..));
-            }
             let groups = &self.tex_groups;
             let s = self.scale;
-            for c in &self.cmds {
-                match c {
-                    Cmd::Draw { key, first, count, uniform, scissor, blend_constant, textures } => {
-                        pass.set_pipeline(&self.pipelines[key]);
-                        pass.set_bind_group(0, &draw_bg, &[*uniform]);
-                        pass.set_bind_group(1, &groups[textures], &[]);
-                        pass.set_scissor_rect(
-                            scissor[0] * s,
-                            scissor[1] * s,
-                            (scissor[2] - scissor[0] + 1) * s,
-                            (scissor[3] - scissor[1] + 1) * s,
-                        );
-                        pass.set_blend_constant(wgpu::Color {
-                            r: *blend_constant,
-                            g: *blend_constant,
-                            b: *blend_constant,
-                            a: *blend_constant,
-                        });
-                        pass.draw(*first..*first + *count, 0..1);
+            let mut at = 0;
+            while at < self.cmds.len() {
+                if let Cmd::Snapshot { rect } = self.cmds[at] {
+                    let origin = wgpu::Origin3d { x: rect[0] * s, y: rect[1] * s, z: 0 };
+                    enc.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo { texture: &self.efb, mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
+                        wgpu::TexelCopyTextureInfo { texture: &self.dst, mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
+                        wgpu::Extent3d { width: (rect[2] - rect[0] + 1) * s, height: (rect[3] - rect[1] + 1) * s, depth_or_array_layers: 1 },
+                    );
+                    at += 1;
+                    continue;
+                }
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("efb"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.efb_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth_view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if let Some(v) = self.vbuf.as_ref() {
+                    pass.set_vertex_buffer(0, v.slice(..));
+                }
+                while at < self.cmds.len() {
+                    match &self.cmds[at] {
+                        Cmd::Snapshot { .. } => break,
+                        Cmd::Draw { key, first, count, uniform, scissor, blend_constant, textures } => {
+                            pass.set_pipeline(&self.pipelines[key]);
+                            pass.set_bind_group(0, &draw_bg, &[*uniform]);
+                            pass.set_bind_group(1, &groups[textures], &[]);
+                            pass.set_scissor_rect(
+                                scissor[0] * s,
+                                scissor[1] * s,
+                                (scissor[2] - scissor[0] + 1) * s,
+                                (scissor[3] - scissor[1] + 1) * s,
+                            );
+                            pass.set_blend_constant(wgpu::Color {
+                                r: *blend_constant,
+                                g: *blend_constant,
+                                b: *blend_constant,
+                                a: *blend_constant,
+                            });
+                            pass.draw(*first..*first + *count, 0..1);
+                        }
+                        Cmd::Clear { uniform, scissor } => {
+                            pass.set_pipeline(&self.clear_pipeline);
+                            pass.set_bind_group(0, &clear_bg, &[*uniform]);
+                            pass.set_scissor_rect(
+                                scissor[0] * s,
+                                scissor[1] * s,
+                                (scissor[2] - scissor[0] + 1) * s,
+                                (scissor[3] - scissor[1] + 1) * s,
+                            );
+                            pass.draw(0..3, 0..1);
+                        }
                     }
-                    Cmd::Clear { uniform, scissor } => {
-                        pass.set_pipeline(&self.clear_pipeline);
-                        pass.set_bind_group(0, &clear_bg, &[*uniform]);
-                        pass.set_scissor_rect(
-                            scissor[0] * s,
-                            scissor[1] * s,
-                            (scissor[2] - scissor[0] + 1) * s,
-                            (scissor[3] - scissor[1] + 1) * s,
-                        );
-                        pass.draw(0..3, 0..1);
-                    }
+                    at += 1;
                 }
             }
         }
@@ -1061,18 +1124,42 @@ impl Renderer for GpuRenderer {
                 (textures[m], tops[m]) = self.texture(state, ram, m);
             }
         }
-        let block = self.draw_block(state, &tops);
-        let uniform = self.push_uniform(&block);
         let (key, blend_constant) = Self::pipe_key(state);
-        self.cmds.push(Cmd::Draw {
-            key,
-            first,
-            count: 6 * tris.len() as u32,
-            uniform,
-            scissor: [x0 as u32, y0 as u32, x1 as u32, y1 as u32],
-            blend_constant,
-            textures,
-        });
+        let scissor = [x0 as u32, y0 as u32, x1 as u32, y1 as u32];
+        let programmable = Self::needs_programmable(state);
+        let split = self.early_z_split(state);
+        let count = 6 * tris.len() as u32;
+        let mut color_key = key;
+        if split {
+            // The depth pass: z as the draw asks, no alpha compare, no color. Then the color
+            // pass where z now equals the pixel's (it passed and was written), z untouched.
+            let block = self.draw_block(state, &tops, PE_SKIP_ALPHA_TEST);
+            let uniform = self.push_uniform(&block);
+            let depth_key = PipeKey { blend: None, write_mask: 0, ..key };
+            self.cmds.push(Cmd::Draw { key: depth_key, first, count, uniform, scissor, blend_constant, textures });
+            color_key = PipeKey { depth_compare: Some(2), depth_write: false, ..key };
+        }
+        if !programmable {
+            let block = self.draw_block(state, &tops, 0);
+            let uniform = self.push_uniform(&block);
+            self.cmds.push(Cmd::Draw { key: color_key, first, count, uniform, scissor, blend_constant, textures });
+            return;
+        }
+        // The programmable path, a triangle at a time so that each sees the ones before it.
+        let block = self.draw_block(state, &tops, PE_PROGRAMMABLE);
+        let uniform = self.push_uniform(&block);
+        let prog_key = PipeKey { blend: None, write_mask: 0b1111, ..color_key };
+        for (i, t) in tris.iter().enumerate() {
+            let bx0 = (t.iter().map(|v| v.x).fold(f32::MAX, f32::min).floor() as i32).max(x0);
+            let bx1 = ((t.iter().map(|v| v.x).fold(f32::MIN, f32::max).ceil() as i32) - 1).min(x1);
+            let by0 = (t.iter().map(|v| v.y).fold(f32::MAX, f32::min).floor() as i32).max(y0);
+            let by1 = ((t.iter().map(|v| v.y).fold(f32::MIN, f32::max).ceil() as i32) - 1).min(y1);
+            if bx0 > bx1 || by0 > by1 {
+                continue;
+            }
+            self.cmds.push(Cmd::Snapshot { rect: [bx0 as u32, by0 as u32, bx1 as u32, by1 as u32] });
+            self.cmds.push(Cmd::Draw { key: prog_key, first: first + 6 * i as u32, count: 6, uniform, scissor, blend_constant, textures });
+        }
     }
 
     fn efb_copy(&mut self, state: &GxState, ram: &mut [u8]) {
