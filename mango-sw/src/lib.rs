@@ -17,6 +17,7 @@
 //! 0/6/12/18, BP 54h bits 0/6/12), applied as line above (W0+W1), line (W2-W4), line below
 //! (W5+W6) over 64.
 
+pub mod ind;
 pub mod tev;
 pub mod tex;
 pub mod xform;
@@ -84,6 +85,7 @@ struct DrawState {
     z_early: bool,
     fmt: u32,
     fog: Fog,
+    ind: ind::Indirect,
 }
 
 impl SwRenderer {
@@ -127,6 +129,7 @@ impl SwRenderer {
             z_early: state.bp[0x43] & 0x40 != 0,
             fmt: state.bp[0x43] & 7,
             fog: Fog::new(state),
+            ind: ind::Indirect::new(state),
         }
     }
 
@@ -270,12 +273,23 @@ impl SwRenderer {
         };
         let maps = &ds.maps;
         let tlut = &self.tlut;
-        let color = ds.tev.shade(&ras, |_, st| {
+        let mut prev = (0.0, 0.0);
+        let color = ds.tev.shade(&ras, |s, st| {
             let m = &maps[st.tex_map.unwrap_or(0)];
             let t = st.tex_coord;
-            let (u, v) = uv(t, 0.0, 0.0);
+            let (u0, v0) = uv(t, 0.0, 0.0);
+            let (u, v) = if ds.ind.active(s) {
+                let (map, tc, ks, kt) = ds.ind.ind[ds.ind.source(s)];
+                let (iu, iv) = uv(tc, 0.0, 0.0);
+                let texel = maps[map].sample(ram, tlut, iu * ks, iv * kt, -16.0);
+                ds.ind.coord(s, (u0, v0), texel, &mut prev)
+            } else {
+                (u0, v0)
+            };
+            let (dx, dy) = (u - u0, v - v0);
             let (ux, vx) = uv(t, 1.0, 0.0);
             let (uy, vy) = uv(t, 0.0, 1.0);
+            let (ux, vx, uy, vy) = (ux + dx, vx + dy, uy + dx, vy + dy);
             let rho = ((ux - u).powi(2) + (vx - v).powi(2)).max((uy - u).powi(2) + (vy - v).powi(2)).sqrt();
             let lod = if rho > 0.0 { rho.log2() } else { -16.0 };
             m.sample(ram, tlut, u, v, lod)
