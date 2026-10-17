@@ -46,3 +46,10 @@ fn gxtest2_draws_its_scene() {
     let (a, b) = (px(110, 130), px(110, 350));
     assert!(a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 8), "{a:?} vs its copy {b:?}");
 }
+
+/// The golden, approved from gxtest2's contact sheet (2026-10-17).
+#[test]
+fn gxtest2_golden() {
+    let gc = run(&repo_root().join("tests/roms/bin/gxtest2.iso"), 30).unwrap();
+    assert_eq!(format!("{:016x}", mango_test::frame_hash(&frame(&gc))), "dc9b75207061b34c");
+}
