@@ -9,3 +9,5 @@ description = "Mango's GPU renderer on wgpu (the ubershader, specialised pipelin
 
 [dependencies]
 mango-core = { path = "../mango-core" }
+pollster = "0.4.0"
+wgpu = "30.0.1"
