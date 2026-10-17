@@ -294,7 +294,7 @@ impl SwRenderer {
             let lod = if rho > 0.0 { rho.log2() } else { -16.0 };
             m.sample(ram, tlut, u, v, lod)
         });
-        let color = ds.fog.apply(color, z);
+        let color = ds.fog.apply(color, z, x);
 
         if !ds.tev.alpha_pass(color[3]) {
             return;
@@ -513,10 +513,15 @@ impl SwRenderer {
     }
 }
 
-/// Fog (US6580430B1, YAGCD TEV_FOG_PARAM_0-3 and TEV_FOG_COLOR): screen z to eye z, less c,
-/// clamped to 0-1, through one of the five density functions, then the fog color blended over
-/// the last stage's color by that fraction. a and c are s11e8 (our reading: a float's sign,
-/// exponent and top 11 mantissa bits); range adjustment is not modelled yet.
+/// Pixels between range-adjustment samples: ten of them span a 640-wide screen's half.
+const RANGE_STEP: f32 = 32.0;
+
+/// Fog (US6580430B1, YAGCD TEV_FOG_PARAM_0-3 and TEV_FOG_COLOR): screen z to eye z, times the
+/// range adjustment, less c, clamped to 0-1, through one of the five density functions, then the
+/// fog color blended over the last stage's color by that fraction. a and c are s11e8 (our
+/// reading: a float's sign, exponent and top 11 mantissa bits). The range registers are BP E8h
+/// (centre in bits 0-9, biased by 342 like screen x; enable bit 10) and E9h-EDh (two 12-bit
+/// samples each, low first): Wind Waker's values, observed.
 #[derive(Clone, Copy, Debug)]
 struct Fog {
     sel: u32,
@@ -526,6 +531,8 @@ struct Fog {
     b_shf: u32,
     c: f32,
     color: [f32; 3],
+    /// Range adjustment (US6580430B1): the screen x centre and the ten u4.8 samples, or None.
+    range: Option<(f32, [f32; 10])>,
 }
 
 fn s11e8(v: u32) -> f32 {
@@ -545,10 +552,24 @@ impl Fog {
             b_shf: state.bp[0xF0] & 31,
             c: s11e8(p3),
             color: [((col >> 16) & 0xFF) as f32, ((col >> 8) & 0xFF) as f32, (col & 0xFF) as f32],
+            range: (state.bp[0xE8] & (1 << 10) != 0).then(|| {
+                let k = std::array::from_fn(|i| ((state.bp[0xE9 + i / 2] >> (12 * (i & 1))) & 0xFFF) as f32 / 256.0);
+                ((state.bp[0xE8] & 0x3FF) as f32 - 342.0, k)
+            }),
         }
     }
 
-    fn apply(&self, c: [u8; 4], z: u32) -> [u8; 4] {
+    /// The range adjustment at screen x: the quad's distance from the centre, between samples
+    /// RANGE_STEP pixels apart, held past the last (our choices, CLEAN-ROOM).
+    fn range_adjust(&self, x: usize) -> f32 {
+        let Some((center, k)) = self.range else { return 1.0 };
+        let d = (((x & !1) + 1) as f32 - center).abs() / RANGE_STEP;
+        let i = (d as usize).min(9);
+        let t = (d - i as f32).min(1.0);
+        if i == 9 { k[9] } else { k[i] + (k[i + 1] - k[i]) * t }
+    }
+
+    fn apply(&self, c: [u8; 4], z: u32, x: usize) -> [u8; 4] {
         if self.sel == 0 {
             return c;
         }
@@ -559,7 +580,7 @@ impl Fog {
             let d = self.b_mag - zs / (1u32 << self.b_shf) as f32;
             if d == 0.0 { f32::MAX } else { self.a / d }
         };
-        let zn = (ze - self.c).clamp(0.0, 1.0);
+        let zn = (ze * self.range_adjust(x) - self.c).clamp(0.0, 1.0);
         let f = match self.sel {
             4 => 1.0 - (-8.0 * zn).exp2(),
             5 => 1.0 - (-8.0 * zn * zn).exp2(),
@@ -823,11 +844,35 @@ mod tests {
         st.bp[0xF1] = (2 << 21) | (1 << 20);
         st.bp[0xF2] = 0xFFFFFF;
         let f = Fog::new(&st);
-        assert_eq!(f.apply([0, 0, 0, 9], 0), [0, 0, 0, 9]);
-        assert_eq!(f.apply([0, 0, 0, 9], 1 << 23), [128, 128, 128, 9]);
+        assert_eq!(f.apply([0, 0, 0, 9], 0, 0), [0, 0, 0, 9]);
+        assert_eq!(f.apply([0, 0, 0, 9], 1 << 23, 0), [128, 128, 128, 9]);
         // Exponential: 1 - 2^-8 at the far plane.
         st.bp[0xF1] = (4 << 21) | (1 << 20);
         let f = Fog::new(&st);
-        assert_eq!(f.apply([0, 0, 0, 0], 0xFF_FFFF)[0], 254);
+        assert_eq!(f.apply([0, 0, 0, 0], 0xFF_FFFF, 0)[0], 254);
+    }
+
+    #[test]
+    fn fog_range_adjustment_grows_away_from_the_centre() {
+        let mut st = GxState::default();
+        st.bp[0xEE] = 127 << 11;
+        st.bp[0xF1] = (2 << 21) | (1 << 20);
+        st.bp[0xF2] = 0xFFFFFF;
+        // Centre 320 (biased by 342), enabled; samples 1.0, 1.25, 1.5, ... (u4.8).
+        st.bp[0xE8] = (1 << 10) | (320 + 342);
+        for r in 0..5u32 {
+            st.bp[0xE9 + r as usize] = (0x100 + 0x40 * 2 * r) | (0x100 + 0x40 * (2 * r + 1)) << 12;
+        }
+        let f = Fog::new(&st);
+        // At the centre quad (x 320, centre 321): 1.0 + 1/32 of a step.
+        assert!((f.range_adjust(320) - (1.0 + 0.25 / 32.0)).abs() < 1e-6);
+        // 49 pixels out (x 368 -> 369): 17/32 of the way from 1.25 to 1.5.
+        assert!((f.range_adjust(368) - (1.25 + 0.25 * 17.0 / 32.0)).abs() < 1e-6);
+        // Past the last sample: held at 3.25.
+        assert_eq!(f.range_adjust(0), 3.25);
+        // Depth 0.4 at x 0: 0.4 x 3.25 clamps to 1.
+        assert_eq!(f.apply([0, 0, 0, 9], 0x66_6666, 0)[0], 255);
+        st.bp[0xE8] = 320 + 342;
+        assert_eq!(Fog::new(&st).range_adjust(0), 1.0);
     }
 }

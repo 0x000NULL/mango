@@ -61,8 +61,8 @@ Each is listed in CLEAN-ROOM with its reasoning; a title that disagrees overturn
 - The TEV's c + (c >> 7) weight and rounded lerp; disabled textures read white.
 - The copy filter's 6-bit coefficient fields; the stride register in 32-byte units.
 - Lighting's attenuation form; the normal matrix row = the position matrix row.
-- Fog's s11e8 reading. To do: range-adjusted fog (US6580430B1's 10-sample table), bump alpha,
-  z textures, TMEM preloads, AA, interlaced copies.
+- Fog's s11e8 reading; range-adjustment samples 32 pixels apart, interpolated, from the quad's
+  centre. To do: bump alpha, z textures, TMEM preloads, AA, interlaced copies.
 
 ## Per-game hacks
 
