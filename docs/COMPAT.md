@@ -67,7 +67,7 @@ MANGO_ROMS); `mango-test --psnr-against-sw` measures one run.
 | gxtest, 30 fields | 94.35 dB, worst tile 70.22 dB | owed |
 | gxtest2, 30 fields | identical | owed |
 | gxtest3, 30 fields | identical | owed |
-| Wind Waker title, 1200 fields | 49.67 dB, worst tile 43.25 dB | owed |
+| Wind Waker title, 1200 fields | 88.48 dB, worst tile 67.69 dB (49.67 / 43.25 before the programmable path) | owed |
 | Melee title, 1900 fields | 88.53 dB, worst tile 70.45 dB | owed |
 
 How it gets there (docs/M3-DESIGN.md): mango-gpu shares mango-sw's geometry (geom), and the GPU
