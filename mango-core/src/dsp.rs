@@ -262,18 +262,34 @@ impl Dsp {
         let cnt_h = self.ar(0x28);
         let len = (((cnt_h & 0x7FFF) << 16) | self.ar(0x2A)) & 0x03FF_FFE0;
         let to_ram = cnt_h & 0x8000 != 0;
-        for i in 0..len as usize {
-            let (m, a) = (mm as usize + i, (ar as usize + i) % ARAM_SIZE);
+        for i in 0..len {
+            let m = (mm + i) as usize;
             if m >= ram.len() {
                 break;
             }
-            if to_ram {
-                ram[m] = self.aram[a];
-            } else {
-                self.aram[a] = ram[m];
+            let cell = self.aram_cell(ar + i);
+            match (cell, to_ram) {
+                (Some(a), true) => ram[m] = self.aram[a],
+                (Some(a), false) => self.aram[a] = ram[m],
+                (None, true) => ram[m] = 0,
+                (None, false) => {}
             }
         }
         self.csr |= csr::ARINT;
+    }
+
+    /// The ARAM byte an AR address reaches, by AR_SIZE's low 3 bits, for the retail 16 MB part
+    /// and no expansion. Size code 4 decodes a 32 MB space that ignores address bit 22 (bits 23-24
+    /// reach the part's top two lines); the other codes address it directly, with nothing above
+    /// 16 MB (reads 0, writes dropped). This is what Melee's ARAM size probe needs to find 16 MB
+    /// (CLEAN-ROOM).
+    fn aram_cell(&self, a: u32) -> Option<usize> {
+        if self.ar(0x12) & 7 >= 4 {
+            let a = a & 0x01FF_FFFF;
+            Some(((a & 0x003F_FFFF) | ((a >> 1) & 0x00C0_0000)) as usize)
+        } else {
+            ((a as usize) < ARAM_SIZE).then_some(a as usize)
+        }
     }
 
     /// A reset completes at once; HALT keeps the value written with it.
@@ -421,6 +437,58 @@ mod tests {
         assert_eq!(d.read16(0x06, 0), 0x5678);
         assert_eq!(d.read16(0x04, 0) & 0x8000, 0);
         assert_eq!(d.csr & csr::DSPINT, 0);
+    }
+
+    /// Melee's ARAM size probe, replayed: the read-backs that decide the
+    /// size have to come out as a 16 MB part with no expansion.
+    #[test]
+    fn melees_aram_probe_finds_16_mb() {
+        const MB: u32 = 1 << 20;
+        let mut d = Dsp::new();
+        let mut ram = vec![0u8; 0x100];
+        // 00h: the "written" pattern, 20h: the "probe" pattern, 40h: read-backs.
+        for i in 0..8 {
+            ram[4 * i..4 * i + 4].copy_from_slice(&0xBAD0_BAD0u32.to_be_bytes());
+            ram[0x20 + 4 * i..0x24 + 4 * i].copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
+        }
+        let dma = |d: &mut Dsp, ram: &mut Vec<u8>, to_ram: bool, mm: u32, ar: u32| {
+            for (o, v) in [(0x20, mm >> 16), (0x22, mm), (0x24, ar >> 16), (0x26, ar), (0x28, if to_ram { 0x8000 } else { 0 }), (0x2A, 0x20)] {
+                d.write16(o, v as u16, ram, 0);
+            }
+        };
+        // Whether a read-back of `ar` gives the probe pattern.
+        let probe = |d: &mut Dsp, ram: &mut Vec<u8>, ar: u32| {
+            ram[0x40..0x60].fill(0);
+            dma(d, ram, true, 0x40, ar);
+            ram[0x40..0x60] == ram[0x20..0x40]
+        };
+        // Round 1, in size code 4: fill five addresses, probe pattern at 0, then the first
+        // read-back to alias 0 names the internal size.
+        d.write16(0x12, 0x64, &mut ram, 0);
+        for ar in [0, 2 * MB, 0x200, 16 * MB, 4 * MB] {
+            dma(&mut d, &mut ram, false, 0, ar);
+        }
+        dma(&mut d, &mut ram, false, 0x20, 0);
+        assert!(probe(&mut d, &mut ram, 0));
+        let mut internal = 32 * MB;
+        for (ar, size) in [(2 * MB, 2 * MB), (16 * MB, 4 * MB), (0x200, 8 * MB), (4 * MB, 16 * MB)] {
+            if probe(&mut d, &mut ram, ar) {
+                internal = size;
+                break;
+            }
+        }
+        assert_eq!(internal, 16 * MB);
+        // Round 2, in that size's code (3): the same above it; no probe pattern at its base
+        // means no expansion.
+        d.write16(0x12, 0x63, &mut ram, 0);
+        for ar in [16 * MB, 18 * MB, 32 * MB, 16 * MB + 0x200, 20 * MB] {
+            dma(&mut d, &mut ram, false, 0, ar);
+        }
+        dma(&mut d, &mut ram, false, 0x20, 16 * MB);
+        assert!(!probe(&mut d, &mut ram, 16 * MB));
+        // And the 16 MB itself is all there.
+        dma(&mut d, &mut ram, false, 0x20, 16 * MB - 0x20);
+        assert!(probe(&mut d, &mut ram, 16 * MB - 0x20));
     }
 
     #[test]
