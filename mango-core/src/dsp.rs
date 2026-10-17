@@ -60,6 +60,10 @@ pub struct Dsp {
     /// A command arriving for a READY_AFTER_INIT microcode: words still to come, and its first.
     cmd_left: u32,
     cmd_first: Option<u32>,
+    /// An AX command list header (BABExxxxh) waiting for its address.
+    ax_header: Option<u32>,
+    /// AX command lists the CPU has handed over (diagnostics).
+    pub ax_lists: u64,
 }
 
 /// A DSP task as the boot mails describe it.
@@ -87,6 +91,13 @@ const READY_AFTER_INIT: &[u64] = &[0x1997_EE43_D0E0_9515];
 /// half F355h, and (low & FF00h) = FF00h marks a mail
 /// that is not a command reply, so ours is F355FF00h (CLEAN-ROOM).
 pub const READY_MAIL: u32 = 0xF355_FF00;
+
+/// AX microcodes, by hash: Melee's.
+const AX_UCODES: &[u64] = &[0x22F5_50C4_A656_EDE8];
+
+/// The DSP handing the CPU back its turn (the task manager's DSP interrupt handler calls the
+/// task's resume callback, task+2Ch, for this mail).
+pub const TASK_RESUME_MAIL: u32 = 0xDCD1_0001;
 
 /// A task's request to the CPU (the DSP interrupt handler passes this mail to the task's
 /// request callback, which then reads one more mail).
@@ -125,6 +136,8 @@ impl Dsp {
             boot_cmd: None,
             cmd_left: 0,
             cmd_first: None,
+            ax_header: None,
+            ax_lists: 0,
 
             task: Task::default(),
         }
@@ -337,6 +350,21 @@ impl Dsp {
         }
     }
 
+    /// Melee's AX protocol (the library mails BABE0180h, then the command list's
+    /// address; the task's resume callback, reached by DCD10001h, hands over the next
+    /// list or marks the DSP free). The list is taken as done at once; mixing it is M5's.
+    fn ax_mail(&mut self, mail: u32) {
+        if mail >> 16 == 0xBABE {
+            self.ax_header = Some(mail);
+            return;
+        }
+        if self.ax_header.take().is_some() {
+            self.ax_lists += 1;
+            self.send(TASK_RESUME_MAIL);
+            self.interrupt_cpu();
+        }
+    }
+
     fn hle_receive(&mut self, mail: u32, ram: &[u8]) {
         if let Some(cmd) = self.boot_cmd.take() {
             match cmd {
@@ -357,6 +385,10 @@ impl Dsp {
         }
         if self.task.started > 0 && self.task.ucode_hash.is_some_and(|h| READY_AFTER_INIT.contains(&h)) {
             self.zelda_mail(mail);
+            return;
+        }
+        if self.task.started > 0 && self.task.ucode_hash.is_some_and(|h| AX_UCODES.contains(&h)) {
+            self.ax_mail(mail);
             return;
         }
         if mail >> 16 == 0x80F3 {
@@ -447,6 +479,21 @@ mod tests {
         d.write16(0x02, 0x79E0, &mut ram, 0);
         assert_eq!((d.read16(0x04, 0), d.read16(0x06, 0)), (0xDCD1, 0x0004));
         assert_eq!((d.read16(0x04, 0), d.read16(0x06, 0)), (0xF355 | 0x8000, 0x8100));
+        assert_ne!(d.csr & csr::DSPINT, 0);
+    }
+
+    #[test]
+    fn ax_command_lists_are_answered_with_resume() {
+        let mut d = Dsp::new();
+        let mut ram = vec![0u8; 0x10];
+        d.task.ucode_hash = Some(AX_UCODES[0]);
+        d.task.started = 1;
+        for m in [0xBABE_0180u32, 0x804A_9A00] {
+            d.write16(0x00, (m >> 16) as u16, &mut ram, 0);
+            d.write16(0x02, m as u16, &mut ram, 0);
+        }
+        assert_eq!(d.ax_lists, 1);
+        assert_eq!((d.read16(0x04, 0), d.read16(0x06, 0)), (0xDCD1, 0x0001));
         assert_ne!(d.csr & csr::DSPINT, 0);
     }
 
