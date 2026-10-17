@@ -46,6 +46,9 @@ fn our_programs_meet_the_threshold() {
     check(&bin.join("hello.iso"), 30, &[], "084b6ac0f305d218", OURS);
     check(&bin.join("gxtest.iso"), 30, &[], "bcb3f13e590fba3f", OURS);
     check(&bin.join("gxtest2.iso"), 30, &[], "dc9b75207061b34c", OURS);
+    // The pixel engine's corners (the programmable path). Before the constant-alpha ordering fix
+    // in 23f0713 this measured 31.99 / 22.22 dB, so that regression fails here.
+    check(&bin.join("gxtest3.iso"), 30, &[], "f600839b196f2b92", OURS);
 }
 
 #[test]
