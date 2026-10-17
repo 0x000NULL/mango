@@ -83,6 +83,7 @@ struct DrawState {
     cmode1: u32,
     z_early: bool,
     fmt: u32,
+    fog: Fog,
 }
 
 impl SwRenderer {
@@ -125,6 +126,7 @@ impl SwRenderer {
             cmode1: state.bp[0x42],
             z_early: state.bp[0x43] & 0x40 != 0,
             fmt: state.bp[0x43] & 7,
+            fog: Fog::new(state),
         }
     }
 
@@ -278,6 +280,7 @@ impl SwRenderer {
             let lod = if rho > 0.0 { rho.log2() } else { -16.0 };
             m.sample(ram, tlut, u, v, lod)
         });
+        let color = ds.fog.apply(color, z);
 
         if !ds.tev.alpha_pass(color[3]) {
             return;
@@ -490,6 +493,65 @@ impl SwRenderer {
                 }
             }
         }
+    }
+}
+
+/// Fog (US6580430B1, YAGCD TEV_FOG_PARAM_0-3 and TEV_FOG_COLOR): screen z to eye z, less c,
+/// clamped to 0-1, through one of the five density functions, then the fog color blended over
+/// the last stage's color by that fraction. a and c are s11e8 (our reading: a float's sign,
+/// exponent and top 11 mantissa bits); range adjustment is not modelled yet.
+#[derive(Clone, Copy, Debug)]
+struct Fog {
+    sel: u32,
+    ortho: bool,
+    a: f32,
+    b_mag: f32,
+    b_shf: u32,
+    c: f32,
+    color: [f32; 3],
+}
+
+fn s11e8(v: u32) -> f32 {
+    let (mant, exp, sign) = (v & 0x7FF, (v >> 11) & 0xFF, (v >> 19) & 1);
+    f32::from_bits(sign << 31 | exp << 23 | mant << 12)
+}
+
+impl Fog {
+    fn new(state: &GxState) -> Fog {
+        let p3 = state.bp[0xF1];
+        let col = state.bp[0xF2];
+        Fog {
+            sel: (p3 >> 21) & 7,
+            ortho: p3 & (1 << 20) != 0,
+            a: s11e8(state.bp[0xEE]),
+            b_mag: (state.bp[0xEF] & 0x00FF_FFFF) as f32 / 16_777_216.0,
+            b_shf: state.bp[0xF0] & 31,
+            c: s11e8(p3),
+            color: [((col >> 16) & 0xFF) as f32, ((col >> 8) & 0xFF) as f32, (col & 0xFF) as f32],
+        }
+    }
+
+    fn apply(&self, c: [u8; 4], z: u32) -> [u8; 4] {
+        if self.sel == 0 {
+            return c;
+        }
+        let zs = z as f32 / 16_777_216.0;
+        let ze = if self.ortho {
+            self.a * zs
+        } else {
+            let d = self.b_mag - zs / (1u32 << self.b_shf) as f32;
+            if d == 0.0 { f32::MAX } else { self.a / d }
+        };
+        let zn = (ze - self.c).clamp(0.0, 1.0);
+        let f = match self.sel {
+            4 => 1.0 - (-8.0 * zn).exp2(),
+            5 => 1.0 - (-8.0 * zn * zn).exp2(),
+            6 => (-8.0 * zn).exp2(),
+            7 => (-8.0 * zn * zn).exp2(),
+            _ => zn,
+        };
+        let mix = |i: usize| (c[i] as f32 * (1.0 - f) + self.color[i] * f + 0.5).clamp(0.0, 255.0) as u8;
+        [mix(0), mix(1), mix(2), c[3]]
     }
 }
 
@@ -729,5 +791,26 @@ impl Renderer for SwRenderer {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fog_linear_orthographic() {
+        let mut st = GxState::default();
+        // a = 1.0 (s11e8: exponent 127), c = 0, linear, orthographic, fog color white.
+        st.bp[0xEE] = 127 << 11;
+        st.bp[0xF1] = (2 << 21) | (1 << 20);
+        st.bp[0xF2] = 0xFFFFFF;
+        let f = Fog::new(&st);
+        assert_eq!(f.apply([0, 0, 0, 9], 0), [0, 0, 0, 9]);
+        assert_eq!(f.apply([0, 0, 0, 9], 1 << 23), [128, 128, 128, 9]);
+        // Exponential: 1 - 2^-8 at the far plane.
+        st.bp[0xF1] = (4 << 21) | (1 << 20);
+        let f = Fog::new(&st);
+        assert_eq!(f.apply([0, 0, 0, 0], 0xFF_FFFF)[0], 254);
     }
 }
