@@ -44,7 +44,7 @@ Exclusions, each a place where the Gekko differs from IEEE/TestFloat by its manu
 
 | Title | ID | Status |
 |---|---|---|
-| Super Smash Bros. Melee (v1.00) | GALE01 | M2 in progress: renders through mango-sw. It shows the no-memory-card prompt and "Continue without saving?". Port 1's A (`--press 400:A --press 700:A`) answers it. With the ARAM probe answered as a 16 MB part (CLEAN-ROOM), it plays its opening movie and, after Start at field 1300, renders its title screen (field 1900, under review), audio silent |
+| Super Smash Bros. Melee (v1.00) | GALE01 | M2 in progress: renders through mango-sw. It shows the no-memory-card prompt and "Continue without saving?". Port 1's A (`--press 400:A --press 700:A`) answers it. With the ARAM probe answered as a 16 MB part (CLEAN-ROOM), it plays its opening movie and, after Start at field 1300, renders its title screen, audio silent. Pinned at field 1900, 0a1e3736f7c51258 (`--press 400:A --press 700:A --press 1300:START`; `mango-test/tests/titles.rs`, MANGO_ROMS): a regression anchor, not a correctness claim. To verify at M8: the letters' environment map and the emblem's translucency |
 | The Legend of Zelda: The Wind Waker | GZLE01 | M2: reaches and renders its title screen (logo, island, PRESS START) through mango-sw by field 1200, audio silent: the DSP HLE acknowledges its commands (CLEAN-ROOM). Pinned at field 1200, 2a97ac2d4269dd82 (`mango-test/tests/titles.rs`, MANGO_ROMS): a regression anchor, not a correctness claim. To verify at M8: the sea (one flat blue) and the sky (no gradient) |
 | Metroid Prime (v1.00) | GM8E01 | not run yet |
 | Pikmin | GPIE01 | not run yet |
