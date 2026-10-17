@@ -24,6 +24,13 @@ pub const PE_SIZE: u32 = 0x100;
 /// from 500h, lights from 600h, registers from 1000h (YAGCD 5.11.3-5.11.4).
 pub const XF_WORDS: usize = 0x1100;
 
+/// The first byte past a FIFO whose end register holds `end`. The end register names the
+/// buffer's last 32-byte line (Melee programs base + size - 4 into both the PI's and the CP's),
+/// so the buffer runs to the end of that line: our reading, CLEAN-ROOM.
+pub fn fifo_limit(end: u32) -> u32 {
+    (end & !0x1F) + 0x20
+}
+
 /// Primitive kinds (YAGCD 5.11.5.1.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Primitive {
@@ -217,7 +224,7 @@ impl Gx {
 
     fn distance(&self) -> u32 {
         let f = &self.fifo;
-        if f.wp >= f.rp { f.wp - f.rp } else { (f.end - f.base).saturating_sub(f.rp - f.wp) }
+        if f.wp >= f.rp { f.wp - f.rp } else { (fifo_limit(f.end) - f.base).saturating_sub(f.rp - f.wp) }
     }
 
     fn update_watermarks(&mut self) {
@@ -300,9 +307,9 @@ impl Gx {
         }
         let mut guard = 0usize;
         while self.fifo.rp != self.fifo.wp && guard < ram.len() {
-            let (rp, wp, end, base) = (self.fifo.rp, self.fifo.wp, self.fifo.end, self.fifo.base);
-            // Up to the write pointer, or to the end of the buffer (exclusive, as the PI's side
-            // wraps there too).
+            let (rp, wp, end, base) = (self.fifo.rp, self.fifo.wp, fifo_limit(self.fifo.end), self.fifo.base);
+            // Up to the write pointer, or to the end of the buffer (where the PI's side wraps
+            // too).
             let limit = if wp > rp { wp } else { end };
             let (s, e) = (rp as usize, (limit as usize).min(ram.len()));
             if s >= e {

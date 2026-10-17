@@ -129,9 +129,10 @@ impl Vi {
     }
 
     /// The XFB address in a TFBL/BFBL value (YAGCD: with bit 28 the field holds the address
-    /// shifted right by 5; otherwise bits 9-23 are the address).
+    /// shifted right by 5). Without it YAGCD gives bits 9-23 (512-byte aligned), but Melee
+    /// programs 004EEA80h and 00584A80h, so bits 5-23 count: our reading, CLEAN-ROOM.
     fn fb_address(v: u32) -> u32 {
-        if v & 0x1000_0000 != 0 { (v & 0x00FF_FFFF) << 5 } else { v & 0x00FF_FE00 }
+        if v & 0x1000_0000 != 0 { (v & 0x00FF_FFFF) << 5 } else { v & 0x00FF_FFE0 }
     }
 
     /// The picture the VI shows, as RGBA: (width, height, pixels). HSW (0x48) is read as the

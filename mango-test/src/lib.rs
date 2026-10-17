@@ -141,22 +141,84 @@ pub fn open_image(path: &Path) -> Result<Image> {
     }
 }
 
-/// Opens and boots an image.
+/// Opens and boots an image, with the reference renderer behind its GPU.
 pub fn boot(path: &Path) -> Result<Gamecube> {
     let gc = match open_image(path)? {
         Image::Disc(d) => Gamecube::with_disc(d),
         Image::Dol(v) => Gamecube::with_dol(&v),
     };
-    gc.with_context(|| format!("booting {}", path.display()))
+    let mut gc = gc.with_context(|| format!("booting {}", path.display()))?;
+    mango_sw::install(&mut gc);
+    Ok(gc)
 }
 
 /// Boots `path` and runs `frames` fields.
 pub fn run(path: &Path, frames: u32) -> Result<Gamecube> {
+    run_with_input(path, frames, &[])
+}
+
+/// Boots `path` and runs `frames` fields with scripted input on port 1.
+pub fn run_with_input(path: &Path, frames: u32, presses: &[Press]) -> Result<Gamecube> {
     let mut gc = boot(path)?;
     for _ in 0..frames {
-        gc.run_frame().map_err(|h| anyhow::anyhow!("field {}: the CPU stopped: {h:?}", gc.fields))?;
+        run_field(&mut gc, presses)?;
     }
     Ok(gc)
+}
+
+/// One field, with port 1's buttons set from `presses` first.
+pub fn run_field(gc: &mut Gamecube, presses: &[Press]) -> Result<()> {
+    if !presses.is_empty() {
+        let field = gc.fields;
+        let buttons = presses.iter().filter(|p| (p.at..p.at + p.len).contains(&field)).fold(0, |b, p| b | p.buttons);
+        if let Some(pad) = gc.bus.si.pads[0].as_mut() {
+            pad.buttons = buttons;
+        }
+    }
+    gc.run_frame().map_err(|h| anyhow::anyhow!("field {}: the CPU stopped: {h:x?}", gc.fields))
+}
+
+/// A scripted press on port 1: `buttons` held from field `at` for `len` fields. Written
+/// `FIELD:BUTTONS[:LEN]`, the buttons joined by `+` (A B X Y START Z L R UP DOWN LEFT RIGHT), the
+/// length 6 fields when left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Press {
+    pub at: u64,
+    pub len: u64,
+    pub buttons: u16,
+}
+
+impl std::str::FromStr for Press {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Press> {
+        let mut parts = s.split(':');
+        let at = parts.next().unwrap_or("").parse().with_context(|| format!("press {s:?}: the field"))?;
+        let mut buttons = 0u16;
+        for name in parts.next().unwrap_or("").split('+') {
+            // The poll's first word, bits 16-28 (YAGCD 9.2.2).
+            buttons |= match name.to_ascii_uppercase().as_str() {
+                "LEFT" => 1 << 0,
+                "RIGHT" => 1 << 1,
+                "DOWN" => 1 << 2,
+                "UP" => 1 << 3,
+                "Z" => 1 << 4,
+                "R" => 1 << 5,
+                "L" => 1 << 6,
+                "A" => 1 << 8,
+                "B" => 1 << 9,
+                "X" => 1 << 10,
+                "Y" => 1 << 11,
+                "START" => 1 << 12,
+                other => anyhow::bail!("press {s:?}: no button {other:?}"),
+            };
+        }
+        let len = match parts.next() {
+            Some(n) => n.parse().with_context(|| format!("press {s:?}: the length"))?,
+            None => 6,
+        };
+        Ok(Press { at, len, buttons })
+    }
 }
 
 /// A frame: width, height and RGBA bytes.

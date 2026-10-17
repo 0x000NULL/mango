@@ -11,6 +11,8 @@ pinned only after a contact sheet is reviewed.
 
 | cputest | cputest.iso, cputest.dol | PASS: integer (libgcc 64-bit division, carries, strings, reservations, XER), FP (rounding modes, fused multiply-add, FPSCR, NaN priority, conversions, fres), paired singles and GQR quantization (clamping), exceptions (sc, trap, FP enabled, alignment, decrementer through its own handlers), the MMU (its own hashed page table, R/C, DSI on a miss and on PP = 11) | `mango-test/tests/cputest.rs` (M1) |
 
+| gxtest | gxtest.iso, gxtest.dol | PASS: drives the GP from YAGCD's registers (the FIFO through the gather pipe, CP/XF/BP state) and draws six cells: a Gouraud triangle, an RGB565 checker modulated by vertex color, three quads through the z test, alpha blending over ink, the alpha compare over a C8 texture through a TLUT, a CMPR texture and a konst color, then lines and points; one display copy to the XFB | `mango-test/tests/gxtest.rs` (M2: one pixel per feature; the hash after review) |
+
 The hello picture (paper, eight bars in the house colours, an ink rule, a seed-red square walking
 across) is not pinned yet: its golden goes with M2's contact sheet, and its FNV-1a 64 app golden
 with M7.
@@ -41,12 +43,23 @@ Exclusions, each a place where the Gekko differs from IEEE/TestFloat by its manu
 
 | Title | ID | Status |
 |---|---|---|
-| Super Smash Bros. Melee (v1.00) | GALE01 | not run yet (M1: CPU; M2: title screen) |
+| Super Smash Bros. Melee (v1.00) | GALE01 | M2 in progress: renders through mango-sw. It shows the no-memory-card prompt and "Continue without saving?". Port 1's A (`--press`) answers it. After OK it stops drawing (next: what it waits for) |
 | The Legend of Zelda: The Wind Waker | GZLE01 | not run yet |
 | Metroid Prime (v1.00) | GM8E01 | not run yet |
 | Pikmin | GPIE01 | not run yet |
 | Luigi's Mansion | GLME01 | not run yet |
 | F-Zero GX | GFZE01 | not run yet |
+
+## Our choices to check against titles (mango-sw)
+
+Each is listed in CLEAN-ROOM with its reasoning; a title that disagrees overturns it.
+- Blend factor order (Direct3D's), BLENDOP = destination minus source.
+- REJECT_EN 1 culls negative screen area (y down), 2 positive.
+- Texel layouts beyond YAGCD: RGBA8's AR/GB halves; IA4/IA8 alpha first; 4-bit high nibble
+  first; TLUT offsets in 512-byte units.
+- The TEV's c + (c >> 7) weight and rounded lerp; disabled textures read white.
+- The copy filter's 6-bit coefficient fields; the stride register in 32-byte units.
+- Lighting's attenuation form; the normal matrix row = the position matrix row.
 
 ## Per-game hacks
 

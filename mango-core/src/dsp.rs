@@ -145,6 +145,11 @@ impl Dsp {
                 v
             }
             0x0A => self.csr,
+            // The audio DMA's start and control read back as written (Melee sets the play bit
+            // by a read-modify-write of the length).
+            0x30 => (self.ai_start >> 16) as u16,
+            0x32 => self.ai_start as u16,
+            0x36 => (self.ai_len / 32) as u16 | if self.ai_playing { 0x8000 } else { 0 },
             0x3A => {
                 // AI DMA bytes left in the block now playing.
                 if !self.ai_playing || self.ai_len == 0 {
@@ -388,5 +393,11 @@ mod tests {
         assert_ne!(d.csr & csr::AIDINT, 0);
         d.write16(0x0A, csr::AIDINT, &mut ram, 0);
         assert_eq!(d.csr & csr::AIDINT, 0);
+        // The control register reads back, so the play bit can be set by read-modify-write.
+        d.write16(0x36, 0x14, &mut ram, 0);
+        assert_eq!(d.read16(0x36, 0), 0x14);
+        let v = d.read16(0x36, 0);
+        d.write16(0x36, v | 0x8000, &mut ram, 0);
+        assert_eq!(d.read16(0x36, 0), 0x8014);
     }
 }

@@ -51,6 +51,24 @@ pub struct Bus {
     pub unmodelled_log: std::collections::BTreeMap<u32, (u64, u64)>,
     /// Bytes written to the GX FIFO through the gather pipe.
     pub gx_fifo_bytes: u64,
+    /// When set, the most recent hardware register accesses (probes and title bring-up).
+    pub io_trace: Option<IoTrace>,
+}
+
+/// A ring of the last hardware register accesses.
+#[derive(Clone, Debug, Default)]
+pub struct IoTrace {
+    pub capacity: usize,
+    pub log: std::collections::VecDeque<IoAccess>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct IoAccess {
+    pub cycle: u64,
+    pub pa: u32,
+    pub value: u32,
+    pub size: u8,
+    pub write: bool,
 }
 
 impl Default for Bus {
@@ -78,6 +96,7 @@ impl Bus {
             unmodelled_io: 0,
             unmodelled_log: Default::default(),
             gx_fifo_bytes: 0,
+            io_trace: None,
         }
     }
 
@@ -209,7 +228,9 @@ impl Bus {
             return u16::from_be_bytes([self.ram[a], self.ram[a + 1]]);
         }
         if (IO_BASE..IO_BASE + IO_SIZE).contains(&pa) {
-            return self.io_read16(pa - IO_BASE);
+            let v = self.io_read16(pa - IO_BASE);
+            self.trace(pa, v as u32, 2, false);
+            return v;
         }
         if let Some(i) = Self::locked_index(pa) {
             return u16::from_be_bytes([self.locked[i], self.locked[(i + 1) % LOCKED_SIZE as usize]]);
@@ -223,6 +244,7 @@ impl Bus {
             return u32::from_be_bytes(self.ram[a..a + 4].try_into().unwrap());
         }
         if let Some(v) = self.io32_read(pa) {
+            self.trace(pa, v, 4, false);
             return v;
         }
         ((self.read16(pa) as u32) << 16) | self.read16(pa.wrapping_add(2)) as u32
@@ -257,7 +279,17 @@ impl Bus {
         } else if pa & !7 == GX_FIFO {
             self.gather(&v.to_be_bytes());
         } else if (IO_BASE..IO_BASE + IO_SIZE).contains(&pa) {
+            self.trace(pa, v as u32, 2, true);
             self.io_write16(pa - IO_BASE, v);
+        }
+    }
+
+    fn trace(&mut self, pa: u32, value: u32, size: u8, write: bool) {
+        if let Some(t) = &mut self.io_trace {
+            if t.log.len() >= t.capacity.max(1) {
+                t.log.pop_front();
+            }
+            t.log.push_back(IoAccess { cycle: self.now, pa, value, size, write });
         }
     }
 
@@ -268,6 +300,7 @@ impl Bus {
         } else if pa & !7 == GX_FIFO {
             self.gather(&v.to_be_bytes());
         } else if self.io32_write(pa, v) {
+            self.trace(pa, v, 4, true);
         } else {
             self.write16(pa, (v >> 16) as u16);
             self.write16(pa.wrapping_add(2), v as u16);
@@ -284,12 +317,13 @@ impl Bus {
     fn gather(&mut self, bytes: &[u8]) {
         self.gx_fifo_bytes += bytes.len() as u64;
         let (base, end, mut wp) = self.pi.fifo();
+        let limit = crate::gx::fifo_limit(end);
         for &b in bytes {
             if (wp as usize) < RAM_SIZE {
                 self.ram[wp as usize] = b;
             }
             wp += 1;
-            if end > base && wp >= end {
+            if end > base && wp >= limit {
                 wp = base;
             }
         }

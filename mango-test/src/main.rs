@@ -4,7 +4,7 @@
 use anyhow::Result;
 use clap::Parser;
 use mango_core::tty;
-use mango_test::{boot, frame, frame_hash, write_png};
+use mango_test::{Press, boot, frame, frame_hash, run_field, write_png};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -31,6 +31,9 @@ struct Args {
     /// Print the first N instructions executed after boot (pc and opcode).
     #[arg(long, default_value_t = 0)]
     trace: u32,
+    /// Hold buttons on port 1: FIELD:BUTTONS[:LEN], e.g. 300:A or 900:START:10 (repeatable).
+    #[arg(long)]
+    press: Vec<Press>,
 }
 
 fn main() -> ExitCode {
@@ -70,8 +73,8 @@ fn run() -> Result<bool> {
     }
     let mut ok = true;
     for _ in 0..args.frames {
-        if let Err(h) = gc.run_frame() {
-            eprintln!("field {}: the CPU stopped: {h:x?}", gc.fields);
+        if let Err(e) = run_field(&mut gc, &args.press) {
+            eprintln!("{e}");
             ok = false;
             break;
         }
