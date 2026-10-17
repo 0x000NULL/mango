@@ -290,6 +290,8 @@ pub fn boot_tee_scaled(path: &Path, scale: u32) -> Result<Gamecube> {
     let mut gc = boot(path)?;
     let mut gpu = mango_gpu::GpuRenderer::with_scale(scale).map_err(|e| anyhow::anyhow!("the GPU renderer: {e}"))?;
     gpu.writes_ram = false;
+    // The harness compares this field's pictures, so it waits for the GPU's.
+    gpu.sync_frames = true;
     gc.bus.gx.renderer = Box::new(Tee { sw: mango_sw::SwRenderer::new(), gpu });
     Ok(gc)
 }

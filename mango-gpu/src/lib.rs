@@ -19,6 +19,8 @@ use mango_sw::geom;
 use mango_sw::tex::TexMap;
 use mango_sw::{EFB_HEIGHT, EFB_WIDTH, Fog, Shadow};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Whether the GPU renderer can be used: it draws everything (not yet) and a hardware adapter
 /// opens.
@@ -99,10 +101,35 @@ struct XfbEntry {
     width: u32,
     height: u32,
     texture: wgpu::Texture,
-    /// The texture read back (RGBA, `width` x `height`), once something asks for it.
-    pixels: Option<Vec<u8>>,
+    /// Its pixels on the way back to the CPU (shared with the frame jobs that show it).
+    back: Arc<Mutex<Readback>>,
     /// A hash of the RAM the copy covers, at the time of the copy.
     ram_hash: u64,
+}
+
+/// An XFB entry's readback: not started, in flight (its staging buffer, row pitch and done
+/// flag), or done (RGBA at the render scale, rows packed).
+#[derive(Default)]
+enum Readback {
+    #[default]
+    Idle,
+    Flight(wgpu::Buffer, u64, u32, u32, Arc<AtomicBool>),
+    Done(Vec<u8>),
+}
+
+/// What one call of `frame` asked for: the picture's size and, per picture line, where it
+/// comes from. Shown once every entry it names is back.
+struct FrameJob {
+    width: u32,
+    height: u32,
+    lines: Vec<LineSource>,
+}
+
+enum LineSource {
+    /// Row `row` (at 1x) of an XFB entry `width` pixels wide (at 1x).
+    Pool(Arc<Mutex<Readback>>, u32, u32),
+    /// The line's YCbYCr bytes from RAM, captured when the job was made.
+    Ram(Vec<u8>),
 }
 
 pub struct GpuRenderer {
@@ -145,6 +172,12 @@ pub struct GpuRenderer {
     /// Whether EFB-to-texture copies write RAM (on by default). The tee harness turns it off:
     /// there mango-sw's copies are RAM's, and the GPU decodes them as any texture.
     pub writes_ram: bool,
+    /// Whether `frame` waits for the GPU and returns this field's picture (the harness), instead
+    /// of returning the newest picture already back and never blocking (the frontend; a field
+    /// late, which the frame queue absorbs).
+    pub sync_frames: bool,
+    jobs: Vec<FrameJob>,
+    last_frame: Option<(u32, u32, Vec<u8>)>,
     /// Diagnostics.
     pub draws: u64,
     pub texture_uploads: u64,
@@ -413,6 +446,9 @@ impl GpuRenderer {
             tex_groups: HashMap::new(),
             flushes: 0,
             writes_ram: true,
+            sync_frames: false,
+            jobs: Vec::new(),
+            last_frame: None,
             draws: 0,
             texture_uploads: 0,
             copies: 0,
@@ -993,7 +1029,7 @@ impl GpuRenderer {
             pass.dispatch_workgroups(groups, rows, 1);
         }));
         let entry =
-            XfbEntry { dest, stride, width: pair_w, height: out_h, texture, pixels: None, ram_hash: ram_hash(ram, dest, out_h * stride) };
+            XfbEntry { dest, stride, width: pair_w, height: out_h, texture, back: Arc::default(), ram_hash: ram_hash(ram, dest, out_h * stride) };
         // A copy to the same place replaces the old one; overlapping ones are dropped.
         let end = dest + out_h * stride;
         self.xfb.retain(|e| e.dest + e.height * e.stride <= dest || e.dest >= end);
@@ -1033,14 +1069,105 @@ impl GpuRenderer {
         px
     }
 
-    /// Read an XFB entry back (once).
-    fn read_back(&mut self, i: usize) {
-        if self.xfb[i].pixels.is_some() {
+    /// Start an XFB entry's readback (once): a copy to a staging buffer and an async map.
+    fn start_readback(&self, i: usize) {
+        let e = &self.xfb[i];
+        let mut back = e.back.lock().unwrap();
+        if !matches!(*back, Readback::Idle) {
             return;
         }
-        let e = &self.xfb[i];
-        let px = self.read_texture(&e.texture, wgpu::TextureAspect::All, e.width * self.scale, e.height * self.scale, 4);
-        self.xfb[i].pixels = Some(px);
+        let (w, h) = (e.width * self.scale, e.height * self.scale);
+        let row = align(w as u64 * 4, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64);
+        let dev = &self.gpu.device;
+        let buf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("xfb readback"),
+            size: row * h as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = dev.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &e.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: Some(h) },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        self.gpu.queue.submit([enc.finish()]);
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        buf.slice(..).map_async(wgpu::MapMode::Read, move |r| flag.store(r.is_ok(), Ordering::Release));
+        *back = Readback::Flight(buf, row, w, h, done);
+    }
+
+    /// Whether a readback is done, collecting its pixels if it just finished.
+    fn readback_done(back: &Mutex<Readback>) -> bool {
+        let mut b = back.lock().unwrap();
+        let px = match &*b {
+            Readback::Done(_) => return true,
+            Readback::Idle => return false,
+            Readback::Flight(buf, row, w, h, done) => {
+                if !done.load(Ordering::Acquire) {
+                    return false;
+                }
+                let mapped = buf.slice(..).get_mapped_range().expect("readback mapped");
+                let mut px = Vec::with_capacity((w * h * 4) as usize);
+                for y in 0..*h as usize {
+                    px.extend_from_slice(&mapped[y * *row as usize..y * *row as usize + (w * 4) as usize]);
+                }
+                drop(mapped);
+                buf.unmap();
+                px
+            }
+        };
+        *b = Readback::Done(px);
+        true
+    }
+
+    /// Assemble a job whose entries are all back: the pool's rows (s each) and the RAM lines'
+    /// scan-out (each pixel s x s).
+    fn assemble(&self, job: &FrameJob) -> (u32, u32, Vec<u8>) {
+        let s = self.scale;
+        let (ow, oh) = (job.width * s, job.height * s);
+        let mut out = vec![0u8; (ow * oh * 4) as usize];
+        for p in out.chunks_exact_mut(4) {
+            p[3] = 0xFF;
+        }
+        for (y, src) in job.lines.iter().enumerate() {
+            let y = y as u32;
+            match src {
+                LineSource::Pool(back, row, ew1) => {
+                    let b = back.lock().unwrap();
+                    let Readback::Done(px) = &*b else { continue };
+                    let (ew, n) = (ew1 * s, (job.width.min(*ew1) * s) as usize * 4);
+                    for j in 0..s {
+                        let src = &px[((row * s + j) * ew * 4) as usize..][..n];
+                        let o = ((y * s + j) * ow * 4) as usize;
+                        out[o..o + n].copy_from_slice(src);
+                    }
+                }
+                LineSource::Ram(bytes) => {
+                    for x in (0..job.width).step_by(2) {
+                        let a = (x * 2) as usize;
+                        if a + 4 > bytes.len() {
+                            continue;
+                        }
+                        let (y1, cb, y2, cr) = (bytes[a], bytes[a + 1], bytes[a + 2], bytes[a + 3]);
+                        for (k, yv) in [(0, y1), (1, y2)] {
+                            let rgb = mango_core::vi::ycbcr_to_rgb(yv, cb, cr);
+                            for j in 0..s {
+                                for i in 0..s {
+                                    let o = (((y * s + j) * ow + (x + k) * s + i) * 4) as usize;
+                                    out[o..o + 3].copy_from_slice(&rgb);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (ow, oh, out)
     }
 
     /// The EFB read back at 1x as mango-sw holds it: RGBA8 and 24-bit z.
@@ -1199,58 +1326,50 @@ impl Renderer for GpuRenderer {
         }
         // Drop the entries the CPU has written over since their copy.
         self.xfb.retain(|e| ram_hash(ram, e.dest, e.height * e.stride) == e.ram_hash);
-        if self.xfb.is_empty() {
+        if self.xfb.is_empty() && self.jobs.is_empty() {
+            // Nothing on the GPU: the VI scans RAM, and no old GPU picture may come back later.
+            self.last_frame = None;
             return None;
         }
-        let (width, height) = (layout.width, layout.height);
-        let s = self.scale;
-        let (ow, oh) = (width * s, height * s);
-        // Line by line: the pool's (s rows each) where a copy holds the line, else the VI's own
-        // scan-out of RAM (a game's CPU-drawn lines), each pixel repeated s x s.
-        let mut out = vec![0u8; (ow * oh * 4) as usize];
-        for p in out.chunks_exact_mut(4) {
-            p[3] = 0xFF;
-        }
-        for y in 0..height {
-            let line = layout.line_address(y);
-            let held = self
-                .xfb
-                .iter()
-                .position(|e| line >= e.dest && line < e.dest + e.height * e.stride && (line - e.dest) % e.stride.max(1) == 0);
-            match held {
-                Some(i) => {
-                    self.read_back(i);
-                    let e = &self.xfb[i];
-                    let row = (line - e.dest) / e.stride.max(1);
-                    let px = e.pixels.as_ref().unwrap();
-                    let (ew, n) = (e.width * s, (width.min(e.width) * s) as usize * 4);
-                    for j in 0..s {
-                        let src = &px[((row * s + j) * ew * 4) as usize..][..n];
-                        let o = ((y * s + j) * ow * 4) as usize;
-                        out[o..o + n].copy_from_slice(src);
+        if !self.xfb.is_empty() {
+            // This field's job: per line, the pool entry that holds it or the RAM it scans.
+            let mut lines = Vec::with_capacity(layout.height as usize);
+            for y in 0..layout.height {
+                let line = layout.line_address(y);
+                let held = self
+                    .xfb
+                    .iter()
+                    .position(|e| line >= e.dest && line < e.dest + e.height * e.stride && (line - e.dest) % e.stride.max(1) == 0);
+                lines.push(match held {
+                    Some(i) => {
+                        self.start_readback(i);
+                        let e = &self.xfb[i];
+                        LineSource::Pool(e.back.clone(), (line - e.dest) / e.stride.max(1), e.width)
                     }
-                }
-                None => {
-                    for x in (0..width).step_by(2) {
-                        let a = (line + x * 2) as usize;
-                        if a + 4 > ram.len() {
-                            continue;
-                        }
-                        let (y1, cb, y2, cr) = (ram[a], ram[a + 1], ram[a + 2], ram[a + 3]);
-                        for (k, yv) in [(0, y1), (1, y2)] {
-                            let rgb = mango_core::vi::ycbcr_to_rgb(yv, cb, cr);
-                            for j in 0..s {
-                                for i in 0..s {
-                                    let o = (((y * s + j) * ow + (x + k) * s + i) * 4) as usize;
-                                    out[o..o + 3].copy_from_slice(&rgb);
-                                }
-                            }
-                        }
+                    None => {
+                        let (a, n) = (line as usize, layout.width as usize * 2);
+                        LineSource::Ram(ram.get(a..(a + n).min(ram.len())).unwrap_or(&[]).to_vec())
                     }
-                }
+                });
             }
+            self.jobs.push(FrameJob { width: layout.width, height: layout.height, lines });
         }
-        Some((ow, oh, out))
+        let poll = if self.sync_frames { wgpu::PollType::wait_indefinitely() } else { wgpu::PollType::Poll };
+        let _ = self.gpu.device.poll(poll);
+        // The newest job whose entries are all back is the picture; older ones are dropped.
+        let ready = self.jobs.iter().rposition(|j| {
+            j.lines.iter().all(|l| match l {
+                LineSource::Pool(back, ..) => Self::readback_done(back),
+                LineSource::Ram(_) => true,
+            })
+        });
+        if let Some(n) = ready {
+            let job = self.jobs.remove(n);
+            self.jobs.drain(..n);
+            self.last_frame = Some(self.assemble(&job));
+        }
+        // A frame queue sizes itself by the picture, so a late one keeps the old size.
+        self.last_frame.clone()
     }
 }
 

@@ -51,6 +51,31 @@ fn our_programs_meet_the_threshold() {
     check(&bin.join("gxtest3.iso"), 30, &[], "f600839b196f2b92", OURS);
 }
 
+/// mango-gpu alone, as the frontend runs it: its own EFB-to-texture copies into RAM, and frames
+/// from the deferred readback (a field late, never waiting), taken every field. Our programs'
+/// pictures are still by field 30, so the last one must meet the gate against mango-sw's.
+#[test]
+fn gpu_alone_with_deferred_frames() {
+    if !gpu() {
+        return;
+    }
+    let bin = repo_root().join("tests/roms/bin");
+    for name in ["gxtest2.iso", "gxtest3.iso"] {
+        let path = bin.join(name);
+        let sw = frame(&mango_test::run(&path, 30).unwrap());
+        let mut gc = mango_test::boot(&path).unwrap();
+        mango_gpu::install(&mut gc).unwrap();
+        let mut last = None;
+        for _ in 0..30 {
+            run_field(&mut gc, &[]).unwrap();
+            last = Some(gpu_frame(&mut gc));
+        }
+        let p = psnr(&sw, &last.unwrap()).unwrap();
+        println!("{name} alone, deferred: {p}");
+        assert!(p.whole >= OURS.0 && p.worst_tile >= OURS.1, "{name} alone, deferred: {p}");
+    }
+}
+
 #[test]
 fn the_titles_meet_the_threshold() {
     if !gpu() {
