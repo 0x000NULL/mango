@@ -75,6 +75,16 @@ pub struct Task {
 /// The mail a started task sends (see `hle_receive`).
 pub const TASK_INIT_MAIL: u32 = 0xDCD1_0000;
 
+/// Microcodes, by the FNV-1a 64 of their IRAM image, that post a second mail of their own after
+/// the task greeting: Wind Waker's (observed: its init callback polls the CPU mailbox for one more
+/// mail, reads it without checking the value and marks the DSP ready).
+const READY_AFTER_INIT: &[u64] = &[0x1997_EE43_D0E0_9515];
+
+/// That second mail. The init callback does not look at it. Its replies are checked for the high
+/// half F355h, and (low & FF00h) = FF00h marks a mail
+/// that is not a command reply, so ours is F355FF00h (CLEAN-ROOM).
+pub const READY_MAIL: u32 = 0xF355_FF00;
+
 fn fnv1a64(data: &[u8]) -> u64 {
     data.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01B3))
 }
@@ -102,6 +112,7 @@ impl Dsp {
             mail_log: Vec::new(),
             greeting_pending: false,
             boot_cmd: None,
+
             task: Task::default(),
         }
     }
@@ -283,6 +294,15 @@ impl Dsp {
     /// CPU with DCD10000h and DSPINT: the value Melee's DSP interrupt handler compares against
     /// to call the task's init callback. The microcode is hashed (FNV-1a
     /// 64 of the IRAM image) for the microcode HLE at M5.
+    /// The booted task greets the CPU (and some microcodes follow with a mail of their own).
+    fn task_started(&mut self) {
+        self.send(TASK_INIT_MAIL);
+        if self.task.ucode_hash.is_some_and(|h| READY_AFTER_INIT.contains(&h)) {
+            self.send(READY_MAIL);
+        }
+        self.interrupt_cpu();
+    }
+
     fn hle_receive(&mut self, mail: u32, ram: &[u8]) {
         if let Some(cmd) = self.boot_cmd.take() {
             match cmd {
@@ -295,8 +315,7 @@ impl Dsp {
                     let (at, len) = ((self.task.iram_mmem & 0x01FF_FFFF) as usize, self.task.iram_len as usize);
                     self.task.ucode_hash = ram.get(at..at + len).map(fnv1a64);
                     self.task.started += 1;
-                    self.send(TASK_INIT_MAIL);
-                    self.interrupt_cpu();
+                    self.task_started();
                 }
                 _ => {}
             }
@@ -371,6 +390,17 @@ mod tests {
         assert_eq!(d.task.ucode_hash, Some(fnv1a64(&[0x5A; 16])));
         assert_eq!((d.read16(0x04, 0), d.read16(0x06, 0)), (0xDCD1, 0x0000));
         assert_ne!(d.csr & csr::DSPINT, 0);
+        // Nothing follows for a microcode not in READY_AFTER_INIT.
+        assert_eq!(d.read16(0x04, 0) & 0x8000, 0);
+    }
+
+    #[test]
+    fn wind_wakers_microcode_follows_the_greeting_with_a_second_mail() {
+        let mut d = Dsp::new();
+        d.task.ucode_hash = Some(READY_AFTER_INIT[0]);
+        d.task_started();
+        assert_eq!((d.read16(0x04, 0), d.read16(0x06, 0)), (0xDCD1, 0x0000));
+        assert_eq!((d.read16(0x04, 0), d.read16(0x06, 0)), ((READY_MAIL >> 16) as u16 | 0x8000, READY_MAIL as u16));
     }
 
     #[test]
