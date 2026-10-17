@@ -10,7 +10,7 @@ struct Copy {
     flags: vec4<u32>,
     // The three line weights (out of 64), and w: gamma on.
     weights: vec4<u32>,
-    // x: source lines per output line (the Y scale), yzw unused.
+    // x: source lines per output line (the Y scale); y: the render scale; zw unused.
     yscale: vec4<f32>,
     // Gamma: 256 entries, four to a vector.
     gamma: array<vec4<u32>, 64>,
@@ -21,21 +21,26 @@ struct Copy {
 @group(0) @binding(2) var efb_depth: texture_depth_2d;
 @group(0) @binding(3) var xfb: texture_storage_2d<rgba8unorm, write>;
 
-const EFB_W: i32 = 640;
-const EFB_H: i32 = 528;
+// At a render scale everything is in output pixels: the EFB is 640 s x 528 s, the copy's
+// rectangle and clamps are s times mango-sw's, and the filter's three taps are s lines apart, so
+// it covers the same screen distance as at 1x.
+fn sc() -> i32 {
+    return i32(k.yscale.y);
+}
 
 fn line(yy: i32) -> i32 {
-    let sy = i32(k.rect.y);
-    let h = i32(k.flags.w);
+    let s = sc();
+    let sy = i32(k.rect.y) * s;
+    let h = i32(k.flags.w) * s;
     var lo = 0;
     if (k.flags.x != 0u) { lo = sy; }
-    var hi = EFB_H - 1;
+    var hi = 528 * s - 1;
     if (k.flags.y != 0u) { hi = sy + h - 1; }
     return clamp(yy, lo, max(hi, lo));
 }
 
 fn src_pixel(x: i32, y: i32) -> vec4<u32> {
-    let at = vec2<i32>(min(x, EFB_W - 1), min(y, EFB_H - 1));
+    let at = vec2<i32>(min(x, 640 * sc() - 1), min(y, 528 * sc() - 1));
     if (k.flags.z != 0u) {
         let z = u32(round(textureLoad(efb_depth, at, 0) * 16777216.0));
         return vec4<u32>((z >> 16u) & 0xFFu, (z >> 8u) & 0xFFu, z & 0xFFu, 255u);
@@ -46,7 +51,7 @@ fn src_pixel(x: i32, y: i32) -> vec4<u32> {
 fn sample(x: i32, yy: i32) -> vec4<u32> {
     var acc = vec4<u32>(0u);
     for (var i = 0; i < 3; i = i + 1) {
-        acc = acc + src_pixel(x, line(yy - 1 + i)) * k.weights[i];
+        acc = acc + src_pixel(x, line(yy + (i - 1) * sc())) * k.weights[i];
     }
     return acc;
 }
@@ -89,14 +94,15 @@ fn ycbcr_to_rgb(y: u32, cb: u32, cr: u32) -> vec3<u32> {
 
 @compute @workgroup_size(8, 8)
 fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
+    let s = u32(sc());
     let ox = id.x * 2u;
     let oy = id.y;
-    // rect.z is the width rounded down to a pair, as mango-sw's loop.
-    if (ox >= k.rect.z || oy >= k.rect.w) {
+    // rect.z is the width rounded down to a pair, as mango-sw's loop; both scale by s.
+    if (ox >= k.rect.z * s || oy >= k.rect.w * s) {
         return;
     }
-    let y = f32(k.rect.y) + f32(oy) * k.yscale.x;
-    let x = i32(k.rect.x + ox);
+    let y = f32(k.rect.y * s) + f32(oy) * k.yscale.x;
+    let x = i32(k.rect.x * s + ox);
     let p1 = filtered(x, y);
     let p2 = filtered(x + 1, y);
     // mango-sw's ycbycr: one chroma pair from the two pixels' mean.

@@ -282,8 +282,13 @@ impl mango_core::gx::Renderer for Tee {
 /// Opens and boots an image with both renderers (see `Tee`); the error says why the GPU did not
 /// open.
 pub fn boot_tee(path: &Path) -> Result<Gamecube> {
+    boot_tee_scaled(path, 1)
+}
+
+/// `boot_tee` with mango-gpu at a render scale (1-4); its frames are then `scale` times the size.
+pub fn boot_tee_scaled(path: &Path, scale: u32) -> Result<Gamecube> {
     let mut gc = boot(path)?;
-    let mut gpu = mango_gpu::GpuRenderer::new().map_err(|e| anyhow::anyhow!("the GPU renderer: {e}"))?;
+    let mut gpu = mango_gpu::GpuRenderer::with_scale(scale).map_err(|e| anyhow::anyhow!("the GPU renderer: {e}"))?;
     gpu.writes_ram = false;
     gc.bus.gx.renderer = Box::new(Tee { sw: mango_sw::SwRenderer::new(), gpu });
     Ok(gc)

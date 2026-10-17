@@ -4,7 +4,7 @@
 use anyhow::Result;
 use clap::Parser;
 use mango_core::tty;
-use mango_test::{Press, boot, boot_tee, diff_image, frame, frame_hash, gpu_frame, psnr, run_field, write_png};
+use mango_test::{Press, boot, boot_tee_scaled, diff_image, frame, frame_hash, gpu_frame, psnr, run_field, write_png};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -43,6 +43,10 @@ struct Args {
     /// With --psnr-against-sw: write a difference heat map here.
     #[arg(long)]
     psnr_diff: Option<PathBuf>,
+    /// With --psnr-against-sw: mango-gpu's render scale (1-4). Above 1 there is no PSNR (the
+    /// gate is at 1x); --gpu-png gets the upscaled picture.
+    #[arg(long, default_value_t = 1)]
+    gpu_scale: u32,
 }
 
 fn main() -> ExitCode {
@@ -58,7 +62,7 @@ fn main() -> ExitCode {
 
 fn run() -> Result<bool> {
     let args = Args::parse();
-    let mut gc = if args.psnr_against_sw { boot_tee(&args.image)? } else { boot(&args.image)? };
+    let mut gc = if args.psnr_against_sw { boot_tee_scaled(&args.image, args.gpu_scale)? } else { boot(&args.image)? };
     if args.boot {
         let b = &gc.boot;
         if gc.bus.di.disc.is_some() {
@@ -96,11 +100,15 @@ fn run() -> Result<bool> {
     }
     if args.psnr_against_sw {
         let g = gpu_frame(&mut gc);
-        println!("mango-gpu against mango-sw: {}", psnr(&f, &g)?);
+        if args.gpu_scale == 1 {
+            println!("mango-gpu against mango-sw: {}", psnr(&f, &g)?);
+        } else {
+            println!("mango-gpu at {}x: {}x{} (no PSNR above 1x)", args.gpu_scale, g.width, g.height);
+        }
         if let Some(p) = &args.gpu_png {
             write_png(&g, p)?;
         }
-        if let Some(p) = &args.psnr_diff {
+        if let (Some(p), 1) = (&args.psnr_diff, args.gpu_scale) {
             write_png(&diff_image(&f, &g), p)?;
         }
     }

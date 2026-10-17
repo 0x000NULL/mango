@@ -169,11 +169,19 @@ fn ram_hash(ram: &[u8], from: u32, len: u32) -> u64 {
 }
 
 impl GpuRenderer {
-    /// Opens the GPU and builds the EFB at 1x (the scale setting arrives with step 5).
+    /// Opens the GPU and builds the EFB at 1x.
     pub fn new() -> Result<GpuRenderer, String> {
+        Self::with_scale(1)
+    }
+
+    /// Opens the GPU and builds the EFB at an internal resolution scale (1-4): the EFB, copies
+    /// and frames are `scale` times as large; copies to RAM stay 1x (box-downsampled).
+    pub fn with_scale(scale: u32) -> Result<GpuRenderer, String> {
+        if !(1..=4).contains(&scale) {
+            return Err(format!("render scale {scale}: 1 to 4"));
+        }
         let gpu = device::open()?;
         let dev = &gpu.device;
-        let scale = 1;
         let size = wgpu::Extent3d { width: EFB_WIDTH as u32 * scale, height: EFB_HEIGHT as u32 * scale, depth_or_array_layers: 1 };
         let efb = dev.create_texture(&wgpu::TextureDescriptor {
             label: Some("efb"),
@@ -878,6 +886,7 @@ impl GpuRenderer {
         k[4..8].copy_from_slice(&[cmd & 1, (cmd >> 1) & 1, (state.bp[0x43] & 7 == 3) as u32, h]);
         k[8..12].copy_from_slice(&[weights[0], weights[1], weights[2], (gamma != 0) as u32]);
         k[12] = (scale / 256.0).to_bits();
+        k[13] = (self.scale as f32).to_bits();
         let g = if gamma == 1 { 1.7f32 } else { 2.2 };
         for v in 0..256u32 {
             // mango-sw's gamma, the same expression.
@@ -886,7 +895,7 @@ impl GpuRenderer {
         let dev = self.gpu.device.clone();
         let texture = dev.create_texture(&wgpu::TextureDescriptor {
             label: Some("xfb"),
-            size: wgpu::Extent3d { width: pair_w, height: out_h, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d { width: pair_w * self.scale, height: out_h * self.scale, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -912,8 +921,8 @@ impl GpuRenderer {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&out_view) },
             ],
         });
-        let groups = (pair_w / 2).div_ceil(8);
-        let rows = out_h.div_ceil(8);
+        let groups = (pair_w * self.scale / 2).div_ceil(8);
+        let rows = (out_h * self.scale).div_ceil(8);
         self.flush(Some(&|r: &GpuRenderer, enc: &mut wgpu::CommandEncoder| {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&r.copy_pipeline);
@@ -967,7 +976,7 @@ impl GpuRenderer {
             return;
         }
         let e = &self.xfb[i];
-        let px = self.read_texture(&e.texture, wgpu::TextureAspect::All, e.width, e.height, 4);
+        let px = self.read_texture(&e.texture, wgpu::TextureAspect::All, e.width * self.scale, e.height * self.scale, 4);
         self.xfb[i].pixels = Some(px);
     }
 
@@ -976,14 +985,25 @@ impl GpuRenderer {
         let (w, h) = (EFB_WIDTH as u32 * self.scale, EFB_HEIGHT as u32 * self.scale);
         let c = self.read_texture(&self.efb, wgpu::TextureAspect::All, w, h, 4);
         let z = self.read_texture(&self.efb_depth, wgpu::TextureAspect::DepthOnly, w, h, 4);
-        // At a render scale, the top-left sample of each EFB pixel (scale arrives with step 5).
+        // At a render scale, each EFB pixel is the rounded mean of its s x s samples (z: the
+        // top-left one), so RAM looks the same at every scale.
         let s = self.scale as usize;
         let mut color = Vec::with_capacity(EFB_WIDTH * EFB_HEIGHT);
         let mut depth = Vec::with_capacity(EFB_WIDTH * EFB_HEIGHT);
         for y in 0..EFB_HEIGHT {
             for x in 0..EFB_WIDTH {
+                let mut acc = [0u32; 4];
+                for dy in 0..s {
+                    for dx in 0..s {
+                        let o = ((y * s + dy) * w as usize + x * s + dx) * 4;
+                        for i in 0..4 {
+                            acc[i] += c[o + i] as u32;
+                        }
+                    }
+                }
+                let n = (s * s) as u32;
+                color.push(acc.map(|v| ((v + n / 2) / n) as u8));
                 let o = ((y * s) * w as usize + x * s) * 4;
-                color.push([c[o], c[o + 1], c[o + 2], c[o + 3]]);
                 let d = f32::from_le_bytes([z[o], z[o + 1], z[o + 2], z[o + 3]]);
                 depth.push((d * 16_777_216.0).round() as u32);
             }
@@ -1096,8 +1116,11 @@ impl Renderer for GpuRenderer {
             return None;
         }
         let (width, height) = (layout.width, layout.height);
-        // The VI's own scan-out of RAM first (a game's CPU-drawn lines), then the pool's lines.
-        let mut out = vec![0u8; (width * height * 4) as usize];
+        let s = self.scale;
+        let (ow, oh) = (width * s, height * s);
+        // Line by line: the pool's (s rows each) where a copy holds the line, else the VI's own
+        // scan-out of RAM (a game's CPU-drawn lines), each pixel repeated s x s.
+        let mut out = vec![0u8; (ow * oh * 4) as usize];
         for p in out.chunks_exact_mut(4) {
             p[3] = 0xFF;
         }
@@ -1113,10 +1136,12 @@ impl Renderer for GpuRenderer {
                     let e = &self.xfb[i];
                     let row = (line - e.dest) / e.stride.max(1);
                     let px = e.pixels.as_ref().unwrap();
-                    let n = width.min(e.width) as usize * 4;
-                    let src = &px[(row * e.width * 4) as usize..][..n];
-                    let o = (y * width * 4) as usize;
-                    out[o..o + n].copy_from_slice(src);
+                    let (ew, n) = (e.width * s, (width.min(e.width) * s) as usize * 4);
+                    for j in 0..s {
+                        let src = &px[((row * s + j) * ew * 4) as usize..][..n];
+                        let o = ((y * s + j) * ow * 4) as usize;
+                        out[o..o + n].copy_from_slice(src);
+                    }
                 }
                 None => {
                     for x in (0..width).step_by(2) {
@@ -1125,14 +1150,20 @@ impl Renderer for GpuRenderer {
                             continue;
                         }
                         let (y1, cb, y2, cr) = (ram[a], ram[a + 1], ram[a + 2], ram[a + 3]);
-                        let o = ((y * width + x) * 4) as usize;
-                        out[o..o + 3].copy_from_slice(&mango_core::vi::ycbcr_to_rgb(y1, cb, cr));
-                        out[o + 4..o + 7].copy_from_slice(&mango_core::vi::ycbcr_to_rgb(y2, cb, cr));
+                        for (k, yv) in [(0, y1), (1, y2)] {
+                            let rgb = mango_core::vi::ycbcr_to_rgb(yv, cb, cr);
+                            for j in 0..s {
+                                for i in 0..s {
+                                    let o = (((y * s + j) * ow + (x + k) * s + i) * 4) as usize;
+                                    out[o..o + 3].copy_from_slice(&rgb);
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-        Some((width, height, out))
+        Some((ow, oh, out))
     }
 }
 
@@ -1183,6 +1214,13 @@ mod tests {
         assert_eq!(GpuRenderer::pipe_key(&st).0.write_mask, 0b0111);
         st.bp[0x43] = 1;
         assert_eq!(GpuRenderer::pipe_key(&st).0.write_mask, 0b1111);
+    }
+}
+
+/// The render scale this renderer draws at.
+impl GpuRenderer {
+    pub fn scale(&self) -> u32 {
+        self.scale
     }
 }
 

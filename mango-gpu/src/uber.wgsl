@@ -500,10 +500,12 @@ fn fs(v: Varyings) -> Out {
                 p = ind_coord(s, p0, texel, &prev);
             }
             // The LOD from the direct coordinate's neighbours, shifted by the indirect offset
-            // (mango-sw's pixel).
+            // (mango-sw's pixel). The neighbour is one output pixel away: 1 / scale EFB pixels,
+            // so at a render scale the footprint (and the level) is the output pixel's.
             let off = p - p0;
-            let px = uv(base, c, fx + 1.0, fy) + off;
-            let py = uv(base, c, fx, fy + 1.0) + off;
+            let step = 1.0 / sc;
+            let px = uv(base, c, fx + step, fy) + off;
+            let py = uv(base, c, fx, fy + step) + off;
             let rho = sqrt(max(dot(px - p, px - p), dot(py - p, py - p)));
             var lod = -16.0;
             if (rho > 0.0) { lod = log2(rho); }
