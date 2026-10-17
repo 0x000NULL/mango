@@ -15,9 +15,9 @@ use mango_core::gx::GxState;
 #[derive(Clone, Debug, Default)]
 pub struct Indirect {
     pub stages: usize,
-    cmd: [u32; 16],
-    mtx: [[f32; 6]; 3],
-    scale: [f32; 3],
+    pub cmd: [u32; 16],
+    pub mtx: [[f32; 6]; 3],
+    pub scale: [f32; 3],
     /// Per indirect stage: (texture map, texture coordinate, s scale, t scale).
     pub ind: [(usize, usize, f32, f32); 4],
 }

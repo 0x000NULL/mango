@@ -452,7 +452,9 @@ mod tests {
             ram[0x20 + 4 * i..0x24 + 4 * i].copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
         }
         let dma = |d: &mut Dsp, ram: &mut Vec<u8>, to_ram: bool, mm: u32, ar: u32| {
-            for (o, v) in [(0x20, mm >> 16), (0x22, mm), (0x24, ar >> 16), (0x26, ar), (0x28, if to_ram { 0x8000 } else { 0 }), (0x2A, 0x20)] {
+            for (o, v) in
+                [(0x20, mm >> 16), (0x22, mm), (0x24, ar >> 16), (0x26, ar), (0x28, if to_ram { 0x8000 } else { 0 }), (0x2A, 0x20)]
+            {
                 d.write16(o, v as u16, ram, 0);
             }
         };

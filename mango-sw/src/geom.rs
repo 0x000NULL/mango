@@ -21,6 +21,36 @@ pub struct ScreenVertex {
     pub attr: [f32; N_ATTR],
 }
 
+/// A triangle's plane equations (a x + b y + c, in EFB pixels) for screen z and every
+/// interpolant: both renderers evaluate these, mango-gpu per pixel in its shader.
+pub fn planes(v: &[ScreenVertex; 3]) -> ([f32; 3], [[f32; 3]; N_ATTR]) {
+    let plane = |f0: f32, f1: f32, f2: f32| -> [f32; 3] {
+        let (x0, y0, x1, y1, x2, y2) = (v[0].x, v[0].y, v[1].x, v[1].y, v[2].x, v[2].y);
+        let det = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+        let a = ((f1 - f0) * (y2 - y0) - (f2 - f0) * (y1 - y0)) / det;
+        let b = ((x1 - x0) * (f2 - f0) - (x2 - x0) * (f1 - f0)) / det;
+        [a, b, f0 - a * x0 - b * y0]
+    };
+    let zp = plane(v[0].z, v[1].z, v[2].z);
+    let ap = std::array::from_fn(|i| plane(v[0].attr[i], v[1].attr[i], v[2].attr[i]));
+    (zp, ap)
+}
+
+/// Which edges are top or left (edge i is opposite vertex i, from v[i+1] to v[i+2]): a pixel
+/// centre exactly on one of those is covered.
+pub fn top_left(v: &[ScreenVertex; 3]) -> [bool; 3] {
+    let tl = |a: &ScreenVertex, b: &ScreenVertex| {
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        (dy == 0.0 && dx > 0.0) || dy < 0.0
+    };
+    [tl(&v[1], &v[2]), tl(&v[2], &v[0]), tl(&v[0], &v[1])]
+}
+
+/// A plane equation at (x, y).
+pub fn eval(p: &[f32; 3], x: f32, y: f32) -> f32 {
+    p[0] * x + p[1] * y + p[2]
+}
+
 /// One primitive's triangles, culled and wound with positive area (y down).
 pub fn triangles(state: &GxState, prim: Primitive, vertices: &[Vertex]) -> Vec<[ScreenVertex; 3]> {
     let xv: Vec<XfVertex> = vertices.iter().map(|v| xform::transform(state, v)).collect();

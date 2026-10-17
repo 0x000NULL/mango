@@ -1,0 +1,64 @@
+//! M3's gate: mango-gpu against mango-sw at every pinned checkpoint, at 1x, by PSNR
+//! (thresholds set 2026-10-17; COMPAT): our programs at least 40 dB over
+//! the whole frame and 30 dB in the worst 32x32 tile, the titles 35 and 25. A miss is
+//! investigated, never answered by a lower threshold.
+//!
+//! Needs a GPU, so it runs only with MANGO_GPU=1 (the Windows runner's dispatch-only job,
+//! or by hand); the titles also need MANGO_ROMS. Each check runs mango-sw and mango-gpu side by
+//! side in one emulation (`boot_tee`).
+
+use mango_test::{Press, Psnr, boot_tee, frame, frame_hash, gpu_frame, psnr, repo_root, roms_dir, run_field};
+use std::path::Path;
+
+const OURS: (f64, f64) = (40.0, 30.0);
+const TITLES: (f64, f64) = (35.0, 25.0);
+
+fn gpu() -> bool {
+    let on = std::env::var("MANGO_GPU").as_deref() == Ok("1");
+    if !on {
+        eprintln!("MANGO_GPU is not 1: skipping the GPU gate");
+    }
+    on
+}
+
+/// Runs `path` for `fields` with both renderers; checks mango-sw's frame is still its golden
+/// and mango-gpu's meets `(whole, tile)`.
+fn check(path: &Path, fields: u32, presses: &[&str], golden: &str, (whole, tile): (f64, f64)) -> Psnr {
+    let presses: Vec<Press> = presses.iter().map(|p| p.parse().unwrap()).collect();
+    let mut gc = boot_tee(path).unwrap();
+    for _ in 0..fields {
+        run_field(&mut gc, &presses).unwrap();
+    }
+    let sw = frame(&gc);
+    assert_eq!(format!("{:016x}", frame_hash(&sw)), golden, "mango-sw's frame moved under the tee");
+    let p = psnr(&sw, &gpu_frame(&mut gc)).unwrap();
+    println!("{}: {p}", path.display());
+    assert!(p.whole >= whole && p.worst_tile >= tile, "{}: {p}; the gate is {whole} / {tile} dB", path.display());
+    p
+}
+
+#[test]
+fn our_programs_meet_the_threshold() {
+    if !gpu() {
+        return;
+    }
+    let bin = repo_root().join("tests/roms/bin");
+    check(&bin.join("hello.iso"), 30, &[], "084b6ac0f305d218", OURS);
+    check(&bin.join("gxtest.iso"), 30, &[], "bcb3f13e590fba3f", OURS);
+    check(&bin.join("gxtest2.iso"), 30, &[], "dc9b75207061b34c", OURS);
+}
+
+#[test]
+fn the_titles_meet_the_threshold() {
+    if !gpu() {
+        return;
+    }
+    let Some(dir) = roms_dir() else {
+        eprintln!("MANGO_ROMS is unset: skipping the titles");
+        return;
+    };
+    let ww = "Legend of Zelda, The - The Wind Waker/Legend of Zelda, The - The Wind Waker.iso";
+    check(&dir.join(ww), 1200, &[], "2a97ac2d4269dd82", TITLES);
+    let melee = "Super Smash Bros. Melee (v1.00)/Super Smash Bros. Melee (v1.00).iso";
+    check(&dir.join(melee), 1900, &["400:A", "700:A", "1300:START"], "0a1e3736f7c51258", TITLES);
+}

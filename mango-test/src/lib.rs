@@ -283,7 +283,8 @@ impl mango_core::gx::Renderer for Tee {
 /// open.
 pub fn boot_tee(path: &Path) -> Result<Gamecube> {
     let mut gc = boot(path)?;
-    let gpu = mango_gpu::GpuRenderer::new().map_err(|e| anyhow::anyhow!("the GPU renderer: {e}"))?;
+    let mut gpu = mango_gpu::GpuRenderer::new().map_err(|e| anyhow::anyhow!("the GPU renderer: {e}"))?;
+    gpu.writes_ram = false;
     gc.bus.gx.renderer = Box::new(Tee { sw: mango_sw::SwRenderer::new(), gpu });
     Ok(gc)
 }

@@ -79,11 +79,7 @@ fn instance(backends: Backends) -> wgpu::Instance {
 
 /// Every adapter on every backend we use, in our order.
 pub fn list_adapters() -> Vec<AdapterSummary> {
-    backend_order()
-        .iter()
-        .flat_map(|&b| pollster::block_on(instance(b).enumerate_adapters(b)))
-        .map(|a| summary(a.get_info()))
-        .collect()
+    backend_order().iter().flat_map(|&b| pollster::block_on(instance(b).enumerate_adapters(b))).map(|a| summary(a.get_info())).collect()
 }
 
 pub fn allow_software() -> bool {
@@ -128,11 +124,7 @@ pub fn open() -> Result<Gpu, String> {
             }
         }
     }
-    Err(if seen.is_empty() {
-        "no GPU adapters".to_string()
-    } else {
-        format!("no usable hardware adapter among:\n  {}", seen.join("\n  "))
-    })
+    Err(if seen.is_empty() { "no GPU adapters".to_string() } else { format!("no usable hardware adapter among:\n  {}", seen.join("\n  ")) })
 }
 
 #[cfg(test)]

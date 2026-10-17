@@ -1,9 +1,12 @@
 // mango-gpu's ubershader: one fragment shader that interprets the TEV state of each draw, so no
 // draw waits for a pipeline. The TEV runs in integer arithmetic with mango-sw's formulas
 // (mango-sw/src/tev.rs: the operator, the swap tables, konst, the compare modes), then fog
-// (mango-sw's Fog), the alpha compare, and the EFB format's quantization. Vertices arrive in EFB
-// pixels from mango-sw's geom; interpolants are already divided by w and interpolated linearly in
-// screen space, then divided by the interpolated 1/w, as mango-sw does.
+// (mango-sw's Fog), the alpha compare, and the EFB format's quantization. Each triangle is drawn
+// as its pixel bounding box, and the shader decides coverage with mango-sw's edge functions and
+// top-left rule; every value a pixel uses comes from the triangle's plane equations (computed on
+// the CPU by mango-sw's geom::planes) evaluated at the pixel centre as mango-sw evaluates them.
+// So the rasterizer's own precision never decides a pixel, and a texture coordinate on a texel
+// edge rounds the same way in both renderers.
 
 struct Draw {
     // Per stage: color env, alpha env, tref (map | coord << 3 | enable << 6 | ras << 7), ksel
@@ -27,61 +30,87 @@ struct Draw {
     fog_range: array<vec4<f32>, 3>,
     // x, y: the EFB size in pixels (at 1x); z: the render scale.
     screen: vec4<f32>,
+    // Per texture map, two vectors: (wrap s, wrap t, mag linear, min filter) and (width,
+    // height, the deepest level uploaded, unused).
+    maps: array<vec4<u32>, 16>,
+    // Per map: LOD bias, min LOD, max LOD.
+    map_lod: array<vec4<f32>, 8>,
+    // Per texture coordinate: the s and t scales (TX_SETSCALE: size + 1).
+    tex_scale: array<vec4<f32>, 8>,
+    // Indirect textures (mango-sw's ind::Indirect): IND_CMD per TEV stage, four to a vector.
+    ind_cmd: array<vec4<u32>, 4>,
+    // The three matrices: (ma, mb, mc, md) and (me, mf, the scale, unused) each.
+    ind_mtx: array<vec4<f32>, 6>,
+    // Per indirect stage: (texture map, coordinate, unused, unused); the first's z is the number of
+    // indirect stages.
+    ind_stage: array<vec4<u32>, 4>,
+    // Per indirect stage: the coordinate's s and t scales (1 / 2^SS, 1 / 2^TS).
+    ind_k: array<vec4<f32>, 4>,
 };
 
 @group(0) @binding(0) var<uniform> d: Draw;
+// Per triangle, 34 planes (a, b, c, unused): screen z, then mango-sw's 33 interpolants (1/w, two
+// colors, eight s/t/q, all divided by w); then the vertices (x0, y0, x1, y1) and (x2, y2, the
+// top-left mask, unused).
+@group(0) @binding(1) var<storage, read> planes: array<vec4<f32>>;
+const PLANES: u32 = 36u;
+
+// mango-sw's edge function: from a to b, at (px, py).
+fn edge(a: vec2<f32>, b: vec2<f32>, px: f32, py: f32) -> f32 {
+    return (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x);
+}
+
+// mango-sw's coverage test at (fx, fy): every edge positive, or zero on a top-left edge.
+fn covered(base: u32, fx: f32, fy: f32) -> bool {
+    let e0 = planes[base + 34u];
+    let e1 = planes[base + 35u];
+    let v0 = e0.xy;
+    let v1 = e0.zw;
+    let v2 = e1.xy;
+    let tl = u32(e1.z);
+    let w0 = edge(v1, v2, fx, fy);
+    let w1 = edge(v2, v0, fx, fy);
+    let w2 = edge(v0, v1, fx, fy);
+    if (w0 < 0.0 || (w0 == 0.0 && (tl & 1u) == 0u)) { return false; }
+    if (w1 < 0.0 || (w1 == 0.0 && (tl & 2u) == 0u)) { return false; }
+    if (w2 < 0.0 || (w2 == 0.0 && (tl & 4u) == 0u)) { return false; }
+    return true;
+}
+// The eight texture maps, decoded to RGBA8 with their levels (mango-sw's texel decoding).
+@group(1) @binding(0) var tex0: texture_2d<f32>;
+@group(1) @binding(1) var tex1: texture_2d<f32>;
+@group(1) @binding(2) var tex2: texture_2d<f32>;
+@group(1) @binding(3) var tex3: texture_2d<f32>;
+@group(1) @binding(4) var tex4: texture_2d<f32>;
+@group(1) @binding(5) var tex5: texture_2d<f32>;
+@group(1) @binding(6) var tex6: texture_2d<f32>;
+@group(1) @binding(7) var tex7: texture_2d<f32>;
 
 struct In {
-    // x, y in EFB pixels, screen z, 1/w.
-    @location(0) pos: vec4<f32>,
-    @location(1) c0: vec4<f32>,
-    @location(2) c1: vec4<f32>,
-    @location(3) t0: vec4<f32>,
-    @location(4) t1: vec4<f32>,
-    @location(5) t2: vec4<f32>,
-    @location(6) t3: vec4<f32>,
-    @location(7) t4: vec4<f32>,
-    @location(8) t5: vec4<f32>,
-    @location(9) t6: vec4<f32>,
-    @location(10) t7: vec4<f32>,
+    // x, y in EFB pixels; the triangle's index in `planes`.
+    @location(0) pos: vec2<f32>,
+    @location(1) tri: u32,
 };
 
 struct Varyings {
     @builtin(position) clip: vec4<f32>,
-    // Screen z and 1/w.
-    @location(0) @interpolate(linear) zw: vec2<f32>,
-    @location(1) @interpolate(linear) c0: vec4<f32>,
-    @location(2) @interpolate(linear) c1: vec4<f32>,
-    @location(3) @interpolate(linear) t0: vec3<f32>,
-    @location(4) @interpolate(linear) t1: vec3<f32>,
-    @location(5) @interpolate(linear) t2: vec3<f32>,
-    @location(6) @interpolate(linear) t3: vec3<f32>,
-    @location(7) @interpolate(linear) t4: vec3<f32>,
-    @location(8) @interpolate(linear) t5: vec3<f32>,
-    @location(9) @interpolate(linear) t6: vec3<f32>,
-    @location(10) @interpolate(linear) t7: vec3<f32>,
+    @location(0) @interpolate(flat) tri: u32,
 };
 
 @vertex
 fn vs(v: In) -> Varyings {
     var o: Varyings;
-    // EFB pixels to clip space with w = 1: the rasterizer then interpolates linearly in screen
-    // space, and the fragment shader does the perspective division itself.
     let x = v.pos.x / d.screen.x * 2.0 - 1.0;
     let y = 1.0 - v.pos.y / d.screen.y * 2.0;
     o.clip = vec4<f32>(x, y, 0.5, 1.0);
-    o.zw = vec2<f32>(v.pos.z, v.pos.w);
-    o.c0 = v.c0;
-    o.c1 = v.c1;
-    o.t0 = v.t0.xyz;
-    o.t1 = v.t1.xyz;
-    o.t2 = v.t2.xyz;
-    o.t3 = v.t3.xyz;
-    o.t4 = v.t4.xyz;
-    o.t5 = v.t5.xyz;
-    o.t6 = v.t6.xyz;
-    o.t7 = v.t7.xyz;
+    o.tri = v.tri;
     return o;
+}
+
+// Plane `i` of triangle `base` at (x, y): geom::eval.
+fn ev(base: u32, i: u32, x: f32, y: f32) -> f32 {
+    let p = planes[base + i];
+    return p.x * x + p.y * y + p.z;
 }
 
 // The konst fractions 1, 7/8 ... 1/8 on the 8-bit scale (mango-sw's KONST_FRACTIONS).
@@ -266,21 +295,189 @@ fn quantize(fmt: u32, c: vec4<u32>) -> vec4<u32> {
     return vec4<u32>(c.xyz, 255u);
 }
 
+// mango-sw's tex::wrap: 0 clamp, 1 repeat, 2 mirror.
+fn wrap(x: i32, size: u32, mode: u32) -> u32 {
+    let s = i32(size);
+    if (mode == 1u) {
+        return u32(x & max(s - 1, 0)) % size;
+    }
+    if (mode == 2u) {
+        var p = x % (2 * s);
+        if (p < 0) { p = p + 2 * s; }
+        if (p >= s) { return u32(2 * s - 1 - p); }
+        return u32(p);
+    }
+    return u32(clamp(x, 0, s - 1));
+}
+
+fn load(m: u32, at: vec2<u32>, l: u32) -> vec4<f32> {
+    let p = vec2<i32>(at);
+    let li = i32(l);
+    switch m {
+        case 0u: { return textureLoad(tex0, p, li); }
+        case 1u: { return textureLoad(tex1, p, li); }
+        case 2u: { return textureLoad(tex2, p, li); }
+        case 3u: { return textureLoad(tex3, p, li); }
+        case 4u: { return textureLoad(tex4, p, li); }
+        case 5u: { return textureLoad(tex5, p, li); }
+        case 6u: { return textureLoad(tex6, p, li); }
+        default: { return textureLoad(tex7, p, li); }
+    }
+}
+
+// TexMap::fetch: the level-l texel at signed (x, y), wrapped, as 0-255.
+fn fetch(m: u32, l: u32, x: i32, y: i32) -> vec4<f32> {
+    let mode = d.maps[2u * m];
+    let size = d.maps[2u * m + 1u];
+    let w = max(size.x >> l, 1u);
+    let h = max(size.y >> l, 1u);
+    return round(load(m, vec2<u32>(wrap(x, w, mode.x), wrap(y, h, mode.y)), l) * 255.0);
+}
+
+// TexMap::sample_level.
+fn sample_level(m: u32, l: u32, u_in: f32, v_in: f32, linear: bool) -> vec4<f32> {
+    let k = f32(1u << l);
+    var u = u_in / k;
+    var v = v_in / k;
+    if (!linear) {
+        return fetch(m, l, i32(floor(u)), i32(floor(v)));
+    }
+    u = u - 0.5;
+    v = v - 0.5;
+    let x0 = floor(u);
+    let y0 = floor(v);
+    let fx = u - x0;
+    let fy = v - y0;
+    let xi = i32(x0);
+    let yi = i32(y0);
+    let t00 = fetch(m, l, xi, yi);
+    let t10 = fetch(m, l, xi + 1, yi);
+    let t01 = fetch(m, l, xi, yi + 1);
+    let t11 = fetch(m, l, xi + 1, yi + 1);
+    let top = t00 * (1.0 - fx) + t10 * fx;
+    let bot = t01 * (1.0 - fx) + t11 * fx;
+    return top * (1.0 - fy) + bot * fy;
+}
+
+// TexMap::sample: texel coordinates and the LOD before the bias.
+fn sample(m: u32, u: f32, v: f32, lod_in: f32) -> vec4<i32> {
+    let mode = d.maps[2u * m];
+    let top = d.maps[2u * m + 1u].z;
+    let lk = d.map_lod[m];
+    let lod = clamp(lod_in + lk.x, lk.y, lk.z);
+    var c: vec4<f32>;
+    if (lod <= 0.0) {
+        c = sample_level(m, 0u, u, v, mode.z != 0u);
+    } else {
+        let linear = mode.w >= 4u;
+        switch mode.w & 3u {
+            case 1u: { c = sample_level(m, min(u32(round(lod)), top), u, v, linear); }
+            case 2u: {
+                let l0 = min(u32(floor(lod)), top);
+                let l1 = min(l0 + 1u, top);
+                let f = lod - floor(lod);
+                c = sample_level(m, l0, u, v, linear) * (1.0 - f) + sample_level(m, l1, u, v, linear) * f;
+            }
+            default: { c = sample_level(m, 0u, u, v, linear); }
+        }
+    }
+    return vec4<i32>(clamp(c + 0.5, vec4<f32>(0.0), vec4<f32>(255.0)));
+}
+
 struct Out {
     @location(0) color: vec4<f32>,
     @builtin(frag_depth) depth: f32,
 };
 
+// Indirect::active: whether stage s does anything indirect.
+fn ind_active(s: u32) -> bool {
+    let c = d.ind_cmd[s / 4u][s % 4u];
+    return d.ind_stage[0].z > 0u && (((c >> 9u) & 15u) != 0u || ((c >> 13u) & 0x3Fu) != 0u || (c & (1u << 20u)) != 0u);
+}
+
+// The direct coordinate's wrap (Indirect::coord's `wrap`): 1-5 wrap at 256 >> (w - 1), 6 is
+// zero. As Rust's rem_euclid for floats.
+fn ind_wrap(x: f32, w: u32) -> f32 {
+    if (w >= 1u && w <= 5u) {
+        let m = f32(256u >> (w - 1u));
+        var r = x % m;
+        if (r < 0.0) { r = r + m; }
+        return r;
+    }
+    if (w == 6u) { return 0.0; }
+    return x;
+}
+
+// Indirect::coord: stage s's coordinate (texels) from its direct one and the indirect texel,
+// with the previous stage's offset (updated to this stage's).
+fn ind_coord(s: u32, direct: vec2<f32>, texel: vec4<i32>, prev: ptr<function, vec2<f32>>) -> vec2<f32> {
+    let c = d.ind_cmd[s / 4u][s % 4u];
+    let fmt = (c >> 2u) & 3u;
+    let bias = (c >> 4u) & 7u;
+    let m = (c >> 9u) & 15u;
+    var bits = 8u;
+    var b = -128.0;
+    if (fmt == 1u) { bits = 5u; b = 1.0; }
+    if (fmt == 2u) { bits = 4u; b = 1.0; }
+    if (fmt == 3u) { bits = 3u; b = 1.0; }
+    let mask = (1u << bits) - 1u;
+    var v = vec3<f32>(f32(u32(texel.w) & mask), f32(u32(texel.z) & mask), f32(u32(texel.y) & mask));
+    if ((bias & 1u) != 0u) { v.x = v.x + b; }
+    if ((bias & 2u) != 0u) { v.y = v.y + b; }
+    if ((bias & 4u) != 0u) { v.z = v.z + b; }
+    var off = vec2<f32>(0.0);
+    if (m >= 1u && m <= 3u) {
+        let k0 = d.ind_mtx[2u * (m - 1u)];
+        let k1 = d.ind_mtx[2u * (m - 1u) + 1u];
+        off = vec2<f32>((k0.x * v.x + k0.z * v.y + k1.x * v.z) * k1.z, (k0.y * v.x + k0.w * v.y + k1.y * v.z) * k1.z);
+    } else if (m >= 5u && m <= 7u) {
+        let e = d.ind_mtx[2u * (m - 5u) + 1u].z;
+        off = vec2<f32>((direct.x / 256.0 * v.x) * e, (direct.y / 256.0 * v.x) * e);
+    } else if (m >= 9u && m <= 11u) {
+        let e = d.ind_mtx[2u * (m - 9u) + 1u].z;
+        off = vec2<f32>((direct.x / 256.0 * v.y) * e, (direct.y / 256.0 * v.y) * e);
+    }
+    let base = vec2<f32>(ind_wrap(direct.x, (c >> 13u) & 7u), ind_wrap(direct.y, (c >> 16u) & 7u));
+    var total = off;
+    if ((c & (1u << 20u)) != 0u) { total = off + *prev; }
+    *prev = total;
+    return base + total;
+}
+
+// Texture coordinate c in texels at an offset (in EFB pixels) from the pixel centre (fx, fy):
+// mango-sw's uv(t, dx, dy).
+fn uv(base: u32, c: u32, fx: f32, fy: f32) -> vec2<f32> {
+    let iw = ev(base, 1u, fx, fy);
+    var ww = 0.0;
+    if (iw != 0.0) { ww = 1.0 / iw; }
+    let s = ev(base, 10u + 3u * c, fx, fy) * ww;
+    let t = ev(base, 11u + 3u * c, fx, fy) * ww;
+    var q = ev(base, 12u + 3u * c, fx, fy) * ww;
+    if (q == 0.0) { q = 1.0; }
+    return vec2<f32>(s / q * d.tex_scale[c].x, t / q * d.tex_scale[c].y);
+}
+
 @fragment
 fn fs(v: Varyings) -> Out {
-    let inv_w = v.zw.y;
+    let base = v.tri * PLANES;
+    // The pixel centre in EFB pixels (at 1x, px + 0.5 exactly).
+    let sc = d.screen.z;
+    let fx = v.clip.x / sc;
+    let fy = v.clip.y / sc;
+    if (!covered(base, fx, fy)) {
+        discard;
+    }
+    let inv_w = ev(base, 1u, fx, fy);
     var w = 0.0;
     if (inv_w != 0.0) { w = 1.0 / inv_w; }
-    let ras0 = vec4<i32>(clamp(v.c0 * w + 0.5, vec4<f32>(0.0), vec4<f32>(255.0)));
-    let ras1 = vec4<i32>(clamp(v.c1 * w + 0.5, vec4<f32>(0.0), vec4<f32>(255.0)));
+    var c0 = vec4<f32>(ev(base, 2u, fx, fy), ev(base, 3u, fx, fy), ev(base, 4u, fx, fy), ev(base, 5u, fx, fy));
+    var c1 = vec4<f32>(ev(base, 6u, fx, fy), ev(base, 7u, fx, fy), ev(base, 8u, fx, fy), ev(base, 9u, fx, fy));
+    let ras0 = vec4<i32>(clamp(c0 * w + 0.5, vec4<f32>(0.0), vec4<f32>(255.0)));
+    let ras1 = vec4<i32>(clamp(c1 * w + 0.5, vec4<f32>(0.0), vec4<f32>(255.0)));
 
     var r = d.regs;
     var last = vec4<i32>(0);
+    var prev = vec2<f32>(0.0);
     for (var s = 0u; s < d.misc.x; s = s + 1u) {
         let st = d.stage[s];
         let cenv = st.x;
@@ -288,8 +485,31 @@ fn fs(v: Varyings) -> Out {
         let tref = st.z;
         let tsw = d.swap[(aenv >> 2u) & 3u];
         let rsw = d.swap[aenv & 3u];
-        // Textures arrive with step 3; until then every map reads white, as a disabled one does.
-        let t = swizzle(vec4<i32>(255), tsw);
+        var t_raw = vec4<i32>(255);
+        if ((tref & 0x40u) != 0u) {
+            let m = tref & 7u;
+            let c = (tref >> 3u) & 7u;
+            let p0 = uv(base, c, fx, fy);
+            var p = p0;
+            if (ind_active(s)) {
+                let src = d.ind_cmd[s / 4u][s % 4u] & 3u;
+                let ist = d.ind_stage[src];
+                let ik = d.ind_k[src];
+                let ip = uv(base, ist.y, fx, fy);
+                let texel = sample(ist.x, ip.x * ik.x, ip.y * ik.y, -16.0);
+                p = ind_coord(s, p0, texel, &prev);
+            }
+            // The LOD from the direct coordinate's neighbours, shifted by the indirect offset
+            // (mango-sw's pixel).
+            let off = p - p0;
+            let px = uv(base, c, fx + 1.0, fy) + off;
+            let py = uv(base, c, fx, fy + 1.0) + off;
+            let rho = sqrt(max(dot(px - p, px - p), dot(py - p, py - p)));
+            var lod = -16.0;
+            if (rho > 0.0) { lod = log2(rho); }
+            t_raw = sample(m, p.x, p.y, lod);
+        }
+        let t = swizzle(t_raw, tsw);
         var rc_raw = vec4<i32>(0);
         let ras = (tref >> 7u) & 7u;
         if (ras == 0u || ras == 2u || ras == 4u) { rc_raw = ras0; }
@@ -320,8 +540,8 @@ fn fs(v: Varyings) -> Out {
     }
     var color = vec4<u32>(clamp(last, vec4<i32>(0), vec4<i32>(255)));
 
-    let z = u32(clamp(v.zw.x, 0.0, 16777215.0));
-    let x = u32(v.clip.x / d.screen.z);
+    let z = u32(clamp(ev(base, 0u, fx, fy), 0.0, 16777215.0));
+    let x = u32(fx);
     color = fog(color, z, x);
     if (!alpha_pass(color.w)) {
         discard;

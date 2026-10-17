@@ -15,7 +15,8 @@ pub mod device;
 use mango_core::gx::vertex::Vertex;
 use mango_core::gx::{GxState, Primitive, Renderer};
 use mango_core::vi::ScanLayout;
-use mango_sw::geom::{self, ScreenVertex};
+use mango_sw::geom;
+use mango_sw::tex::TexMap;
 use mango_sw::{EFB_HEIGHT, EFB_WIDTH, Fog, Shadow};
 use std::collections::HashMap;
 
@@ -33,12 +34,14 @@ pub fn adapter_opens() -> Result<String, String> {
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-/// Floats per vertex: position (x, y, z, 1/w), two colors and eight texture coordinates, each a
-/// vec4.
-const VERTEX_FLOATS: usize = 44;
+/// Words per vertex: x, y (EFB pixels, f32) and the triangle's index in the plane buffer.
+const VERTEX_WORDS: usize = 3;
+/// Vec4s per triangle in the plane buffer: screen z's and geom's interpolants' planes (a, b, c,
+/// unused), then the vertices and the top-left mask (uber.wgsl's `covered`).
+const PLANES: usize = 1 + geom::N_ATTR + 2;
 /// The uber shader's `Draw` block in bytes, and the stride between blocks (the dynamic-offset
 /// alignment).
-const DRAW_BYTES: u64 = 576;
+const DRAW_BYTES: u64 = 1376;
 const CLEAR_BYTES: u64 = 32;
 /// The initial and maximum z: 0xFFFFFF over 2^24.
 const Z_FAR: f32 = 16_777_215.0 / 16_777_216.0;
@@ -60,8 +63,27 @@ struct BlendKey {
 }
 
 enum Cmd {
-    Draw { key: PipeKey, first: u32, count: u32, uniform: u32, scissor: [u32; 4], blend_constant: f64 },
+    Draw { key: PipeKey, first: u32, count: u32, uniform: u32, scissor: [u32; 4], blend_constant: f64, textures: [u32; 8] },
     Clear { uniform: u32, scissor: [u32; 4] },
+}
+
+/// A decoded texture: what it was decoded from, and its levels on the GPU.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct TexKey {
+    base: usize,
+    fmt: u32,
+    width: u32,
+    height: u32,
+    top: u32,
+    tlut_fmt: u32,
+    /// A hash of the RAM bytes of every level, and of the TLUT entries a palette format reads.
+    hash: u64,
+}
+
+struct TexEntry {
+    view: wgpu::TextureView,
+    /// The flush that last used it.
+    used: u64,
 }
 
 /// One EFB-to-XFB copy held on the GPU.
@@ -81,9 +103,9 @@ pub struct GpuRenderer {
     gpu: device::Gpu,
     shadow: Shadow,
     scale: u32,
-    _efb: wgpu::Texture,
+    efb: wgpu::Texture,
     efb_view: wgpu::TextureView,
-    _efb_depth: wgpu::Texture,
+    efb_depth: wgpu::Texture,
     depth_view: wgpu::TextureView,
     uber: wgpu::ShaderModule,
     draw_layout: wgpu::PipelineLayout,
@@ -93,14 +115,30 @@ pub struct GpuRenderer {
     clear_pipeline: wgpu::RenderPipeline,
     copy_layout: wgpu::BindGroupLayout,
     copy_pipeline: wgpu::ComputePipeline,
-    verts: Vec<f32>,
+    /// Vertex words (f32 x and y, u32 triangle) and the triangles' planes.
+    verts: Vec<u32>,
+    planes: Vec<f32>,
     uniforms: Vec<u8>,
     cmds: Vec<Cmd>,
     vbuf: Option<wgpu::Buffer>,
+    pbuf: Option<wgpu::Buffer>,
     ubuf: Option<wgpu::Buffer>,
     xfb: Vec<XfbEntry>,
+    tex_layout: wgpu::BindGroupLayout,
+    /// Texture ids by key; the views by id (id 0 is a white 1x1 texture for unused maps).
+    tex_ids: HashMap<TexKey, u32>,
+    textures: HashMap<u32, TexEntry>,
+    next_tex: u32,
+    /// RAM hashes already taken this flush, by (address, length).
+    hash_memo: HashMap<(usize, usize), u64>,
+    tex_groups: HashMap<[u32; 8], wgpu::BindGroup>,
+    flushes: u64,
+    /// Whether EFB-to-texture copies write RAM (on by default). The tee harness turns it off:
+    /// there mango-sw's copies are RAM's, and the GPU decodes them as any texture.
+    pub writes_ram: bool,
     /// Diagnostics.
     pub draws: u64,
+    pub texture_uploads: u64,
     pub copies: u64,
 }
 
@@ -154,7 +192,7 @@ impl GpuRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let efb_view = efb.create_view(&Default::default());
@@ -185,15 +223,40 @@ impl GpuRenderer {
         };
         let uniform_layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("draw uniforms"),
-            entries: &[uniform_entry(DRAW_BYTES, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            entries: &[
+                uniform_entry(DRAW_BYTES, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
         let clear_layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("clear uniforms"),
             entries: &[uniform_entry(CLEAR_BYTES, wgpu::ShaderStages::FRAGMENT)],
         });
+        let tex_entries: Vec<wgpu::BindGroupLayoutEntry> = (0..8)
+            .map(|i| wgpu::BindGroupLayoutEntry {
+                binding: i,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            })
+            .collect();
+        let tex_layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("textures"), entries: &tex_entries });
         let draw_layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("draw"),
-            bind_group_layouts: &[Some(&uniform_layout)],
+            bind_group_layouts: &[Some(&uniform_layout), Some(&tex_layout)],
             immediate_size: 0,
         });
         let clear_pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -204,7 +267,12 @@ impl GpuRenderer {
         let clear_pipeline = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("clear"),
             layout: Some(&clear_pl),
-            vertex: wgpu::VertexState { module: &clear, entry_point: Some("vs_clear"), compilation_options: Default::default(), buffers: &[] },
+            vertex: wgpu::VertexState {
+                module: &clear,
+                entry_point: Some("vs_clear"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
@@ -230,7 +298,11 @@ impl GpuRenderer {
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
@@ -283,9 +355,9 @@ impl GpuRenderer {
             gpu,
             shadow: Shadow::default(),
             scale,
-            _efb: efb,
+            efb,
             efb_view,
-            _efb_depth: efb_depth,
+            efb_depth,
             depth_view,
             uber,
             draw_layout,
@@ -296,14 +368,28 @@ impl GpuRenderer {
             copy_layout,
             copy_pipeline,
             verts: Vec::new(),
+            planes: Vec::new(),
             uniforms: Vec::new(),
             cmds: Vec::new(),
             vbuf: None,
+            pbuf: None,
             ubuf: None,
             xfb: Vec::new(),
+            tex_layout,
+            tex_ids: HashMap::new(),
+            textures: HashMap::new(),
+            next_tex: 1,
+            hash_memo: HashMap::new(),
+            tex_groups: HashMap::new(),
+            flushes: 0,
+            writes_ram: true,
             draws: 0,
+            texture_uploads: 0,
             copies: 0,
         };
+        // Id 0: what an unused map binds (never sampled).
+        let white = r.upload(1, 1, &[vec![255; 4]]);
+        r.textures.insert(0, TexEntry { view: white, used: u64::MAX });
         // mango-sw's initial EFB: color 0, z at the far end.
         let full = [0, 0, EFB_WIDTH as u32 - 1, EFB_HEIGHT as u32 - 1];
         r.push_clear([0.0; 4], Z_FAR, full);
@@ -314,6 +400,88 @@ impl GpuRenderer {
     /// The adapter this renderer uses.
     pub fn adapter(&self) -> &device::AdapterSummary {
         &self.gpu.info
+    }
+
+    /// A texture with these RGBA8 levels.
+    fn upload(&mut self, width: u32, height: u32, levels: &[Vec<u8>]) -> wgpu::TextureView {
+        let t = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("texture"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: levels.len() as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: COLOR_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        for (l, px) in levels.iter().enumerate() {
+            let (w, h) = ((width >> l).max(1), (height >> l).max(1));
+            self.gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &t,
+                    mip_level: l as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                px,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+        }
+        t.create_view(&Default::default())
+    }
+
+    /// The texture map `m` reads for this draw: from the cache, or decoded (mango-sw's texel
+    /// decoding) and uploaded. Returns its id and the deepest level uploaded.
+    fn texture(&mut self, state: &GxState, ram: &[u8], m: usize) -> (u32, u32) {
+        let map = TexMap::new(state, m);
+        let top = map.top_level();
+        let len = map.bytes(top);
+        let mut hash = *self.hash_memo.entry((map.base, len)).or_insert_with(|| ram_hash(ram, map.base as u32, len as u32));
+        let pal = map.palette_entries();
+        if pal > 0 {
+            // The TLUT entries it can index (the TLUT memory wraps).
+            let tl = &self.shadow.tlut;
+            let mut h = 0xCBF2_9CE4_8422_2325u64 ^ map.tlut_at as u64;
+            for i in 0..2 * pal {
+                h = (h ^ tl[(map.tlut_at + i) % tl.len()] as u64).wrapping_mul(0x100_0000_01B3);
+            }
+            hash ^= h.rotate_left(17);
+        }
+        let key = TexKey { base: map.base, fmt: map.fmt, width: map.width, height: map.height, top, tlut_fmt: map.tlut_fmt, hash };
+        let flush = self.flushes;
+        if let Some(&id) = self.tex_ids.get(&key) {
+            self.textures.get_mut(&id).unwrap().used = flush;
+            return (id, top);
+        }
+        let levels: Vec<Vec<u8>> = (0..=top).map(|l| map.decode_level(ram, &self.shadow.tlut, l)).collect();
+        let view = self.upload(map.width, map.height, &levels);
+        let id = self.next_tex;
+        self.next_tex += 1;
+        self.texture_uploads += 1;
+        self.tex_ids.insert(key, id);
+        self.textures.insert(id, TexEntry { view, used: flush });
+        (id, top)
+    }
+
+    /// Drop textures no draw has used for a while (and the bind groups that name them).
+    fn evict(&mut self) {
+        const KEEP_FLUSHES: u64 = 600;
+        if self.textures.len() < 2048 {
+            return;
+        }
+        let now = self.flushes;
+        let old: Vec<u32> = self
+            .textures
+            .iter()
+            .filter(|(_, e)| e.used != u64::MAX && now.saturating_sub(e.used) > KEEP_FLUSHES)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in &old {
+            self.textures.remove(id);
+        }
+        self.tex_ids.retain(|_, id| !old.contains(id));
+        self.tex_groups.retain(|ids, _| !ids.iter().any(|i| old.contains(i)));
     }
 
     fn uniform_stride(&self) -> u64 {
@@ -335,7 +503,7 @@ impl GpuRenderer {
     }
 
     /// The `Draw` block for this draw (uber.wgsl's layout).
-    fn draw_block(&self, state: &GxState) -> Vec<u8> {
+    fn draw_block(&self, state: &GxState, tops: &[u32; 8]) -> Vec<u8> {
         let bp = &state.bp;
         let mut w = vec![0u32; (DRAW_BYTES / 4) as usize];
         let n = ((bp[0x00] >> 10) & 15) + 1;
@@ -368,6 +536,42 @@ impl GpuRenderer {
             w[128 + i] = k.to_bits();
         }
         w[140..144].copy_from_slice(&[(EFB_WIDTH as f32).to_bits(), (EFB_HEIGHT as f32).to_bits(), (self.scale as f32).to_bits(), 0]);
+        for m in 0..8 {
+            let t = TexMap::new(state, m);
+            w[144 + 8 * m..152 + 8 * m].copy_from_slice(&[
+                t.wrap_s,
+                t.wrap_t,
+                t.mag_linear as u32,
+                t.min_filter,
+                t.width,
+                t.height,
+                tops[m],
+                0,
+            ]);
+            w[208 + 4 * m..212 + 4 * m].copy_from_slice(&[t.lod_bias.to_bits(), t.min_lod.to_bits(), t.max_lod.to_bits(), 0]);
+        }
+        for c in 0..8 {
+            let (ss, ts) = (((bp[0x30 + 2 * c] & 0xFFFF) + 1) as f32, ((bp[0x31 + 2 * c] & 0xFFFF) + 1) as f32);
+            w[240 + 4 * c..244 + 4 * c].copy_from_slice(&[ss.to_bits(), ts.to_bits(), 0, 0]);
+        }
+        let ind = mango_sw::ind::Indirect::new(state);
+        w[272..288].copy_from_slice(&ind.cmd);
+        for (m, k) in ind.mtx.iter().enumerate() {
+            w[288 + 8 * m..296 + 8 * m].copy_from_slice(&[
+                k[0].to_bits(),
+                k[1].to_bits(),
+                k[2].to_bits(),
+                k[3].to_bits(),
+                k[4].to_bits(),
+                k[5].to_bits(),
+                ind.scale[m].to_bits(),
+                0,
+            ]);
+        }
+        for (i, &(map, coord, ks, kt)) in ind.ind.iter().enumerate() {
+            w[312 + 4 * i..316 + 4 * i].copy_from_slice(&[map as u32, coord as u32, if i == 0 { ind.stages as u32 } else { 0 }, 0]);
+            w[328 + 4 * i..332 + 4 * i].copy_from_slice(&[ks.to_bits(), kt.to_bits(), 0, 0]);
+        }
         words(&w)
     }
 
@@ -382,8 +586,20 @@ impl GpuRenderer {
                 0 => 0,
                 1 => 1,
                 // "The other side's color".
-                2 => if source { 8 } else { 2 },
-                3 => if source { 9 } else { 3 },
+                2 => {
+                    if source {
+                        8
+                    } else {
+                        2
+                    }
+                }
+                3 => {
+                    if source {
+                        9
+                    } else {
+                        3
+                    }
+                }
                 4 => 4,
                 5 => 5,
                 6 => 6,
@@ -422,12 +638,7 @@ impl GpuRenderer {
         let blend_constant = 0.0;
         let _ = cmode1;
         let ztest = zmode & 1 != 0;
-        let key = PipeKey {
-            blend,
-            write_mask,
-            depth_compare: ztest.then_some((zmode >> 1) & 7),
-            depth_write: ztest && zmode & 0x10 != 0,
-        };
+        let key = PipeKey { blend, write_mask, depth_compare: ztest.then_some((zmode >> 1) & 7), depth_write: ztest && zmode & 0x10 != 0 };
         (key, blend_constant)
     }
 
@@ -461,9 +672,10 @@ impl GpuRenderer {
                 6 => wgpu::CompareFunction::GreaterEqual,
                 _ => wgpu::CompareFunction::Always,
             };
-            let attrs: Vec<wgpu::VertexAttribute> = (0..11)
-                .map(|i| wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 16 * i as u64, shader_location: i })
-                .collect();
+            let attrs = [
+                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 0, shader_location: 0 },
+                wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32, offset: 8, shader_location: 1 },
+            ];
             let p = self.gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("uber"),
                 layout: Some(&self.draw_layout),
@@ -472,7 +684,7 @@ impl GpuRenderer {
                     entry_point: Some("vs"),
                     compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: (VERTEX_FLOATS * 4) as u64,
+                        array_stride: (VERTEX_WORDS * 4) as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &attrs,
                     })],
@@ -519,13 +731,16 @@ impl GpuRenderer {
             }
         };
         if !self.cmds.is_empty() {
-            let vbytes: Vec<u8> = self.verts.iter().flat_map(|f| f.to_le_bytes()).collect();
+            let vbytes: Vec<u8> = self.verts.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let pbytes: Vec<u8> = self.planes.iter().flat_map(|f| f.to_le_bytes()).collect();
             // Room for one more block past the last offset, as the binding size demands.
             self.uniforms.resize(self.uniforms.len() + DRAW_BYTES as usize, 0);
             grow(&mut self.vbuf, vbytes.len() as u64, wgpu::BufferUsages::VERTEX, "vertices");
             grow(&mut self.ubuf, self.uniforms.len() as u64, wgpu::BufferUsages::UNIFORM, "uniforms");
+            grow(&mut self.pbuf, pbytes.len().max(16) as u64, wgpu::BufferUsages::STORAGE, "planes");
             if !vbytes.is_empty() {
                 queue.write_buffer(self.vbuf.as_ref().unwrap(), 0, &vbytes);
+                queue.write_buffer(self.pbuf.as_ref().unwrap(), 0, &pbytes);
             }
             queue.write_buffer(self.ubuf.as_ref().unwrap(), 0, &self.uniforms);
         }
@@ -533,14 +748,39 @@ impl GpuRenderer {
         for k in keys {
             self.pipeline(k);
         }
+        let sets: Vec<[u32; 8]> =
+            self.cmds.iter().filter_map(|c| if let Cmd::Draw { textures, .. } = c { Some(*textures) } else { None }).collect();
+        for ids in sets {
+            if !self.tex_groups.contains_key(&ids) {
+                let entries: Vec<wgpu::BindGroupEntry> = ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| wgpu::BindGroupEntry {
+                        binding: i as u32,
+                        resource: wgpu::BindingResource::TextureView(&self.textures[id].view),
+                    })
+                    .collect();
+                let g = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("textures"),
+                    layout: &self.tex_layout,
+                    entries: &entries,
+                });
+                self.tex_groups.insert(ids, g);
+            }
+        }
         let mut enc = dev.create_command_encoder(&Default::default());
         if !self.cmds.is_empty() {
             let ubuf = self.ubuf.as_ref().unwrap();
-            let binding = |size: u64| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: ubuf, offset: 0, size: wgpu::BufferSize::new(size) });
+            let binding = |size: u64| {
+                wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: ubuf, offset: 0, size: wgpu::BufferSize::new(size) })
+            };
             let draw_bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("draw uniforms"),
                 layout: &self.uniform_layout,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: binding(DRAW_BYTES) }],
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: binding(DRAW_BYTES) },
+                    wgpu::BindGroupEntry { binding: 1, resource: self.pbuf.as_ref().unwrap().as_entire_binding() },
+                ],
             });
             let clear_bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("clear uniforms"),
@@ -567,20 +807,37 @@ impl GpuRenderer {
             if let Some(v) = self.vbuf.as_ref() {
                 pass.set_vertex_buffer(0, v.slice(..));
             }
+            let groups = &self.tex_groups;
             let s = self.scale;
             for c in &self.cmds {
                 match c {
-                    Cmd::Draw { key, first, count, uniform, scissor, blend_constant } => {
+                    Cmd::Draw { key, first, count, uniform, scissor, blend_constant, textures } => {
                         pass.set_pipeline(&self.pipelines[key]);
                         pass.set_bind_group(0, &draw_bg, &[*uniform]);
-                        pass.set_scissor_rect(scissor[0] * s, scissor[1] * s, (scissor[2] - scissor[0] + 1) * s, (scissor[3] - scissor[1] + 1) * s);
-                        pass.set_blend_constant(wgpu::Color { r: *blend_constant, g: *blend_constant, b: *blend_constant, a: *blend_constant });
+                        pass.set_bind_group(1, &groups[textures], &[]);
+                        pass.set_scissor_rect(
+                            scissor[0] * s,
+                            scissor[1] * s,
+                            (scissor[2] - scissor[0] + 1) * s,
+                            (scissor[3] - scissor[1] + 1) * s,
+                        );
+                        pass.set_blend_constant(wgpu::Color {
+                            r: *blend_constant,
+                            g: *blend_constant,
+                            b: *blend_constant,
+                            a: *blend_constant,
+                        });
                         pass.draw(*first..*first + *count, 0..1);
                     }
                     Cmd::Clear { uniform, scissor } => {
                         pass.set_pipeline(&self.clear_pipeline);
                         pass.set_bind_group(0, &clear_bg, &[*uniform]);
-                        pass.set_scissor_rect(scissor[0] * s, scissor[1] * s, (scissor[2] - scissor[0] + 1) * s, (scissor[3] - scissor[1] + 1) * s);
+                        pass.set_scissor_rect(
+                            scissor[0] * s,
+                            scissor[1] * s,
+                            (scissor[2] - scissor[0] + 1) * s,
+                            (scissor[3] - scissor[1] + 1) * s,
+                        );
                         pass.draw(0..3, 0..1);
                     }
                 }
@@ -591,8 +848,12 @@ impl GpuRenderer {
         }
         queue.submit([enc.finish()]);
         self.verts.clear();
+        self.planes.clear();
         self.uniforms.clear();
         self.cmds.clear();
+        self.hash_memo.clear();
+        self.flushes += 1;
+        self.evict();
     }
 
     /// An EFB-to-XFB copy into the pool (mango-sw's display copy).
@@ -659,28 +920,17 @@ impl GpuRenderer {
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(groups, rows, 1);
         }));
-        let entry = XfbEntry {
-            dest,
-            stride,
-            width: pair_w,
-            height: out_h,
-            texture,
-            pixels: None,
-            ram_hash: ram_hash(ram, dest, out_h * stride),
-        };
+        let entry =
+            XfbEntry { dest, stride, width: pair_w, height: out_h, texture, pixels: None, ram_hash: ram_hash(ram, dest, out_h * stride) };
         // A copy to the same place replaces the old one; overlapping ones are dropped.
         let end = dest + out_h * stride;
         self.xfb.retain(|e| e.dest + e.height * e.stride <= dest || e.dest >= end);
         self.xfb.push(entry);
     }
 
-    /// Read an XFB entry back (once).
-    fn read_back(&mut self, i: usize) {
-        if self.xfb[i].pixels.is_some() {
-            return;
-        }
-        let (w, h) = (self.xfb[i].width, self.xfb[i].height);
-        let row = align(w as u64 * 4, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64);
+    /// A texture's level 0 read back (synchronously), `bpp` bytes a texel, rows packed.
+    fn read_texture(&self, texture: &wgpu::Texture, aspect: wgpu::TextureAspect, w: u32, h: u32, bpp: u32) -> Vec<u8> {
+        let row = align((w * bpp) as u64, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64);
         let dev = &self.gpu.device;
         let buf = dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
@@ -690,7 +940,7 @@ impl GpuRenderer {
         });
         let mut enc = dev.create_command_encoder(&Default::default());
         enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo { texture: &self.xfb[i].texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect },
             wgpu::TexelCopyBufferInfo {
                 buffer: &buf,
                 layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: Some(h) },
@@ -702,54 +952,106 @@ impl GpuRenderer {
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = dev.poll(wgpu::PollType::wait_indefinitely());
         let mapped = slice.get_mapped_range().expect("readback mapped");
-        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        let mut px = Vec::with_capacity((w * h * bpp) as usize);
         for y in 0..h as usize {
-            px.extend_from_slice(&mapped[y * row as usize..y * row as usize + (w * 4) as usize]);
+            px.extend_from_slice(&mapped[y * row as usize..y * row as usize + (w * bpp) as usize]);
         }
         drop(mapped);
         buf.unmap();
+        px
+    }
+
+    /// Read an XFB entry back (once).
+    fn read_back(&mut self, i: usize) {
+        if self.xfb[i].pixels.is_some() {
+            return;
+        }
+        let e = &self.xfb[i];
+        let px = self.read_texture(&e.texture, wgpu::TextureAspect::All, e.width, e.height, 4);
         self.xfb[i].pixels = Some(px);
+    }
+
+    /// The EFB read back at 1x as mango-sw holds it: RGBA8 and 24-bit z.
+    fn read_efb(&self) -> (Vec<[u8; 4]>, Vec<u32>) {
+        let (w, h) = (EFB_WIDTH as u32 * self.scale, EFB_HEIGHT as u32 * self.scale);
+        let c = self.read_texture(&self.efb, wgpu::TextureAspect::All, w, h, 4);
+        let z = self.read_texture(&self.efb_depth, wgpu::TextureAspect::DepthOnly, w, h, 4);
+        // At a render scale, the top-left sample of each EFB pixel (scale arrives with step 5).
+        let s = self.scale as usize;
+        let mut color = Vec::with_capacity(EFB_WIDTH * EFB_HEIGHT);
+        let mut depth = Vec::with_capacity(EFB_WIDTH * EFB_HEIGHT);
+        for y in 0..EFB_HEIGHT {
+            for x in 0..EFB_WIDTH {
+                let o = ((y * s) * w as usize + x * s) * 4;
+                color.push([c[o], c[o + 1], c[o + 2], c[o + 3]]);
+                let d = f32::from_le_bytes([z[o], z[o + 1], z[o + 2], z[o + 3]]);
+                depth.push((d * 16_777_216.0).round() as u32);
+            }
+        }
+        (color, depth)
     }
 }
 
 impl Renderer for GpuRenderer {
-    fn draw(&mut self, state: &GxState, _ram: &[u8], prim: Primitive, vertices: &[Vertex]) {
+    fn draw(&mut self, state: &GxState, ram: &[u8], prim: Primitive, vertices: &[Vertex]) {
         let tris = geom::triangles(state, prim, vertices);
         if tris.is_empty() {
             return;
         }
         let (s0, s1) = (state.bp[0x20], state.bp[0x21]);
-        let sc = [((s0 >> 12) & 0x7FF) as i32 - 342, (s0 & 0x7FF) as i32 - 342, ((s1 >> 12) & 0x7FF) as i32 - 342, (s1 & 0x7FF) as i32 - 342];
+        let sc =
+            [((s0 >> 12) & 0x7FF) as i32 - 342, (s0 & 0x7FF) as i32 - 342, ((s1 >> 12) & 0x7FF) as i32 - 342, (s1 & 0x7FF) as i32 - 342];
         let (x0, y0) = (sc[0].max(0), sc[1].max(0));
         let (x1, y1) = (sc[2].min(EFB_WIDTH as i32 - 1), sc[3].min(EFB_HEIGHT as i32 - 1));
         if x0 > x1 || y0 > y1 {
             return;
         }
         self.draws += 1;
-        let first = (self.verts.len() / VERTEX_FLOATS) as u32;
-        let push = |verts: &mut Vec<f32>, v: &ScreenVertex| {
-            verts.extend_from_slice(&[v.x, v.y, v.z, v.attr[0]]);
-            verts.extend_from_slice(&v.attr[1..9]);
-            for t in 0..8 {
-                verts.extend_from_slice(&v.attr[9 + 3 * t..12 + 3 * t]);
-                verts.push(0.0);
-            }
-        };
+        let first = (self.verts.len() / VERTEX_WORDS) as u32;
         for t in &tris {
-            for v in t {
-                push(&mut self.verts, v);
+            let tri = (self.planes.len() / (4 * PLANES)) as u32;
+            let (zp, ap) = geom::planes(t);
+            for p in std::iter::once(&zp).chain(ap.iter()) {
+                self.planes.extend_from_slice(&[p[0], p[1], p[2], 0.0]);
+            }
+            let tl = geom::top_left(t);
+            let mask = (tl[0] as u32 | (tl[1] as u32) << 1 | (tl[2] as u32) << 2) as f32;
+            self.planes.extend_from_slice(&[t[0].x, t[0].y, t[1].x, t[1].y, t[2].x, t[2].y, mask, 0.0]);
+            // The pixel bounding box, as two triangles; the shader keeps what mango-sw covers.
+            let (x0, x1) = (t.iter().map(|v| v.x).fold(f32::MAX, f32::min).floor(), t.iter().map(|v| v.x).fold(f32::MIN, f32::max).ceil());
+            let (y0, y1) = (t.iter().map(|v| v.y).fold(f32::MAX, f32::min).floor(), t.iter().map(|v| v.y).fold(f32::MIN, f32::max).ceil());
+            for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y0), (x1, y1), (x0, y1)] {
+                self.verts.extend_from_slice(&[x.to_bits(), y.to_bits(), tri]);
             }
         }
-        let block = self.draw_block(state);
+        let mut textures = [0u32; 8];
+        let mut tops = [0u32; 8];
+        let stages = (((state.bp[0x00] >> 10) & 15) + 1) as usize;
+        for s in 0..stages {
+            let tref = state.bp[0x28 + s / 2] >> (12 * (s & 1));
+            let m = (tref & 7) as usize;
+            if tref & 0x40 != 0 && textures[m] == 0 {
+                (textures[m], tops[m]) = self.texture(state, ram, m);
+            }
+        }
+        let ind_stages = ((state.bp[0x00] >> 16) & 7) as usize;
+        for i in 0..ind_stages.min(4) {
+            let m = ((state.bp[0x27] >> (6 * i)) & 7) as usize;
+            if textures[m] == 0 {
+                (textures[m], tops[m]) = self.texture(state, ram, m);
+            }
+        }
+        let block = self.draw_block(state, &tops);
         let uniform = self.push_uniform(&block);
         let (key, blend_constant) = Self::pipe_key(state);
         self.cmds.push(Cmd::Draw {
             key,
             first,
-            count: 3 * tris.len() as u32,
+            count: 6 * tris.len() as u32,
             uniform,
             scissor: [x0 as u32, y0 as u32, x1 as u32, y1 as u32],
             blend_constant,
+            textures,
         });
     }
 
@@ -758,8 +1060,15 @@ impl Renderer for GpuRenderer {
         let cmd = state.bp[0x52];
         if cmd & (1 << 14) != 0 {
             self.xfb_copy(state, ram);
+        } else if self.writes_ram {
+            // An EFB-to-texture copy: the EFB read back, through mango-sw's own copy into RAM,
+            // where the texture cache finds it like any texture (its clear is done here, below).
+            self.flush(None);
+            let (mut color, mut depth) = self.read_efb();
+            let mut st = state.clone();
+            st.bp[0x52] &= !(1 << 11);
+            mango_sw::efb_copy(&st, ram, &mut color, &mut depth);
         }
-        // EFB-to-texture copies arrive with step 4.
         if cmd & (1 << 11) != 0 {
             let (sx, sy) = (state.bp[0x49] & 0x3FF, (state.bp[0x49] >> 10) & 0x3FF);
             let (w, h) = ((state.bp[0x4A] & 0x3FF) + 1, ((state.bp[0x4A] >> 10) & 0x3FF) + 1);
@@ -794,7 +1103,10 @@ impl Renderer for GpuRenderer {
         }
         for y in 0..height {
             let line = layout.line_address(y);
-            let held = self.xfb.iter().position(|e| line >= e.dest && line < e.dest + e.height * e.stride && (line - e.dest) % e.stride.max(1) == 0);
+            let held = self
+                .xfb
+                .iter()
+                .position(|e| line >= e.dest && line < e.dest + e.height * e.stride && (line - e.dest) % e.stride.max(1) == 0);
             match held {
                 Some(i) => {
                     self.read_back(i);
@@ -831,7 +1143,8 @@ mod tests {
     /// Every shader parses and validates with naga (no GPU needed: CI's Linux runner has none).
     #[test]
     fn shaders_validate() {
-        for (name, src) in [("uber", include_str!("uber.wgsl")), ("clear", include_str!("clear.wgsl")), ("copy", include_str!("copy.wgsl"))] {
+        for (name, src) in [("uber", include_str!("uber.wgsl")), ("clear", include_str!("clear.wgsl")), ("copy", include_str!("copy.wgsl"))]
+        {
             let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}.wgsl: {}", e.emit_to_string(src)));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::default())
                 .validate(&module)

@@ -51,6 +51,36 @@ Exclusions, each a place where the Gekko differs from IEEE/TestFloat by its manu
 | Luigi's Mansion | GLME01 | not run yet |
 | F-Zero GX | GFZE01 | not run yet |
 
+## mango-gpu against mango-sw (M3's gate, `mango-test/tests/gpu.rs`)
+
+At 1x, at every pinned checkpoint, by PSNR over RGB (thresholds set
+2026-10-17): our programs at least **40 dB** over the whole frame and **30 dB** in the worst
+32x32 tile, the titles **35 dB** and **25 dB**. Per checkpoint, per machine. A miss is
+investigated, never answered by lowering a threshold. Upscaled frames (2-4x) have no gate: they
+go on a contact sheet beside mango-sw's 1x frame. The test needs MANGO_GPU=1 (the titles also
+MANGO_ROMS); `mango-test --psnr-against-sw` measures one run.
+
+| Checkpoint | Development PC, RTX 5060 Ti, Vulkan (616.92) | Mac |
+|---|---|---|
+| hello, 30 fields | identical | owed |
+| gxtest, 30 fields | 94.35 dB, worst tile 70.22 dB | owed |
+| gxtest2, 30 fields | identical | owed |
+| Wind Waker title, 1200 fields | 49.67 dB, worst tile 43.25 dB | owed |
+| Melee title, 1900 fields | measuring | owed |
+
+How it gets there (docs/M3-DESIGN.md): mango-gpu shares mango-sw's geometry (geom), and the GPU
+rasterizer only proposes pixels. Each triangle is drawn as its bounding box, and the shader
+decides coverage with mango-sw's edge functions and top-left rule. It evaluates mango-sw's plane
+equations at the pixel centre and runs the TEV in integer arithmetic, with mango-sw's sampling
+on textures that mango-sw's code decoded. The remaining differences are float evaluation order
+on the GPU (fused multiply-adds) and the fixed-function blend's rounding.
+
+Not yet GPU-exact (each takes the programmable path, a later M3 step): logic ops other than
+clear and no-op (others draw as a copy); post-blend quantization for RGBA6/RGB565; a color blend
+by source alpha while PE_CMODE1's constant alpha is on; early z with an alpha test that can fail.
+EFB-to-texture copies go through RAM (read back, mango-sw's copy); GPU-resident copies come with
+the speed work.
+
 ## Our choices to check against titles (mango-sw)
 
 Each is listed in CLEAN-ROOM with its reasoning; a title that disagrees overturns it.

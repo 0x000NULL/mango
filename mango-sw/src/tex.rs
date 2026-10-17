@@ -80,15 +80,15 @@ pub struct TexMap {
     pub width: u32,
     pub height: u32,
     pub base: usize,
-    wrap_s: u32,
-    wrap_t: u32,
-    mag_linear: bool,
-    min_filter: u32,
-    lod_bias: f32,
-    min_lod: f32,
-    max_lod: f32,
-    tlut_fmt: u32,
-    tlut_at: usize,
+    pub wrap_s: u32,
+    pub wrap_t: u32,
+    pub mag_linear: bool,
+    pub min_filter: u32,
+    pub lod_bias: f32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub tlut_fmt: u32,
+    pub tlut_at: usize,
 }
 
 impl TexMap {
@@ -183,7 +183,40 @@ impl TexMap {
         self.texel(ram, tlut, base, w, x, y)
     }
 
-    fn levels(&self) -> u32 {
+    /// The palette formats (C4, C8, C14X2): how many TLUT entries they index, else 0.
+    pub fn palette_entries(&self) -> usize {
+        match self.fmt {
+            8 => 16,
+            9 => 256,
+            10 => 0x4000,
+            _ => 0,
+        }
+    }
+
+    /// The deepest level sampling can reach: 0 unless the min filter uses mipmaps, else the
+    /// last level, limited by MAX_LOD (as `sample`).
+    pub fn top_level(&self) -> u32 {
+        if matches!(self.min_filter & 3, 1 | 2) { self.levels().min(self.max_lod.ceil() as u32) } else { 0 }
+    }
+
+    /// RAM bytes of levels 0..=`top`, from `base`.
+    pub fn bytes(&self, top: u32) -> usize {
+        (0..=top).map(|k| level_bytes(self.fmt, (self.width >> k).max(1), (self.height >> k).max(1)) as usize).sum()
+    }
+
+    /// Level `l` decoded to RGBA8, row by row.
+    pub fn decode_level(&self, ram: &[u8], tlut: &[u8], l: u32) -> Vec<u8> {
+        let (w, h) = ((self.width >> l).max(1), (self.height >> l).max(1));
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                out.extend_from_slice(&self.fetch(ram, tlut, l, x, y));
+            }
+        }
+        out
+    }
+
+    pub fn levels(&self) -> u32 {
         let mut n = 0;
         while (self.width >> n) > 1 || (self.height >> n) > 1 {
             n += 1;

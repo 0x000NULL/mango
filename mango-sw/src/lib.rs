@@ -23,10 +23,10 @@ pub mod tev;
 pub mod tex;
 pub mod xform;
 
+use geom::ScreenVertex;
 use mango_core::Gamecube;
 use mango_core::gx::vertex::Vertex;
 use mango_core::gx::{GxState, Primitive, Renderer};
-use geom::ScreenVertex;
 use tev::Tev;
 use tex::{TLUT_BYTES, TexMap};
 
@@ -174,23 +174,10 @@ impl SwRenderer {
 
         // Edge i is opposite vertex i: from v[i+1] to v[i+2].
         let edge = |a: &ScreenVertex, b: &ScreenVertex, px: f32, py: f32| (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x);
-        let top_left = |a: &ScreenVertex, b: &ScreenVertex| {
-            let (dx, dy) = (b.x - a.x, b.y - a.y);
-            (dy == 0.0 && dx > 0.0) || dy < 0.0
-        };
-        let tl = [top_left(&v[1], &v[2]), top_left(&v[2], &v[0]), top_left(&v[0], &v[1])];
+        let tl = geom::top_left(&v);
 
-        // Plane equations (a x + b y + c) for z and every interpolant.
-        let plane = |f0: f32, f1: f32, f2: f32| -> [f32; 3] {
-            let (x0, y0, x1, y1, x2, y2) = (v[0].x, v[0].y, v[1].x, v[1].y, v[2].x, v[2].y);
-            let det = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
-            let a = ((f1 - f0) * (y2 - y0) - (f2 - f0) * (y1 - y0)) / det;
-            let b = ((x1 - x0) * (f2 - f0) - (x2 - x0) * (f1 - f0)) / det;
-            [a, b, f0 - a * x0 - b * y0]
-        };
-        let zp = plane(v[0].z, v[1].z, v[2].z);
-        let ap: Vec<[f32; 3]> = (0..geom::N_ATTR).map(|i| plane(v[0].attr[i], v[1].attr[i], v[2].attr[i])).collect();
-        let eval = |p: &[f32; 3], x: f32, y: f32| p[0] * x + p[1] * y + p[2];
+        let (zp, ap) = geom::planes(&v);
+        let eval = geom::eval;
 
         for py in miny..maxy {
             for px in minx..maxx {
@@ -295,132 +282,138 @@ impl SwRenderer {
     /// BP 52h.
     fn copy(&mut self, state: &GxState, ram: &mut [u8]) {
         self.copies += 1;
-        let cmd = state.bp[0x52];
-        let (sx, sy) = ((state.bp[0x49] & 0x3FF) as usize, ((state.bp[0x49] >> 10) & 0x3FF) as usize);
-        let (w, h) = (((state.bp[0x4A] & 0x3FF) + 1) as usize, (((state.bp[0x4A] >> 10) & 0x3FF) + 1) as usize);
-        let dest = (((state.bp[0x4B] & 0x00FF_FFFF) << 5) & 0x01FF_FFFF) as usize;
-        let stride = ((state.bp[0x4D] & 0x3FF) as usize) * 32;
-        let gamma = (cmd >> 7) & 3;
-        let clamp_top = cmd & 1 != 0;
-        let clamp_bottom = cmd & 2 != 0;
-        let z_source = state.bp[0x43] & 7 == 3;
+        efb_copy(state, ram, &mut self.color, &mut self.depth);
+    }
+}
 
-        // The vertical filter's line weights.
-        let (f0, f1) = (state.bp[0x53], state.bp[0x54]);
-        let c = |v: u32, k: u32| (v >> (6 * k)) & 0x3F;
-        let weights = [c(f0, 0) + c(f0, 1), c(f0, 2) + c(f0, 3) + c(f1, 0), c(f1, 1) + c(f1, 2)];
+/// An EFB copy (BP 52h) from these EFB buffers (640x528 RGBA8 at the format's precision, and
+/// 24-bit z): to the XFB or to a texture in RAM, then the clear if asked. mango-gpu runs it on
+/// its EFB read back, for copies whose result must be in RAM.
+pub fn efb_copy(state: &GxState, ram: &mut [u8], color: &mut [[u8; 4]], depth: &mut [u32]) {
+    let cmd = state.bp[0x52];
+    let (sx, sy) = ((state.bp[0x49] & 0x3FF) as usize, ((state.bp[0x49] >> 10) & 0x3FF) as usize);
+    let (w, h) = (((state.bp[0x4A] & 0x3FF) + 1) as usize, (((state.bp[0x4A] >> 10) & 0x3FF) + 1) as usize);
+    let dest = (((state.bp[0x4B] & 0x00FF_FFFF) << 5) & 0x01FF_FFFF) as usize;
+    let stride = ((state.bp[0x4D] & 0x3FF) as usize) * 32;
+    let gamma = (cmd >> 7) & 3;
+    let clamp_top = cmd & 1 != 0;
+    let clamp_bottom = cmd & 2 != 0;
+    let z_source = state.bp[0x43] & 7 == 3;
 
-        let line = |this: &Self, yy: i64| -> usize {
-            let lo = if clamp_top { sy as i64 } else { 0 };
-            let hi = if clamp_bottom { (sy + h) as i64 - 1 } else { EFB_HEIGHT as i64 - 1 };
-            let _ = this;
-            yy.clamp(lo, hi.max(lo)) as usize
-        };
-        let src_pixel = |this: &Self, x: usize, y: usize| -> [u8; 4] {
-            let at = y.min(EFB_HEIGHT - 1) * EFB_WIDTH + x.min(EFB_WIDTH - 1);
-            if z_source {
-                let z = this.depth[at];
-                [(z >> 16) as u8, (z >> 8) as u8, z as u8, 255]
-            } else {
-                this.color[at]
-            }
-        };
-        let filtered = |this: &Self, x: usize, y: f32| -> [u8; 4] {
-            // Y scale: lerp between the two source lines around `y` (US7184059B1).
-            let y0 = y.floor();
-            let f = y - y0;
-            let sample = |yy: i64| -> [u32; 4] {
-                let mut acc = [0u32; 4];
-                for (k, wgt) in weights.iter().enumerate() {
-                    let p = src_pixel(this, x, line(this, yy - 1 + k as i64));
-                    for i in 0..4 {
-                        acc[i] += p[i] as u32 * wgt;
-                    }
-                }
-                acc
-            };
-            let a = sample(y0 as i64);
-            let b = if f > 0.0 { sample(y0 as i64 + 1) } else { a };
-            let mut o = [0u8; 4];
-            for i in 0..4 {
-                let v = (a[i] as f32 * (1.0 - f) + b[i] as f32 * f) / 64.0;
-                o[i] = (v + 0.5).clamp(0.0, 255.0) as u8;
-            }
-            if z_source {
-                return src_pixel(this, x, y0 as usize);
-            }
-            if gamma != 0 {
-                let g = if gamma == 1 { 1.7f32 } else { 2.2 };
-                for ch in o.iter_mut().take(3) {
-                    *ch = (255.0 * (*ch as f32 / 255.0).powf(1.0 / g) + 0.5) as u8;
-                }
-            }
-            o
-        };
+    // The vertical filter's line weights.
+    let (f0, f1) = (state.bp[0x53], state.bp[0x54]);
+    let c = |v: u32, k: u32| (v >> (6 * k)) & 0x3F;
+    let weights = [c(f0, 0) + c(f0, 1), c(f0, 2) + c(f0, 3) + c(f1, 0), c(f1, 1) + c(f1, 2)];
 
-        if cmd & (1 << 14) != 0 {
-            // Display copy to the XFB: YCbYCr pairs (YAGCD 17.1).
-            let scale = if cmd & (1 << 10) != 0 { (state.bp[0x4E] & 0x1FF).max(1) as f32 } else { 256.0 };
-            let out_h = ((h as f32) * 256.0 / scale) as usize;
-            for oy in 0..out_h {
-                let y = sy as f32 + oy as f32 * scale / 256.0;
-                for ox in (0..w & !1).step_by(2) {
-                    let p1 = filtered(self, sx + ox, y);
-                    let p2 = filtered(self, sx + ox + 1, y);
-                    let word = ycbycr(p1, p2);
-                    let a = dest + oy * stride + ox * 2;
-                    if a + 4 <= ram.len() {
-                        ram[a..a + 4].copy_from_slice(&word.to_be_bytes());
-                    }
-                }
-            }
+    let line = |yy: i64| -> usize {
+        let lo = if clamp_top { sy as i64 } else { 0 };
+        let hi = if clamp_bottom { (sy + h) as i64 - 1 } else { EFB_HEIGHT as i64 - 1 };
+        yy.clamp(lo, hi.max(lo)) as usize
+    };
+    let src_pixel = |x: usize, y: usize| -> [u8; 4] {
+        let at = y.min(EFB_HEIGHT - 1) * EFB_WIDTH + x.min(EFB_WIDTH - 1);
+        if z_source {
+            let z = depth[at];
+            [(z >> 16) as u8, (z >> 8) as u8, z as u8, 255]
         } else {
-            // US6937245B1's tex_format code, as bits 4-6 with bit 3 its top bit (determined by
-            // testing: copies 01023Bh and 010263h with strides of 2560 and 5120 bytes per tile row
-            // only fit RG8 and RGBA8 at 320 texels that way; CLEAN-ROOM).
-            let fmt = ((cmd >> 4) & 7) | ((cmd >> 3) & 1) << 3;
-            let mip = cmd & (1 << 9) != 0;
-            let ccv = (cmd >> 15) & 3;
-            let to_y = match ccv {
-                0 | 1 => fmt <= 3 && !z_source,
-                2 => false,
-                _ => true,
-            };
-            let (ow, oh) = if mip { (w / 2, h / 2) } else { (w, h) };
-            for ty in 0..oh {
-                for tx in 0..ow {
-                    let p = if mip {
-                        let mut acc = [0u32; 4];
-                        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                            let q = filtered(self, sx + 2 * tx + dx, (sy + 2 * ty + dy) as f32);
-                            for i in 0..4 {
-                                acc[i] += q[i] as u32;
-                            }
-                        }
-                        acc.map(|v| ((v + 2) / 4) as u8)
-                    } else {
-                        filtered(self, sx + tx, (sy + ty) as f32)
-                    };
-                    let p = if to_y {
-                        let yv = luma(p);
-                        [yv, yv, yv, p[3]]
-                    } else {
-                        p
-                    };
-                    store_texel(ram, dest, stride, fmt, tx as u32, ty as u32, p);
+            color[at]
+        }
+    };
+    let filtered = |x: usize, y: f32| -> [u8; 4] {
+        // Y scale: lerp between the two source lines around `y` (US7184059B1).
+        let y0 = y.floor();
+        let f = y - y0;
+        let sample = |yy: i64| -> [u32; 4] {
+            let mut acc = [0u32; 4];
+            for (k, wgt) in weights.iter().enumerate() {
+                let p = src_pixel(x, line(yy - 1 + k as i64));
+                for i in 0..4 {
+                    acc[i] += p[i] as u32 * wgt;
+                }
+            }
+            acc
+        };
+        let a = sample(y0 as i64);
+        let b = if f > 0.0 { sample(y0 as i64 + 1) } else { a };
+        let mut o = [0u8; 4];
+        for i in 0..4 {
+            let v = (a[i] as f32 * (1.0 - f) + b[i] as f32 * f) / 64.0;
+            o[i] = (v + 0.5).clamp(0.0, 255.0) as u8;
+        }
+        if z_source {
+            return src_pixel(x, y0 as usize);
+        }
+        if gamma != 0 {
+            let g = if gamma == 1 { 1.7f32 } else { 2.2 };
+            for ch in o.iter_mut().take(3) {
+                *ch = (255.0 * (*ch as f32 / 255.0).powf(1.0 / g) + 0.5) as u8;
+            }
+        }
+        o
+    };
+
+    if cmd & (1 << 14) != 0 {
+        // Display copy to the XFB: YCbYCr pairs (YAGCD 17.1).
+        let scale = if cmd & (1 << 10) != 0 { (state.bp[0x4E] & 0x1FF).max(1) as f32 } else { 256.0 };
+        let out_h = ((h as f32) * 256.0 / scale) as usize;
+        for oy in 0..out_h {
+            let y = sy as f32 + oy as f32 * scale / 256.0;
+            for ox in (0..w & !1).step_by(2) {
+                let p1 = filtered(sx + ox, y);
+                let p2 = filtered(sx + ox + 1, y);
+                let word = ycbycr(p1, p2);
+                let a = dest + oy * stride + ox * 2;
+                if a + 4 <= ram.len() {
+                    ram[a..a + 4].copy_from_slice(&word.to_be_bytes());
                 }
             }
         }
+    } else {
+        // US6937245B1's tex_format code, as bits 4-6 with bit 3 its top bit (determined by
+        // testing: copies 01023Bh and 010263h with strides of 2560 and 5120 bytes per tile row
+        // only fit RG8 and RGBA8 at 320 texels that way; CLEAN-ROOM).
+        let fmt = ((cmd >> 4) & 7) | ((cmd >> 3) & 1) << 3;
+        let mip = cmd & (1 << 9) != 0;
+        let ccv = (cmd >> 15) & 3;
+        let to_y = match ccv {
+            0 | 1 => fmt <= 3 && !z_source,
+            2 => false,
+            _ => true,
+        };
+        let (ow, oh) = if mip { (w / 2, h / 2) } else { (w, h) };
+        for ty in 0..oh {
+            for tx in 0..ow {
+                let p = if mip {
+                    let mut acc = [0u32; 4];
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let q = filtered(sx + 2 * tx + dx, (sy + 2 * ty + dy) as f32);
+                        for i in 0..4 {
+                            acc[i] += q[i] as u32;
+                        }
+                    }
+                    acc.map(|v| ((v + 2) / 4) as u8)
+                } else {
+                    filtered(sx + tx, (sy + ty) as f32)
+                };
+                let p = if to_y {
+                    let yv = luma(p);
+                    [yv, yv, yv, p[3]]
+                } else {
+                    p
+                };
+                store_texel(ram, dest, stride, fmt, tx as u32, ty as u32, p);
+            }
+        }
+    }
 
-        if cmd & (1 << 11) != 0 {
-            let (ar, gb, zc) = (state.bp[0x4F], state.bp[0x50], state.bp[0x51] & 0x00FF_FFFF);
-            let clear = [ar as u8, (gb >> 8) as u8, gb as u8, (ar >> 8) as u8];
-            let fmt = state.bp[0x43] & 7;
-            for y in sy..(sy + h).min(EFB_HEIGHT) {
-                for x in sx..(sx + w).min(EFB_WIDTH) {
-                    self.color[y * EFB_WIDTH + x] = quantize(fmt, clear);
-                    self.depth[y * EFB_WIDTH + x] = zc;
-                }
+    if cmd & (1 << 11) != 0 {
+        let (ar, gb, zc) = (state.bp[0x4F], state.bp[0x50], state.bp[0x51] & 0x00FF_FFFF);
+        let clear = [ar as u8, (gb >> 8) as u8, gb as u8, (ar >> 8) as u8];
+        let fmt = state.bp[0x43] & 7;
+        for y in sy..(sy + h).min(EFB_HEIGHT) {
+            for x in sx..(sx + w).min(EFB_WIDTH) {
+                color[y * EFB_WIDTH + x] = quantize(fmt, clear);
+                depth[y * EFB_WIDTH + x] = zc;
             }
         }
     }
