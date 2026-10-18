@@ -147,34 +147,37 @@ whole iterations to the run's horizon, PC on the right instruction of the loop, 
 one iteration leaves them. Only RAM the CPU does not write in the loop can end it, and only a
 device (at a deadline) or an interrupt handler (after an interrupt) can write it. Detected on
 any title, never by address. The interpreter can use it too (`MANGO_ENGINE=interp` stays plain:
-the reference; the cached interpreter and the JIT use it).
+the reference; run_fast and the JIT use it).
 
 Ceiling: `idle`, 40% (Wind Waker's title). Bar: 30% on Wind Waker 1100-1200.
 
-### Step 3: the cached interpreter (the iOS engine, exact)
+### Step 3: superseded by run_fast (2026-10-18)
 
-Blocks of up to 64 instructions ending at a branch, a terminator from step 1, or a page end.
-Each instruction is pre-decoded once (handler index, register numbers, immediate) and run by a
-`match` on a compact op, with the fetch translation done once per block. Starfruit found
-pre-decoding itself neutral (its threaded attempt was 3-5% slower), so the bar is on the whole
-step, which carries the block structure: fetch once, poll once per block, idle loops.
+A cached interpreter removes fetch, decode and polling per instruction. After steps 1-2,
+`run_fast` already fetches once per page and polls once per run, so only decode dispatch would
+be left, and Starfruit measured exactly that (threaded, pre-decoded blocks) as 3-5% slower. The
+measured result of steps 1-2 alone (ms a field, no renderer, best of two, each pair from one
+pass): Wind Waker's title 131.1 to 41.5 (3.2x), Melee's title 109.5 to 17.0 (6.4x), a Melee match
+130.0 to 49.0 (2.65x), against a bar of 2x for steps 1-3 together. So **the engines are interp (the
+reference) / run_fast (iOS's engine) / the JIT**, and what step 3 would have built that the JIT
+needs (block discovery, lookup, code invalidation) is built once, in step 4. A pre-decoded
+interpreter comes back only if a ceiling measured on the JIT's blocks shows it worth it.
 
+Shared with step 4:
 - **Block lookup:** by effective address and a translation epoch (bumped by IBAT, SR, SDR1 and
   MSR[IR]/MSR[PR] changes), a direct-mapped table in front of a hash map.
 - **Invalidation, exactly as the interpreter sees RAM.** The interpreter fetches from RAM each
-  time, so any write to a page holding a block must drop the block, whether or not the game
-  issues `icbi`. Bus gets one byte a 4 KB page, `store_flags`: bit 0 "not yet marked written"
-  (the existing `written_page`, inverted) and bit 1 "holds code". The sized writes' fast path
-  becomes `if store_flags[p] != 0 { cold(p) }`, the same one load and one branch as today's mark;
-  the cold path marks the page and, for a code page, drops its blocks. DMA (DI, EXI, DSP), dcbz,
-  the gather pipe and `ram_slice_mut` go through `mark_range`, which does the same. `icbi` drops
-  the blocks of its line's page. A block that writes its own page ends after that store.
+  time, so any write to a line holding compiled code must drop that code, whether or not the game
+  issues `icbi`. Bus's per-page write mark becomes a byte, `store_flags`: bit 0 "marked written"
+  (today's `written_page`) and bit 1 "holds code". The sized writes' fast path is
+  `if store_flags[p] != WRITTEN { cold(p) }`, the same one load and one branch as today's mark.
+  The cold path marks the page and, on a code page, checks a 32-byte-line code bitmap and records
+  the lines written (`Bus::take_code_writes`), so data written beside code in one page costs a
+  bitmap test, not a recompile. DMA (DI, EXI, DSP), dcbz, the gather pipe and `ram_slice_mut` go
+  through `mark_range`, which does the same. `icbi` drops its line. A block that writes a code
+  line leaves after that store.
 - **Precise exceptions:** a block keeps `pc` and `cycles` current at each instruction that can
-  fault or read the time base; everything else is exact by construction (the same handlers as
-  `execute`, which stays the fallback for anything uncommon).
-
-Bar: the cached interpreter with steps 1-2 at least 2x the interpreter on Wind Waker 1100-1200
-(the ceilings say ~2.5x before pre-decoding counts at all).
+  fault or read the time base; `execute` stays the fallback for anything uncommon.
 
 ### Step 4: the JIT (desktop and Android)
 
@@ -239,9 +242,9 @@ memory is one module, `mango-jit/src/exec.rs`, with three backends:
 - Android arm64: a dual mapping of one `memfd`, an RW view for emitting and an RX view for
   running, at different addresses, so no page is ever writable and executable (policies that
   refuse `mprotect` to X on anonymous memory are satisfied); `__builtin___clear_cache` on the
-  RX range after each emit. Falls back to the cached interpreter, with a note, if either mapping
+  RX range after each emit. Falls back to run_fast, with a note, if either mapping
   is refused.
-- iOS: `mango-jit` is not built (`supported()` false); the cached interpreter runs.
+- iOS: `mango-jit` is not built (`supported()` false); run_fast runs.
 
 ### Step 5: the FP fast path (all engines)
 
@@ -257,11 +260,11 @@ Bar: 2x on the FP instructions' own cost (`split`), and visible on Wind Waker.
 ## Order, gates and the speed table
 
 1. cpucost (this profile) and this design: reviewed before the big code.
-2. Step 1 + step 2 on a new `Cpu::run_fast` (cached interpreter's skeleton). Gates as above.
-3. Step 3, the cached interpreter.
+2. Step 1 + step 2 on a new `Cpu::run_fast`. Gates as above. (Done: accepted 2026-10-18.)
+3. Step 3: superseded by run_fast (above).
 4. Step 4, the JIT: integer/branch/load/store, then JIT_CHECK, then coverage.
-5. Step 5, the FP fast path.
-6. The speed table in PROGRESS: interp / cached / JIT, ms a field, Wind Waker 1100-1200, Melee
+5. Step 5, the FP fast path: done whether or not the JIT lands first (iOS lives on run_fast + host FP; FP/PS are ~20% of a Melee match; 2026-10-18).
+6. The speed table in PROGRESS: interp / run_fast / JIT, ms a field, Wind Waker 1100-1200, Melee
    1800-1900 and in play, hello and cputest; dist, best of two, under the lock on the development PC.
 
 Each step: rebase on origin/main, gates green (`cargo test --workspace` on the build host, titles on
