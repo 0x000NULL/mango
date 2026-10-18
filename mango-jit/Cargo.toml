@@ -4,8 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-rust-version.workspace = true
-description = "Mango's Cranelift JIT for the Gekko (desktop and Android only; iOS runs the interpreter). Built at M6; cranelift is added then."
+# Cranelift 0.136's MSRV; the rest of the workspace stays at 1.89 (2026-10-18).
+rust-version = "1.96"
+description = "Mango's Cranelift JIT for the Gekko (desktop and Android only; iOS runs the interpreter)."
 
 [dependencies]
 mango-core = { path = "../mango-core" }
+
+# Never on iOS (no JIT there: the interpreter runs, documented "runs slow").
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+cranelift-codegen = "=0.136.2"
+cranelift-frontend = "=0.136.2"
+cranelift-native = "=0.136.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_Memory", "Win32_System_Diagnostics_Debug", "Win32_System_Threading"] }
