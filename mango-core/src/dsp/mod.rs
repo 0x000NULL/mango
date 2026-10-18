@@ -7,6 +7,8 @@
 //! 16-bit (4 bytes a sample), then raises AIDINT and starts the block again from the latched
 //! address, as the AI keeps playing.
 
+pub mod adpcm;
+
 pub const DSP_BASE: u32 = 0x0C00_5000;
 pub const DSP_SIZE: u32 = 0x200;
 pub const ARAM_SIZE: usize = 16 * 1024 * 1024;

@@ -2,6 +2,7 @@
 //! No dependencies and no GPU: the renderers (mango-sw, mango-gpu) sit beside it.
 
 pub mod ai;
+pub mod audio;
 pub mod boot;
 pub mod bus;
 pub mod card;
