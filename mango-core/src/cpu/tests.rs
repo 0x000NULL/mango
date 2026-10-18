@@ -629,22 +629,22 @@ fn run_fast_skips_an_idle_loop_exactly() {
             m.cpu.gpr[3] = 1000;
             m.cpu.gpr[4] = 0x8020_0000;
             m.cpu.gpr[7] = 0x0020_0000;
-            m.cpu.exception_log = Some(Vec::new());
-            m.cpu.fast.check = true;
+            m.cpu.exception_log = Some(Box::default());
+            let mut f = Fast::default();
+            f.check = true;
             if fast {
-                m.cpu.run_fast(&mut m.bus, until).unwrap();
+                m.cpu.run_fast(&mut m.bus, until, &mut f).unwrap();
             } else {
                 m.cpu.run(&mut m.bus, until).unwrap();
             }
-            m
+            (m, f)
         });
-        let [a, b] = &runs;
+        let [(a, _), (b, f)] = &runs;
         assert_eq!(key(a), key(b), "stopped at {until}");
         if until == 30_000 {
-            let (a, b) = (&a.cpu, &b.cpu);
-            assert_eq!(a.gpr[5], 1, "the loop ended");
-            assert_eq!(b.fast.idle_seen, vec![ORG + 4]);
-            assert!(b.fast.skipped > 10_000, "skipped {}", b.fast.skipped);
+            assert_eq!(a.cpu.gpr[5], 1, "the loop ended");
+            assert_eq!(f.idle_seen, vec![ORG + 4]);
+            assert!(f.skipped > 10_000, "skipped {}", f.skipped);
         }
     }
 }
@@ -664,7 +664,8 @@ fn run_fast_does_not_skip_a_loop_that_changes() {
     m.bus.ram_write32(0x0020_0000, 0x8020_0004);
     m.bus.ram_write32(0x0020_0004, 0x8020_0000);
     m.cpu.gpr[4] = 0x8020_0000;
-    m.cpu.run_fast(&mut m.bus, 5_000).unwrap();
-    assert!(m.cpu.fast.idle_seen.is_empty());
+    let mut f = Fast::default();
+    m.cpu.run_fast(&mut m.bus, 5_000, &mut f).unwrap();
+    assert!(f.idle_seen.is_empty());
     assert_eq!(m.cpu.cycles, 5_000);
 }

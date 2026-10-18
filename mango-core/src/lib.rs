@@ -54,6 +54,8 @@ pub struct Gamecube {
     /// Fields run since boot.
     pub fields: u64,
     pub engine: Engine,
+    /// run_fast's caches and switches (not state).
+    pub fast: cpu::Fast,
 }
 
 impl Gamecube {
@@ -75,9 +77,10 @@ impl Gamecube {
         Ok(Gamecube::new(cpu, bus, boot))
     }
 
-    fn new(mut cpu: Cpu, bus: Bus, boot: BootInfo) -> Self {
-        cpu.fast.idle_log = std::env::var("MANGO_IDLE_LOG").is_ok_and(|v| v == "1");
-        Gamecube { cpu, bus, boot, fields: 0, engine: Engine::from_env() }
+    fn new(cpu: Cpu, bus: Bus, boot: BootInfo) -> Self {
+        let mut fast = cpu::Fast::default();
+        fast.idle_log = std::env::var("MANGO_IDLE_LOG").is_ok_and(|v| v == "1");
+        Gamecube { cpu, bus, boot, fields: 0, engine: Engine::from_env(), fast }
     }
 
     /// Run to the start of the next video field (the VI's frame line 0 or the second field's first
@@ -88,7 +91,7 @@ impl Gamecube {
             let next = (self.cpu.cycles / cpl + 1) * cpl;
             match self.engine {
                 Engine::Interp => self.cpu.run(&mut self.bus, next)?,
-                Engine::Fast => self.cpu.run_fast(&mut self.bus, next)?,
+                Engine::Fast => self.cpu.run_fast(&mut self.bus, next, &mut self.fast)?,
             }
             let line = self.bus.vi.frame_line(next);
             self.bus.vi.start_line(line);
@@ -198,7 +201,7 @@ impl Gamecube {
             return Err(StateError::Short);
         }
         self.bus.after_load();
-        self.cpu.fast.clear();
+        self.fast.clear();
         Ok(())
     }
 

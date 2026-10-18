@@ -140,11 +140,9 @@ pub struct Cpu {
     dec_event: u64,
     /// The interrupt line from the PI (external interrupt), sampled before every instruction.
     pub external_pending: bool,
-    /// The fast run loop's caches (`run_fast`; not state).
-    pub fast: Fast,
     /// When set, every exception taken as (cycle, vector, SRR0): the engines' equality test
-    /// compares them (not state).
-    pub exception_log: Option<Vec<(u64, u32, u32)>>,
+    /// compares them (not state; boxed to keep the register file small).
+    pub exception_log: Option<Box<Vec<(u64, u32, u32)>>>,
 }
 
 /// The time base and decrementer tick at a quarter of the 162 MHz bus clock (Gekko manual 2.1.2.4:
@@ -243,7 +241,6 @@ impl Cpu {
             exception_counts: [0; 32],
             dec_event: u64::MAX,
             external_pending: false,
-            fast: Fast::default(),
             exception_log: None,
         }
     }

@@ -20,8 +20,8 @@ fn lockstep(path: &Path, fields: u64, presses: &[Press], renderer: bool) -> (Vec
             gc.bus.gx.renderer = Box::new(NullRenderer);
         }
         gc.engine = engine;
-        gc.cpu.exception_log = Some(Vec::new());
-        gc.cpu.fast.check = true;
+        gc.cpu.exception_log = Some(Box::default());
+        gc.fast.check = true;
         gc
     });
     for field in 0..fields {
@@ -29,7 +29,7 @@ fn lockstep(path: &Path, fields: u64, presses: &[Press], renderer: bool) -> (Vec
             run_field(gc, presses).unwrap();
         }
         let [a, b] = &mut gcs;
-        let (la, lb) = (a.cpu.exception_log.replace(Vec::new()), b.cpu.exception_log.replace(Vec::new()));
+        let (la, lb) = (a.cpu.exception_log.replace(Box::default()), b.cpu.exception_log.replace(Box::default()));
         assert_eq!(la, lb, "{}: field {field}: the exceptions taken differ", path.display());
         let (sa, sb) = (a.save_state().unwrap(), b.save_state().unwrap());
         if sa != sb {
@@ -45,7 +45,7 @@ fn lockstep(path: &Path, fields: u64, presses: &[Press], renderer: bool) -> (Vec
             );
         }
     }
-    let fast = &gcs[1].cpu.fast;
+    let fast = &gcs[1].fast;
     (fast.idle_seen.clone(), fast.skipped)
 }
 

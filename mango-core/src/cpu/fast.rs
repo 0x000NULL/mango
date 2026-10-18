@@ -17,8 +17,8 @@
 //! horizon, landing on the instruction the interpreter would be on. Detected by shape, on any
 //! program; `MANGO_IDLE_LOG=1` prints each loop the first time it is skipped.
 //!
-//! Nothing here is machine state: none of it is in save states, and a state saved under either
-//! loop runs identically under the other.
+//! Nothing here is machine state: `Fast` lives beside the CPU (on `Gamecube`), none of it is in
+//! save states, and a state saved under either loop runs identically under the other.
 
 use super::{Cpu, Halt};
 use crate::bus::Bus;
@@ -110,7 +110,7 @@ fn idle_op(op: u32) -> Option<(Vec<u8>, Option<u8>)> {
 impl Cpu {
     /// `run` without the per-instruction polling, and with idle loops skipped (module docs).
     /// The same instructions, interrupts and cycles as `run`.
-    pub fn run_fast(&mut self, bus: &mut Bus, until: u64) -> Result<(), Halt> {
+    pub fn run_fast(&mut self, bus: &mut Bus, until: u64, fast: &mut Fast) -> Result<(), Halt> {
         while self.cycles < until {
             bus.events_dirty = false;
             let msr = self.msr;
@@ -118,19 +118,19 @@ impl Cpu {
             if bus.events_dirty || self.msr != msr {
                 continue;
             }
-            self.unpolled(bus, until)?;
+            self.unpolled(bus, until, fast)?;
         }
         Ok(())
     }
 
     /// Instructions up to the horizon with nothing polled. Returns to `run_fast` (which steps,
     /// so polls) at the horizon or as soon as anything could make a poll do something.
-    fn unpolled(&mut self, bus: &mut Bus, until: u64) -> Result<(), Halt> {
+    fn unpolled(&mut self, bus: &mut Bus, until: u64, fast: &mut Fast) -> Result<(), Halt> {
         let horizon = until.min(bus.next_event()).min(self.dec_event);
-        self.fast.run += 1;
+        fast.run += 1;
         let msr = self.msr;
         let problem = msr & super::msr::PR != 0;
-        let sources = if self.fast.check { bus.sources() } else { 0 };
+        let sources = if fast.check { bus.sources() } else { 0 };
         // The fetch translation of the current 4 KB page (BATs or real mode only: a page-table
         // search can set R, so it is left to `step`).
         let mut page = (1u32, 0u32);
@@ -151,7 +151,7 @@ impl Cpu {
             if needs_step(op) {
                 return Ok(());
             }
-            if self.fast.check {
+            if fast.check {
                 self.check_quiet(bus, sources);
             }
             bus.now = self.cycles;
@@ -163,7 +163,7 @@ impl Cpu {
             }
             // A taken relative branch backwards (b, bc without LK or AA): an idle candidate.
             if self.pc < pc && pc - self.pc <= 4 * IDLE_MAX as u32 && matches!(op >> 26, 16 | 18) && op & 3 == 0 {
-                self.idle_arrive(bus, pc, horizon);
+                self.idle_arrive(bus, pc, horizon, fast);
             }
         }
         Ok(())
@@ -190,18 +190,18 @@ impl Cpu {
 
     /// At the head of a loop just closed by the branch at `tail`: skip to the horizon if it is
     /// an idle loop at a fixed point.
-    fn idle_arrive(&mut self, bus: &mut Bus, tail: u32, horizon: u64) {
+    fn idle_arrive(&mut self, bus: &mut Bus, tail: u32, horizon: u64, fast: &mut Fast) {
         let head = self.pc;
-        if self.fast.idle.is_empty() {
-            self.fast.idle = vec![Idle::default(); IDLE_SLOTS];
+        if fast.idle.is_empty() {
+            fast.idle = vec![Idle::default(); IDLE_SLOTS];
         }
         let slot = (head as usize >> 2) % IDLE_SLOTS;
-        if self.fast.idle[slot].head != head || self.fast.idle[slot].tail != tail || self.fast.idle[slot].words.is_empty() {
+        if fast.idle[slot].head != head || fast.idle[slot].tail != tail || fast.idle[slot].words.is_empty() {
             let analysed = self.idle_analyse(bus, head, tail);
-            self.fast.idle[slot] = analysed;
+            fast.idle[slot] = analysed;
         }
-        let run = self.fast.run;
-        let e = &self.fast.idle[slot];
+        let run = fast.run;
+        let e = &fast.idle[slot];
         let Some(regs) = &e.regs else { return };
         let mut vals = [0u32; IDLE_REGS];
         for (v, &r) in vals.iter_mut().zip(regs) {
@@ -210,15 +210,15 @@ impl Cpu {
         let len = e.words.len() as u64;
         let now = (run, self.cycles, vals, self.cr);
         let fixed = matches!(e.last, Some((r, c, v, cr)) if r == run && self.cycles - c == len && v == vals && cr == self.cr);
-        self.fast.idle[slot].last = Some(now);
+        fast.idle[slot].last = Some(now);
         if !fixed || bus.copies_pending() {
             return;
         }
         // The body must still be what was analysed.
-        let e = &self.fast.idle[slot];
+        let e = &fast.idle[slot];
         let same = e.words.iter().enumerate().all(|(i, &w)| self.peek_fetch(bus, head.wrapping_add(4 * i as u32)) == Some(w));
         if !same {
-            self.fast.idle[slot].words.clear();
+            fast.idle[slot].words.clear();
             return;
         }
         let n = horizon.saturating_sub(self.cycles) / len * len;
@@ -226,12 +226,12 @@ impl Cpu {
             return;
         }
         self.cycles += n;
-        self.fast.skipped += n;
+        fast.skipped += n;
         // As `step` leaves it: the cycle the last skipped instruction started on.
         bus.now = self.cycles - 1;
-        if !self.fast.idle_seen.contains(&head) {
-            self.fast.idle_seen.push(head);
-            if self.fast.idle_log {
+        if !fast.idle_seen.contains(&head) {
+            fast.idle_seen.push(head);
+            if fast.idle_log {
                 eprintln!("mango: idle loop at {head:08x}..{tail:08x} ({len} instructions), skipped from cycle {}", self.cycles - n);
             }
         }
