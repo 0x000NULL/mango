@@ -146,6 +146,7 @@ fn call(cpu: &mut Cpu, bus: &mut Bus, log: &mut Vec<String>, func: u32, args: &[
         cpu.gpr[3 + i] = a;
     }
     cpu.gpr[1] = BOOT_STACK;
+    cpu.gpr[13] = 0x8140_0000;
     cpu.lr = RETURN_TRAP;
     cpu.pc = func;
     let start = cpu.cycles;
