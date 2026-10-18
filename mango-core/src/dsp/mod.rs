@@ -14,8 +14,9 @@ pub mod ax;
 pub const DSP_BASE: u32 = 0x0C00_5000;
 pub const DSP_SIZE: u32 = 0x200;
 pub const ARAM_SIZE: usize = 16 * 1024 * 1024;
-/// The mail the HLE DSP sends after a reset (bit 31 is the mailbox's own flag).
-pub const RESET_MAIL: u32 = 0;
+/// The mail the HLE DSP sends after a reset, 8071FEEDh with the mailbox's own flag (bit 31):
+/// Pikmin's DSP boot checks it before booting its task (CLEAN-ROOM).
+pub const RESET_MAIL: u32 = 0x0071_FEED;
 
 /// AI DSP CSR bits (YAGCD 5.6).
 pub mod csr {
@@ -440,9 +441,9 @@ impl Dsp {
 
     // ---- HLE (M5 replaces these with the microcode HLE) ------------------------------------------
 
-    /// Once running after a reset the DSP greets the CPU with one mail. Titles wait for its
-    /// arrival (Melee's audio init clears HALT, then polls CPU mailbox bit 31) without checking
-    /// the value, which is not public: ours is 80000000h. Our choice: CLEAN-ROOM.
+    /// Once running after a reset the DSP greets the CPU with one mail. Melee's audio init only
+    /// waits for its arrival (it clears HALT, then polls CPU mailbox bit 31); Pikmin's and Luigi's
+    /// Mansion's require it to be 8071FEEDh before they send the boot mails.
     fn hle_start(&mut self) {
         self.send(RESET_MAIL);
     }
@@ -469,7 +470,8 @@ impl Dsp {
     /// acknowledged as soon as its last word arrives; what it asks of the DSP is M5's.
     fn zelda_mail(&mut self, mail: u32) {
         if self.cmd_left == 0 {
-            self.cmd_left = mail;
+            // A count of 0 still sends one word (the send makes it 1 after mailing it).
+            self.cmd_left = mail.max(1);
             self.cmd_first = None;
             return;
         }
@@ -633,8 +635,8 @@ mod tests {
         assert_eq!(d.read16(0x04, 0) & 0x8000, 0, "halted: no greeting yet");
         d.write16(0x0A, 0, &mut ram, 0, true);
         // The greeting once it runs.
-        assert_eq!(d.read16(0x04, 0), 0x8000);
-        assert_eq!(d.read16(0x06, 0), 0x0000);
+        assert_eq!(d.read16(0x04, 0), 0x8071, "the greeting, 8071FEEDh");
+        assert_eq!(d.read16(0x06, 0), 0xFEED);
         d.write16(0x00, 0x80F3, &mut ram, 0, true);
         d.write16(0x02, 0xA001, &mut ram, 0, true);
         assert_eq!(d.mail_log, [0x80F3_A001]);
@@ -867,6 +869,22 @@ mod tests {
         assert_eq!(d.written, [(0x300, 4)]);
         assert_eq!(take(&mut d), Some(TASK_DONE_MAIL & 0x7FFF_FFFF));
         assert_ne!(d.csr & csr::DSPINT, 0);
+    }
+
+    /// Wind Waker mails a count of 0 for its one-word commands (command 3) and
+    /// still sends the word: the stream stays in step.
+    #[test]
+    fn a_count_of_zero_still_carries_one_word() {
+        let mut d = Dsp::new();
+        let mut ram = vec![0u8; 0x10];
+        d.task.ucode_hash = Some(READY_AFTER_INIT[0]);
+        d.task.started = 1;
+        for m in [0u32, 0x0003_0000, 1, 0x0001_0000] {
+            mail(&mut d, &mut ram, m);
+        }
+        let replies: Vec<u32> = std::iter::from_fn(|| take(&mut d)).collect();
+        let ack = TASK_REQUEST_MAIL & 0x7FFF_FFFF;
+        assert_eq!(replies, [ack, (REPLY_BASE | 3) & 0x7FFF_FFFF, ack, (REPLY_BASE | 1) & 0x7FFF_FFFF]);
     }
 
     #[test]
