@@ -146,8 +146,11 @@ pub mod tm {
 /// a parameter block's address; one word is written to the
 /// block's output pointer and the task finishes. Melee's: its 160h-byte IRAM image (at 00401040h)
 /// reads as all zeros when the task manager switches to it, so this is the hash of 352 zero bytes
-/// (Melee with a blank card, field 85: CLEAN-ROOM).
+/// (Melee with a blank card, field 85: CLEAN-ROOM). A hash that weak is taken only
+/// together with the rest of the task as the card library sets it: IRAM length 160h, DSP address
+/// 0 and init vector 10h (2026-10-18).
 const CARD_UNLOCK_UCODES: &[u64] = &[0x5882_0DFB_800F_FF2A];
+const CARD_UNLOCK_SHAPE: (u32, u32, u32) = (0x160, 0, 0x10);
 
 /// A task's request to the CPU (the DSP interrupt handler passes this mail to the task's
 /// request callback, which then reads one more mail).
@@ -550,7 +553,13 @@ impl Dsp {
     }
 
     fn known_ucode(&self, h: u64) -> bool {
-        AX_UCODES.contains(&h) || READY_AFTER_INIT.contains(&h) || CARD_UNLOCK_UCODES.contains(&h)
+        AX_UCODES.contains(&h) || READY_AFTER_INIT.contains(&h) || self.is_card_unlock_task(h)
+    }
+
+    /// The card unlock's task: its hash and the task's shape (length, DSP address, init vector).
+    fn is_card_unlock_task(&self, h: u64) -> bool {
+        let t = &self.task;
+        CARD_UNLOCK_UCODES.contains(&h) && (t.iram_len, t.iram_addr, t.init_vector) == CARD_UNLOCK_SHAPE
     }
 
     /// The memory card unlock's task: FF000000h, then
@@ -602,7 +611,7 @@ impl Dsp {
             self.ax_mail(mail, ram);
             return;
         }
-        if self.task.started > 0 && self.task.ucode_hash.is_some_and(|h| CARD_UNLOCK_UCODES.contains(&h)) {
+        if self.task.started > 0 && self.task.ucode_hash.is_some_and(|h| self.is_card_unlock_task(h)) {
             self.card_mail(mail, ram);
             return;
         }
@@ -813,6 +822,44 @@ mod tests {
         assert_eq!(take(&mut d), Some(TASK_RESUME_MAIL & 0x7FFF_FFFF), "a task with a save area resumes");
         // Only an answer the manager owes is read as one: CDD1xxxxh is otherwise the task's.
         assert!(!d.tm_mail(tm::CONTINUE, &ram));
+    }
+
+    /// Switch to a task whose IRAM is `len` zero bytes at `addr` with init vector `vector`.
+    fn switch_to_zeros(d: &mut Dsp, ram: &mut [u8], len: u32, addr: u32, vector: u32) {
+        d.yield_to_cpu(TASK_YIELD_MAIL);
+        mail(d, ram, tm::SWITCH);
+        for m in [0, 0, 0, 0x0000_1000, len, addr, vector, 0, 0, 0] {
+            mail(d, ram, m);
+        }
+        while take(d).is_some() {}
+    }
+
+    /// Only the whole shape makes the card task: the zero hash alone (any task whose image is not
+    /// filled yet) is an unknown task, silent.
+    #[test]
+    fn the_card_unlock_task_is_known_by_its_whole_shape() {
+        let card_block = |ram: &mut [u8]| {
+            for (o, v) in [(0x100, 0x8000_0200u32), (0x104, 8), (0x108, 0), (0x10C, 0x8000_0300)] {
+                ram[o..o + 4].copy_from_slice(&v.to_be_bytes());
+            }
+            ram[0x300..0x304].fill(0xEE);
+        };
+        for (len, addr, vector, card) in
+            [(0x160, 0, 0x10, true), (0x170, 0, 0x10, false), (0x160, 0x80, 0x10, false), (0x160, 0, 0x20, false)]
+        {
+            let mut d = Dsp::new();
+            let mut ram = vec![0u8; 0x2000];
+            card_block(&mut ram);
+            switch_to_zeros(&mut d, &mut ram, len, addr, vector);
+            if len == 0x160 {
+                assert_eq!(d.task.ucode_hash, Some(CARD_UNLOCK_UCODES[0]), "the zero hash, a different shape");
+            }
+            mail(&mut d, &mut ram, 0xFF00_0000);
+            mail(&mut d, &mut ram, 0x8000_0100);
+            let answered = ram[0x300..0x304] == [0; 4];
+            assert_eq!(answered, card, "{len:x} {addr:x} {vector:x}");
+            assert_eq!(take(&mut d), card.then_some(TASK_DONE_MAIL & 0x7FFF_FFFF));
+        }
     }
 
     #[test]
