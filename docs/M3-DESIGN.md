@@ -109,10 +109,9 @@ quantizing the shader output is exact without it. Dithering stays off, as in man
   shader keeps the development PC's and the Mac's PSNR close. Hardware filtering can be an option once the
   PSNR numbers say it is harmless.
 - **EFB-to-texture copies** become GPU textures at scale, entered in the cache under their
-  destination address, so games that copy and then sample never touch RAM. **Copy to RAM** (an
-  option; on by default where mango-sw-exact reads are needed) also reads the copy back and writes
-  it in the destination format, for titles that read copies on the CPU. Which titles need it is
-  recorded in COMPAT as it is found.
+  destination address, so games that copy and then sample never wait for the GPU. RAM still gets
+  every copy's bytes, exactly when anything could see them: "GPU-resident EFB-to-texture copies"
+  below. (Until those land, copies go through RAM: read back, then mango-sw's copy.)
 
 ## Copies to the XFB and frames
 
@@ -168,6 +167,103 @@ these. The numbers are taken on the development PC (RTX 5060 Ti, Vulkan and DX12
 - An upscaled 2x and 3x frame of each title goes to review, as PNGs
   (never committed).
 
+## Start-up and pipelines (measured 2026-10-17, the development PC, RTX 5060 Ti, Vulkan)
+
+`cargo run --release -p mango-test --example startup -- <image>` (two runs: cold, then warm):
+
+| | gxtest3 cold | gxtest3 warm | gxtest2 warm |
+|---|---|---|---|
+| open the device | 1865 ms | 984 ms | 981 ms |
+| the rest of `new` | 72 ms | 19 ms | 18 ms |
+| draw pipelines | 7 in 2910 ms | 7 in 9 ms | 2 in 3 ms |
+| first frame (field 1) | 5048 ms | 1200 ms | 1193 ms |
+
+- **Each draw pipeline is a full compile of the ubershader**, 250 to 400 ms cold. The warm runs
+  are fast only because NVIDIA's own driver cache kept the compiles. So a cold cache stalls the
+  game about 300 ms on every new blend and depth combination, mid-play. That is the stutter to
+  fix, and a phone's first launch is always cold.
+- **Opening the device** is 0.5 to 1 s, nearly all in the Vulkan loader and driver: instance
+  creation alone measured 240 to 725 ms (`cargo run -p mango-gpu --example opentime`). It is the
+  same with implicit layers disabled and with wgpu's instance flags cleared, so it is not ours.
+  The frontend can open the device on a thread while the disc boots.
+
+The plan, in M3:
+1. **No stalls in play.** Draw pipelines compile on a worker thread. Until a draw's fixed-function
+   pipeline is ready, the draw takes the programmable path, which blends in the shader. It is
+   exact against mango-sw's blend and needs only one pipeline per depth state (compare 0-7 x
+   write, 16). Those 16 are built at start-up, in parallel, before the first draw.
+2. **Warm starts everywhere wgpu allows.** A `wgpu::PipelineCache` (Vulkan: desktop and Android)
+   is saved to the frontend's cache directory, keyed by the wgpu version, the adapter (vendor,
+   device, driver) and a hash of uber.wgsl, and loaded at start. Metal has no wgpu pipeline cache.
+   The Mac's numbers say whether Apple's system shader cache is enough. Deleting the cache only
+   changes timing.
+3. **The exit reading:** time to first frame, cold and warm, on the development PC and the Mac.
+
+## GPU-resident EFB-to-texture copies (proposal, 2026-10-17)
+
+Measured on Wind Waker: these copies cost 19.4 ms a field, all waiting for the GPU (flush and
+readback) plus mango-sw's copy on the CPU. They are also why copies are 1x at scale > 1.
+
+**On the GPU.** A copy records a compute pass (`copy_tex.wgsl`) in the same command stream as the
+draws, with no flush and no wait. It reads the EFB, color or depth, at scale. It applies
+mango-sw's box filter and vertical filter, then the copy format's quantization (US6937245B1's 13
+formats, as mango-sw's `efb_copy` writes them), then the texture format's decode. It writes two
+things:
+- an RGBA8 texture at the render scale, which draws sample directly;
+- the encoded texel bytes at 1x, in RAM's tiled layout, into a staging buffer.
+
+Encode then decode is a fixed per-texel function, so the 1x texture equals what decoding
+mango-sw's bytes would give. The gate checks it two ways: gpu_alone_with_deferred_frames, and a
+new test that compares the staging bytes with mango-sw's RAM bytes for every copy in gxtest2 and
+gxtest3. Byte-identical is required.
+
+**When RAM is written.** Every copy's bytes reach RAM. The only question is when, and the rule
+is: before anything can observe RAM there.
+- A copy is **pending** from its record until its staging buffer lands. Its RAM range is marked in
+  a **page bitmap** in mango-core's Bus: 4 KB pages, one byte each, 6144 entries, plus a count of
+  pending pages.
+- **Unforced landing.** At each field's end the renderer polls without waiting. Each copy whose
+  `map_async` is done writes its bytes into RAM and clears its pages.
+- **Forced landing.** Any access to a pending page first lands the copies covering it, waiting
+  for the GPU if needed, then proceeds. That covers:
+  - the CPU: `Bus::read8..read64` and `write8..write64`, dcbz and the locked-cache DMA. The check
+    is `pending_pages != 0` and then the page byte, one predictable branch while nothing is
+    pending. The JIT (M6) must emit the same check in its RAM fast path; that goes in PROGRESS
+    as an M6 requirement.
+  - DMA engines: DI (disc to RAM), EXI (memory card both ways), the DSP's ARAM DMA (both ways),
+    audio DMA, the CP's FIFO and display-list reads, and VI scan-out of RAM.
+  - the renderer itself: a TLUT load from the range, or a draw that reads the range with a
+    different format, size or mip count than the copy made.
+  - save states (M4): all pending copies land before RAM is serialized.
+
+  Writes are included. A CPU or DMA write to a pending page lands the copy first, then writes, so
+  a late landing can never overwrite newer bytes. RAM therefore holds exactly what mango-sw's
+  synchronous copy would have written, at every point anything can look. The emulation stays
+  deterministic, because landing time changes only how long the host waits, never the contents.
+- **mango-core stays GPU-free.** The `gx::Renderer` trait gains:
+  - `fn pending(&self) -> &[(u32, u32)]`: the ranges after a copy, which Gx marks;
+  - `fn land(&mut self, ram: &mut [u8], range: (u32, u32))`.
+
+  Both default to nothing, so mango-sw is unchanged and its goldens stay byte-identical.
+
+**The texture cache.**
+- A pending copy is found by (destination, format, width, height) before any RAM hashing.
+- Once it lands, its entry stays as a normal cache entry, at scale, keyed by the hash of the
+  bytes it wrote.
+- From then on the usual check applies: the RAM hash at bind time must still match. If the CPU
+  has written there since, the entry gives way to a 1x decode of RAM, as today.
+
+**ARAM.** A RAM-to-ARAM DMA from a pending range lands it first, so ARAM gets the right bytes.
+An ARAM-to-RAM DMA into a pending range is a write, so it also lands it first.
+
+**In the tee** (`writes_ram` false, mango-sw owns RAM): mango-sw's bytes are already in RAM when
+mango-gpu records its copy. So the GPU entry is keyed by their hash, nothing is pending, and the
+PSNR gate measures the GPU-resident path.
+
+**Cost while nothing is pending:** one branch per CPU RAM access. It is measured on the
+interpreter before and after (hello and Wind Waker, fields a second, best of two). It must be
+under 1%, or the check moves to the slow path.
+
 ## Order of work
 
 1. wgpu and pollster recorded in CLEAN-ROOM. `device.rs` and `available()`. The adapter-listing
@@ -177,10 +273,31 @@ these. The numbers are taken on the development PC (RTX 5060 Ti, Vulkan and DX12
 3. Textures, the cache, shader-side sampling: gxtest.
 4. Indirect, fog, the programmable blend path, EFB-to-texture copies: gxtest2, then WW and Melee.
 5. Scale 2x/3x, then the review frames.
-6. Specialised pipelines and the disk cache; the fallback and device-lost paths, tested by
-   forcing them.
+6. The fallback and device-lost paths, tested by forcing them (done, 66fd1a2).
+7. Measure before speed work (done, 130d429): `examples/gpucost` (Wind Waker, fields 1100-1200).
+   mango-gpu's cost is all on the CPU side. Two exact fixes took it from 67 to 38 ms a field:
+   snapshot runs, and copy readback limited to the lines reached.
+8. GPU-resident EFB-to-texture copies (the proposal above, once approved).
+9. Start-up: pipelines on a worker thread with the programmable path as the stand-in, and the
+   Vulkan pipeline cache on disk.
+10. The draw setup's CPU cost.
+
+Specialised pipelines (`spec.rs`) move to M9's speed work, on one condition
+(2026-10-17): if the Mac's reading shows GPU time dominating, they come back into M3.
 
 Each step lands green with its tests. The PSNR numbers go to PROGRESS as they are measured.
+
+## M3's exit (2026-10-17)
+
+- Every pinned checkpoint meets the PSNR thresholds against mango-sw at 1x, on the development PC and on the
+  Mac (homebrew ≥ 40 dB whole frame and ≥ 30 dB worst 32x32 tile; titles ≥ 35 / 25).
+- An upscaled 2x/3x frame reviewed (done: Wind Waker and Melee sheets approved at 03784ad).
+- The fallback and device-lost paths, forced in the gate (done).
+- GPU-resident EFB-to-texture copies, which also remove COMPAT's upscale limit.
+- The ubershader's GPU time on the Mac's Apple GPU, Wind Waker fields 1100-1200, when the Mac is
+  back. If GPU time dominates there, specialised pipelines are M3 work after all.
+- Start-up explained and handled: time to first frame, cold and warm, on the development PC and the Mac, with
+  no pipeline compile stalling play (step 9).
 
 ## Open questions
 

@@ -305,7 +305,10 @@ impl GpuRenderer {
         if !(1..=4).contains(&scale) {
             return Err(format!("render scale {scale}: 1 to 4"));
         }
+        let t_open = std::time::Instant::now();
         let gpu = device::open()?;
+        let open = t_open.elapsed();
+        let t_setup = std::time::Instant::now();
         let lost: Arc<Mutex<Option<String>>> = Arc::default();
         let l = lost.clone();
         gpu.device.set_device_lost_callback(move |reason, msg| {
@@ -558,6 +561,11 @@ impl GpuRenderer {
         let full = [0, 0, EFB_WIDTH as u32 - 1, EFB_HEIGHT as u32 - 1];
         r.push_clear([0.0; 4], Z_FAR, full);
         r.flush(None);
+        {
+            let mut t = r.times.lock().unwrap();
+            t.open = open;
+            t.setup = t_setup.elapsed();
+        }
         Ok(r)
     }
 
@@ -891,6 +899,7 @@ impl GpuRenderer {
                 wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 0, shader_location: 0 },
                 wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32, offset: 8, shader_location: 1 },
             ];
+            let t = std::time::Instant::now();
             let p = self.gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("uber"),
                 layout: Some(&self.draw_layout),
@@ -926,6 +935,11 @@ impl GpuRenderer {
                 multiview_mask: None,
                 cache: None,
             });
+            {
+                let mut times = self.times.lock().unwrap();
+                times.pipelines += t.elapsed();
+                times.pipeline_count += 1;
+            }
             self.pipelines.insert(key, p);
         }
         &self.pipelines[&key]
@@ -1590,6 +1604,12 @@ pub struct Times {
     pub passes: u64,
     pub draw_calls: u64,
     pub snapshots: u64,
+    /// Start-up: opening the device, the rest of `new` (shader modules, fixed pipelines,
+    /// targets), and building draw pipelines (each its own compile of the ubershader).
+    pub open: std::time::Duration,
+    pub setup: std::time::Duration,
+    pub pipelines: std::time::Duration,
+    pub pipeline_count: u64,
 }
 
 
