@@ -12,8 +12,14 @@
 //! Erases and writes take effect when the command ends (the card is deselected) and complete at
 //! once, so the status always reads ready. The address bytes are YAGCD's: `(a >> 17) & 7Fh`,
 //! `(a >> 9) & FFh`, `(a >> 7) & 3`, `a & 7Fh`. Values YAGCD leaves open are our choices
-//! (CLEAN-ROOM): the card ID reads 0000h, and the card answers as already unlocked
-//! (M4-DESIGN, answer 1). Other commands are logged and ignored.
+//! (CLEAN-ROOM): the card ID reads 0000h. Other commands are logged and ignored.
+//!
+//! The unlock (CLEAN-ROOM): a card starts locked, its status
+//! without bit 40h. The library then sends four `52` commands (a challenge read, a read of the
+//! reply, and the two halves of an answer a DSP task computes) and requires 40h after them. Only
+//! the card judges the answer, so this card accepts any: once four `52` commands have ended
+//! while it is locked, it is unlocked until it is removed. Reads while locked return the image
+//! as any read does (the library never looks at what they return).
 //!
 //! The image belongs to the frontend (one file per slot, flushed when `dirty`), not to save
 //! states: loading a state never rolls a card back. Its command state is in the state.
@@ -23,8 +29,11 @@ pub const CARD_SIZE: usize = 16 * 1024 * 1024;
 const SECTOR: usize = 8 * 1024;
 /// YAGCD 10.2's ID for a Memory Card 2043.
 pub const CARD_2043_ID: u32 = 0x0000_0080;
-/// The status byte: bit 0, ready.
+/// The status byte: bit 0, ready; bit 6, unlocked.
 const READY: u8 = 0x01;
+const UNLOCKED: u8 = 0x40;
+/// The `52` commands of the unlock exchange.
+const UNLOCK_STEPS: u8 = 4;
 
 /// A card's image.
 #[derive(Clone, Debug)]
@@ -54,13 +63,15 @@ pub struct CardBus {
     /// Bytes exchanged this select.
     at: u32,
     status: u8,
+    /// `52` commands ended while locked: the card is unlocked at UNLOCK_STEPS.
+    unlock: u8,
     /// Commands seen that the card ignores (a probe's log: first byte, count).
     pub unknown: Vec<(u8, u32)>,
     /// When set, every command as it ends: its first bytes sent and the bytes exchanged (probes).
     pub trace: Option<Vec<(Vec<u8>, u32)>>,
 }
 
-crate::fields!(CardBus { sent, at, status });
+crate::fields!(CardBus { sent, at, status, unlock });
 
 fn address(b: &[u8]) -> usize {
     ((b[0] as usize & 0x7F) << 17) | ((b[1] as usize) << 9) | ((b[2] as usize & 3) << 7) | (b[3] as usize & 0x7F)
@@ -69,6 +80,11 @@ fn address(b: &[u8]) -> usize {
 impl CardBus {
     pub fn new() -> Self {
         CardBus { status: READY, ..Default::default() }
+    }
+
+    /// Whether the unlock exchange has completed.
+    pub fn unlocked(&self) -> bool {
+        self.unlock >= UNLOCK_STEPS
     }
 
     /// One byte each way during a select.
@@ -84,7 +100,7 @@ impl CardBus {
         match cmd {
             0x00 if i >= 2 => CARD_2043_ID.to_be_bytes()[(i - 2) % 4],
             0x85 if i >= 2 => 0x00,
-            0x83 if i >= 2 => self.status,
+            0x83 if i >= 2 => self.status | if self.unlocked() { UNLOCKED } else { 0 },
             0x52 if i >= 9 && self.sent.len() >= 5 => image.data[(address(&self.sent[1..5]) + i - 9) % CARD_SIZE],
             _ => 0xFF,
         }
@@ -99,6 +115,7 @@ impl CardBus {
         self.at = 0;
         let Some(&cmd) = sent.first() else { return };
         match cmd {
+            0x52 if !self.unlocked() => self.unlock += 1,
             0x00 | 0x83 | 0x85 | 0x52 => {}
             0x89 => self.status = READY,
             0xF1 if sent.len() >= 3 => {
@@ -162,5 +179,28 @@ mod tests {
         // Erase sector 1: FFh again.
         command(&mut bus, &mut card, &[0xF1, ((a >> 17) & 0x7F) as u8, ((a >> 9) & 0xFF) as u8], 0);
         assert_eq!(command(&mut bus, &mut card, &rd, 4), [0xFF; 4]);
+    }
+
+    /// Melee's unlock as its library runs it (CLEAN-ROOM): status clear and read (locked), a
+    /// challenge read, a read in the unlock form, the answer's two halves, then 40h. Clearing
+    /// the status keeps it unlocked; a new card (removal) starts locked again.
+    #[test]
+    fn the_card_unlocks_after_the_exchange() {
+        let mut card = CardImage::blank();
+        let mut bus = CardBus::new();
+        command(&mut bus, &mut card, &[0x89], 0);
+        assert_eq!(command(&mut bus, &mut card, &[0x83, 0], 1), [READY]);
+        command(&mut bus, &mut card, &[0x52, 0x03, 0xFF, 0x01, 0x49, 0, 0, 0, 0], 27);
+        command(&mut bus, &mut card, &[0x52, 0, 0, 0, 0, 0, 0, 0, 0], 48);
+        command(&mut bus, &mut card, &[0x52, 0x12, 0x34, 0, 0, 0, 0, 0, 0], 4);
+        assert_eq!(command(&mut bus, &mut card, &[0x83, 0], 1), [READY], "not before the answer's second half");
+        command(&mut bus, &mut card, &[0x52, 0x56, 0x78, 0, 0, 0, 0, 0, 0], 4);
+        assert_eq!(command(&mut bus, &mut card, &[0x83, 0], 1), [READY | UNLOCKED]);
+        command(&mut bus, &mut card, &[0x89], 0);
+        assert_eq!(command(&mut bus, &mut card, &[0x83, 0], 1), [READY | UNLOCKED]);
+        // Reads after the unlock are block reads, and the count stops.
+        assert_eq!(command(&mut bus, &mut card, &[0x52, 0, 0, 0, 0, 0, 0, 0, 0], 4), [0xFF; 4]);
+        assert_eq!(bus.unlock, UNLOCK_STEPS);
+        assert_eq!(command(&mut CardBus::new(), &mut card, &[0x83, 0], 1), [READY]);
     }
 }
