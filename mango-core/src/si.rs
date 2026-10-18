@@ -193,6 +193,12 @@ impl Si {
         })
     }
 
+    /// Whether the title runs port `n`'s rumble motor: bit 0 of its output command (YAGCD
+    /// 9.2.3/9.2.4, 00400001h on, 00400000h off), with a controller there.
+    pub fn rumble(&self, n: usize) -> bool {
+        self.pads[n].is_some() && self.outbuf[n] & 1 != 0
+    }
+
     /// One poll of every enabled channel (SIPOLL EN, bits 4-7: bit 7 is channel 0), at the start
     /// of a field.
     pub fn vblank(&mut self) {
@@ -244,6 +250,19 @@ mod tests {
         assert_ne!(si.read32(0x34) & com::COMERR, 0);
         si.write32(0x38, NOREP << 16);
         assert_eq!(si.read32(0x38) & (NOREP << 16), 0);
+    }
+
+    #[test]
+    fn the_motor_follows_the_output_command() {
+        let mut si = Si::new();
+        assert!(!si.rumble(0));
+        si.write32(0x00, 0x0040_0001);
+        assert!(si.rumble(0));
+        si.write32(0x00, 0x0040_0000);
+        assert!(!si.rumble(0));
+        // No controller in port 2: no motor.
+        si.write32(0x0C, 0x0040_0001);
+        assert!(!si.rumble(1));
     }
 
     #[test]

@@ -530,7 +530,7 @@ mod tests {
         let mut d = Dsp::new();
         let mut ram = vec![0u8; 0x200];
         ram[0x100..0x110].fill(0x5A);
-        let mut mail = |d: &mut Dsp, ram: &mut Vec<u8>, m: u32| {
+        let mail = |d: &mut Dsp, ram: &mut Vec<u8>, m: u32| {
             d.write16(0x00, (m >> 16) as u16, ram, 0);
             d.write16(0x02, m as u16, ram, 0);
         };
