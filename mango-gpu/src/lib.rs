@@ -1590,7 +1590,7 @@ impl GpuRenderer {
 }
 
 /// The emulation thread's time in each part, since the renderer was made (diagnostics:
-/// `examples/gpucost.rs` in mango-test).
+/// `perf/gpucost.rs` in mango-test).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Times {
     pub draw: std::time::Duration,

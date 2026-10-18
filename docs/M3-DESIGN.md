@@ -274,7 +274,7 @@ under 1%, or the check moves to the slow path.
 4. Indirect, fog, the programmable blend path, EFB-to-texture copies: gxtest2, then WW and Melee.
 5. Scale 2x/3x, then the review frames.
 6. The fallback and device-lost paths, tested by forcing them (done, 66fd1a2).
-7. Measure before speed work (done, 130d429): `examples/gpucost` (Wind Waker, fields 1100-1200).
+7. Measure before speed work (done, 130d429): `mango-test/perf/gpucost.rs` (Wind Waker, fields 1100-1200).
    mango-gpu's cost is all on the CPU side. Two exact fixes took it from 67 to 38 ms a field:
    snapshot runs, and copy readback limited to the lines reached.
 8. GPU-resident EFB-to-texture copies (the proposal above, once approved).

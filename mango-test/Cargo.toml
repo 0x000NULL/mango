@@ -28,3 +28,12 @@ clap = { version = "4", features = ["derive"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 png = "0.18"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+# Measurements (M3-DESIGN, PROGRESS). examples/ itself is local scratch, never committed.
+[[example]]
+name = "gpucost"
+path = "perf/gpucost.rs"
+
+[[example]]
+name = "startup"
+path = "perf/startup.rs"
