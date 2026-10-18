@@ -2,7 +2,7 @@
 //! PNG was reviewed (never committed). Regression anchors, not correctness claims.
 //! The discs come from `MANGO_ROMS` (read only); without it these tests skip.
 
-use mango_test::{Press, frame, frame_hash, roms_dir, run_with_input};
+use mango_test::{Press, frame, frame_hash, pcm_hash, roms_dir, run_field, run_with_input};
 
 /// The frame hash of `disc` (a path under MANGO_ROMS, as in its MANIFEST) after `fields`, with
 /// `presses` (`--press` syntax) on port 1.
@@ -26,13 +26,28 @@ fn wind_waker_title_screen() {
 }
 
 /// The title screen after the no-memory-card prompts (A, A) and Start through the opening movie
-/// (approved 2026-10-17).
+/// (approved 2026-10-17), at field 1900; and the sound of fields 0-2400 (the prompts' sounds, the
+/// movie's music, the title), listened to and approved on 2026-10-18 at b0b30c1.
 #[test]
 fn melee_title_screen() {
     let disc = "Super Smash Bros. Melee (v1.00)/Super Smash Bros. Melee (v1.00).iso";
-    if let Some(hash) = title_hash(disc, 1900, &["400:A", "700:A", "1300:START"]) {
-        assert_eq!(hash, "0a1e3736f7c51258");
+    let Some(dir) = roms_dir() else {
+        eprintln!("MANGO_ROMS is unset: skipping {disc}");
+        return;
+    };
+    let presses: Vec<Press> = ["400:A", "700:A", "1300:START"].iter().map(|p| p.parse().unwrap()).collect();
+    let mut gc = mango_test::boot(&dir.join(disc)).unwrap();
+    let mut sound = Vec::new();
+    // From field 0, as mango-test --wav hashes it (the boot's own time is not part of it).
+    gc.drain_audio(&mut Vec::new());
+    while gc.fields < 2400 {
+        run_field(&mut gc, &presses).unwrap();
+        gc.drain_audio(&mut sound);
+        if gc.fields == 1900 {
+            assert_eq!(format!("{:016x}", frame_hash(&frame(&gc))), "0a1e3736f7c51258");
+        }
     }
+    assert_eq!(format!("{:016x}", pcm_hash(&sound)), "dcf5c4bb9daebc10");
 }
 
 /// M4's scripted run into a match (approved 2026-10-18): past the prompts and the title, 1-P
