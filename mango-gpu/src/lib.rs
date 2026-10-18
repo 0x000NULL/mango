@@ -68,6 +68,56 @@ const CLEAR_BYTES: u64 = 32;
 /// The initial and maximum z: 0xFFFFFF over 2^24.
 const Z_FAR: f32 = 16_777_215.0 / 16_777_216.0;
 
+macro_rules! timed {
+    ($self:ident.$field:ident, $e:expr) => {{
+        let t = std::time::Instant::now();
+        let r = $e;
+        $self.times.lock().unwrap().$field += t.elapsed();
+        r
+    }};
+}
+
+/// Whether triangle `t` covers an output pixel in `rect` (1x, inclusive) that run `run` already
+/// covered (`cover` holds each output pixel's last run, at the render scale); with `mark`,
+/// records its pixels as the run's instead. Coverage is the shader's (`covered` at the output
+/// pixel's centre), taken a little generously: a centre whose edge value is within rounding of
+/// zero counts as covered whatever the top-left rule says, so whatever a GPU's own evaluation
+/// order makes of it, no overlap is missed (a false one only costs a snapshot).
+fn covers_run(cover: &mut [u32], run: u32, scale: u32, t: &[geom::ScreenVertex; 3], rect: [u32; 4], mark: bool) -> bool {
+    let s = scale as usize;
+    let w = EFB_WIDTH * s;
+    let edges = [(1, 2), (2, 0), (0, 1)].map(|(a, b): (usize, usize)| {
+        let (ax, ay, bx, by) = (t[a].x, t[a].y, t[b].x, t[b].y);
+        let (dx, dy) = (bx - ax, by - ay);
+        (ax, ay, dx, dy)
+    });
+    let sf = s as f32;
+    for py in rect[1] as usize * s..(rect[3] as usize + 1) * s {
+        let fy = (py as f32 + 0.5) / sf;
+        for px in rect[0] as usize * s..(rect[2] as usize + 1) * s {
+            let fx = (px as f32 + 0.5) / sf;
+            let inside = edges.iter().all(|&(ax, ay, dx, dy)| {
+                // uber.wgsl's edge(), in f32 differences as the shader takes them; the
+                // products in f64, with their f32 rounding as the margin.
+                let (p, q) = (dx as f64 * (fy - ay) as f64, dy as f64 * (fx - ax) as f64);
+                let v = p - q;
+                let margin = (p.abs() + q.abs()) * 2.0f64.powi(-22);
+                v >= -margin
+            });
+            if !inside {
+                continue;
+            }
+            let c = &mut cover[py * w + px];
+            if mark {
+                *c = run;
+            } else if *c == run {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// What a pipeline is built for: the pixel engine's fixed-function state.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct PipeKey {
@@ -193,6 +243,13 @@ pub struct GpuRenderer {
     hash_memo: HashMap<(usize, usize), u64>,
     tex_groups: HashMap<[u32; 8], wgpu::BindGroup>,
     flushes: u64,
+    /// The programmable path's open run of triangles that share one destination snapshot: the
+    /// index of its `Cmd::Snapshot`. Each output pixel's entry in `cover` is the run that last
+    /// covered it (`cover_run` is the open one), so a triangle that would read a pixel its own
+    /// run wrote starts a new run.
+    segment: Option<usize>,
+    cover: Vec<u32>,
+    cover_run: u32,
     /// Whether EFB-to-texture copies write RAM (on by default). The tee harness turns it off:
     /// there mango-sw's copies are RAM's, and the GPU decodes them as any texture.
     pub writes_ram: bool,
@@ -206,6 +263,8 @@ pub struct GpuRenderer {
     pub draws: u64,
     pub texture_uploads: u64,
     pub copies: u64,
+    /// Shared, so a caller keeps a handle after installing the renderer.
+    pub times: Arc<Mutex<Times>>,
 }
 
 fn align(n: u64, to: u64) -> u64 {
@@ -480,6 +539,9 @@ impl GpuRenderer {
             hash_memo: HashMap::new(),
             tex_groups: HashMap::new(),
             flushes: 0,
+            segment: None,
+            cover: vec![0; EFB_WIDTH * EFB_HEIGHT * (scale * scale) as usize],
+            cover_run: 0,
             writes_ram: true,
             sync_frames: false,
             jobs: Vec::new(),
@@ -487,6 +549,7 @@ impl GpuRenderer {
             draws: 0,
             texture_uploads: 0,
             copies: 0,
+            times: Arc::default(),
         };
         // Id 0: what an unused map binds (never sampled).
         let white = r.upload(1, 1, &[vec![255; 4]]);
@@ -556,6 +619,10 @@ impl GpuRenderer {
     /// The texture map `m` reads for this draw: from the cache, or decoded (mango-sw's texel
     /// decoding) and uploaded. Returns its id and the deepest level uploaded.
     fn texture(&mut self, state: &GxState, ram: &[u8], m: usize) -> (u32, u32) {
+        timed!(self.textures, self.texture_untimed(state, ram, m))
+    }
+
+    fn texture_untimed(&mut self, state: &GxState, ram: &[u8], m: usize) -> (u32, u32) {
         let map = TexMap::new(state, m);
         let top = map.top_level();
         let len = map.bytes(top);
@@ -621,6 +688,7 @@ impl GpuRenderer {
         let mut b: Vec<u8> = color.iter().flat_map(|c| c.to_le_bytes()).collect();
         b.extend([z, 0.0, 0.0, 0.0].iter().flat_map(|c| c.to_le_bytes()));
         let uniform = self.push_uniform(&b);
+        self.segment = None;
         self.cmds.push(Cmd::Clear { uniform, scissor });
     }
 
@@ -865,6 +933,10 @@ impl GpuRenderer {
 
     /// Upload the batch and record it (and `then`, a copy, after it) in one submission.
     fn flush(&mut self, then: Option<&dyn Fn(&GpuRenderer, &mut wgpu::CommandEncoder)>) {
+        timed!(self.flush, self.flush_untimed(then))
+    }
+
+    fn flush_untimed(&mut self, then: Option<&dyn Fn(&GpuRenderer, &mut wgpu::CommandEncoder)>) {
         let dev = self.gpu.device.clone();
         let queue = self.gpu.queue.clone();
         let grow = |buf: &mut Option<wgpu::Buffer>, need: u64, usage: wgpu::BufferUsages, label: &str| {
@@ -1009,11 +1081,22 @@ impl GpuRenderer {
         if let Some(f) = then {
             f(self, &mut enc);
         }
-        queue.submit([enc.finish()]);
+        {
+            let mut t = self.times.lock().unwrap();
+            for c in &self.cmds {
+                match c {
+                    Cmd::Snapshot { .. } => t.snapshots += 1,
+                    _ => t.draw_calls += 1,
+                }
+            }
+            t.passes += self.cmds.iter().enumerate().filter(|&(i, c)| !matches!(c, Cmd::Snapshot { .. }) && (i == 0 || matches!(self.cmds[i - 1], Cmd::Snapshot { .. }))).count() as u64;
+        }
+        timed!(self.submit, queue.submit([enc.finish()]));
         self.verts.clear();
         self.planes.clear();
         self.uniforms.clear();
         self.cmds.clear();
+        self.segment = None;
         self.hash_memo.clear();
         self.flushes += 1;
         self.evict();
@@ -1093,36 +1176,57 @@ impl GpuRenderer {
     }
 
     /// A texture's level 0 read back (synchronously), `bpp` bytes a texel, rows packed.
-    fn read_texture(&self, texture: &wgpu::Texture, aspect: wgpu::TextureAspect, w: u32, h: u32, bpp: u32) -> Vec<u8> {
-        let row = align((w * bpp) as u64, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64);
+    /// Rows `y0..y1` (at the render scale) of the EFB's color and, when asked, all of its depth
+    /// (wgpu copies a depth texture only whole), read back in one submission: tightly packed, 4
+    /// bytes a pixel.
+    fn read_efb_rows(&self, y0: u32, y1: u32, with_depth: bool) -> (Vec<u8>, Vec<u8>) {
+        let w = EFB_WIDTH as u32 * self.scale;
+        let row = align(w as u64 * 4, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64);
         let dev = &self.gpu.device;
-        let buf = dev.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback"),
-            size: row * h as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let planes: Vec<(&wgpu::Texture, wgpu::TextureAspect)> = [(&self.efb, wgpu::TextureAspect::All)]
+            .into_iter()
+            .chain(with_depth.then_some((&self.efb_depth, wgpu::TextureAspect::DepthOnly)))
+            .collect();
         let mut enc = dev.create_command_encoder(&Default::default());
-        enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buf,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: Some(h) },
-            },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        );
+        let bufs: Vec<wgpu::Buffer> = planes
+            .iter()
+            .map(|&(texture, aspect)| {
+                let (y0, h) = if aspect == wgpu::TextureAspect::DepthOnly { (0, EFB_HEIGHT as u32 * self.scale) } else { (y0, y1 - y0) };
+                let buf = dev.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("efb readback"),
+                    size: row * h as u64,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                enc.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: y0, z: 0 }, aspect },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &buf,
+                        layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: Some(h) },
+                    },
+                    wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                );
+                buf
+            })
+            .collect();
         self.gpu.queue.submit([enc.finish()]);
-        let slice = buf.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        let _ = dev.poll(wgpu::PollType::wait_indefinitely());
-        let mapped = slice.get_mapped_range().expect("readback mapped");
-        let mut px = Vec::with_capacity((w * h * bpp) as usize);
-        for y in 0..h as usize {
-            px.extend_from_slice(&mapped[y * row as usize..y * row as usize + (w * bpp) as usize]);
+        for b in &bufs {
+            b.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         }
-        drop(mapped);
-        buf.unmap();
-        px
+        let _ = dev.poll(wgpu::PollType::wait_indefinitely());
+        let mut out = bufs.iter().map(|b| {
+            let mapped = b.slice(..).get_mapped_range().expect("readback mapped");
+            let h = (b.size() / row) as usize;
+            let mut px = Vec::with_capacity(w as usize * h * 4);
+            for y in 0..h {
+                px.extend_from_slice(&mapped[y * row as usize..y * row as usize + (w * 4) as usize]);
+            }
+            drop(mapped);
+            b.unmap();
+            px
+        });
+        let color = out.next().unwrap();
+        (color, out.next().unwrap_or_default())
     }
 
     /// Start an XFB entry's readback (once): a copy to a staging buffer and an async map.
@@ -1227,42 +1331,53 @@ impl GpuRenderer {
     }
 
     /// The EFB read back at 1x as mango-sw holds it: RGBA8 and 24-bit z.
-    fn read_efb(&self) -> (Vec<[u8; 4]>, Vec<u32>) {
-        let (w, h) = (EFB_WIDTH as u32 * self.scale, EFB_HEIGHT as u32 * self.scale);
-        let c = self.read_texture(&self.efb, wgpu::TextureAspect::All, w, h, 4);
-        let z = self.read_texture(&self.efb_depth, wgpu::TextureAspect::DepthOnly, w, h, 4);
-        // At a render scale, each EFB pixel is the rounded mean of its s x s samples (z: the
-        // top-left one), so RAM looks the same at every scale.
+    /// The EFB at 1x as mango-sw holds it, for an EFB-to-texture copy: only the lines the copy
+    /// can read (its source rectangle and the vertical filter's line on each side; the rest stay
+    /// zero), and depth only when the copy reads z. At a render scale each EFB pixel is the
+    /// rounded mean of its s x s samples (z: the top-left one), so RAM looks the same at every
+    /// scale.
+    fn read_efb(&self, state: &GxState) -> (Vec<[u8; 4]>, Vec<u32>) {
+        let (sy, h) = ((state.bp[0x49] >> 10) & 0x3FF, ((state.bp[0x4A] >> 10) & 0x3FF) + 1);
+        let (ly0, ly1) = (sy.saturating_sub(2).min(EFB_HEIGHT as u32 - 1), (sy + h + 2).min(EFB_HEIGHT as u32));
+        let with_depth = state.bp[0x43] & 7 == 3;
         let s = self.scale as usize;
-        let mut color = Vec::with_capacity(EFB_WIDTH * EFB_HEIGHT);
-        let mut depth = Vec::with_capacity(EFB_WIDTH * EFB_HEIGHT);
-        for y in 0..EFB_HEIGHT {
+        let w = EFB_WIDTH * s;
+        let (c, z) = self.read_efb_rows(ly0 * s as u32, ly1 * s as u32, with_depth);
+        let mut color = vec![[0u8; 4]; EFB_WIDTH * EFB_HEIGHT];
+        let mut depth = vec![0u32; if with_depth { EFB_WIDTH * EFB_HEIGHT } else { 0 }];
+        for y in ly0 as usize..ly1 as usize {
+            let by = (y - ly0 as usize) * s;
             for x in 0..EFB_WIDTH {
-                let mut acc = [0u32; 4];
-                for dy in 0..s {
-                    for dx in 0..s {
-                        let o = ((y * s + dy) * w as usize + x * s + dx) * 4;
-                        for i in 0..4 {
-                            acc[i] += c[o + i] as u32;
+                let px = &mut color[y * EFB_WIDTH + x];
+                if s == 1 {
+                    let o = (by * w + x) * 4;
+                    px.copy_from_slice(&c[o..o + 4]);
+                } else {
+                    let mut acc = [0u32; 4];
+                    for dy in 0..s {
+                        for dx in 0..s {
+                            let o = ((by + dy) * w + x * s + dx) * 4;
+                            for i in 0..4 {
+                                acc[i] += c[o + i] as u32;
+                            }
                         }
                     }
+                    let n = (s * s) as u32;
+                    *px = acc.map(|v| ((v + n / 2) / n) as u8);
                 }
-                let n = (s * s) as u32;
-                color.push(acc.map(|v| ((v + n / 2) / n) as u8));
-                let o = ((y * s) * w as usize + x * s) * 4;
-                let d = f32::from_le_bytes([z[o], z[o + 1], z[o + 2], z[o + 3]]);
-                depth.push((d * 16_777_216.0).round() as u32);
+                if with_depth {
+                    let o = (y * s * w + x * s) * 4;
+                    let d = f32::from_le_bytes([z[o], z[o + 1], z[o + 2], z[o + 3]]);
+                    depth[y * EFB_WIDTH + x] = (d * 16_777_216.0).round() as u32;
+                }
             }
         }
         (color, depth)
     }
 }
 
-impl Renderer for GpuRenderer {
-    fn draw(&mut self, state: &GxState, ram: &[u8], prim: Primitive, vertices: &[Vertex]) {
-        if let Some(sw) = self.fallen_back() {
-            return sw.draw(state, ram, prim, vertices);
-        }
+impl GpuRenderer {
+    fn gpu_draw(&mut self, state: &GxState, ram: &[u8], prim: Primitive, vertices: &[Vertex]) {
         let tris = geom::triangles(state, prim, vertices);
         if tris.is_empty() {
             return;
@@ -1322,16 +1437,20 @@ impl Renderer for GpuRenderer {
             let block = self.draw_block(state, &tops, PE_SKIP_ALPHA_TEST);
             let uniform = self.push_uniform(&block);
             let depth_key = PipeKey { blend: None, write_mask: 0, ..key };
+            self.segment = None;
             self.cmds.push(Cmd::Draw { key: depth_key, first, count, uniform, scissor, blend_constant, textures });
             color_key = PipeKey { depth_compare: Some(2), depth_write: false, ..key };
         }
         if !programmable {
             let block = self.draw_block(state, &tops, 0);
             let uniform = self.push_uniform(&block);
+            self.segment = None;
             self.cmds.push(Cmd::Draw { key: color_key, first, count, uniform, scissor, blend_constant, textures });
             return;
         }
-        // The programmable path, a triangle at a time so that each sees the ones before it.
+        // The programmable path: each triangle must see the ones before it in its destination.
+        // Triangles whose pixels do not overlap share one snapshot (taken before the first, over
+        // all of their boxes) and one draw call; an overlap starts a new run.
         let block = self.draw_block(state, &tops, PE_PROGRAMMABLE);
         let uniform = self.push_uniform(&block);
         let prog_key = PipeKey { blend: None, write_mask: 0b1111, ..color_key };
@@ -1343,15 +1462,36 @@ impl Renderer for GpuRenderer {
             if bx0 > bx1 || by0 > by1 {
                 continue;
             }
-            self.cmds.push(Cmd::Snapshot { rect: [bx0 as u32, by0 as u32, bx1 as u32, by1 as u32] });
-            self.cmds.push(Cmd::Draw { key: prog_key, first: first + 6 * i as u32, count: 6, uniform, scissor, blend_constant, textures });
+            let rect = [bx0 as u32, by0 as u32, bx1 as u32, by1 as u32];
+            if self.segment.is_some() && covers_run(&mut self.cover, self.cover_run, self.scale, t, rect, false) {
+                self.segment = None;
+            }
+            match self.segment {
+                Some(at) => {
+                    let Cmd::Snapshot { rect: r } = &mut self.cmds[at] else { unreachable!() };
+                    *r = [r[0].min(rect[0]), r[1].min(rect[1]), r[2].max(rect[2]), r[3].max(rect[3])];
+                }
+                None => {
+                    self.cover_run += 1;
+                    self.segment = Some(self.cmds.len());
+                    self.cmds.push(Cmd::Snapshot { rect });
+                }
+            }
+            covers_run(&mut self.cover, self.cover_run, self.scale, t, rect, true);
+            let tri_first = first + 6 * i as u32;
+            if let Some(Cmd::Draw { key, first: f, count: c, uniform: u, .. }) = self.cmds.last_mut()
+                && *key == prog_key
+                && *u == uniform
+                && *f + *c == tri_first
+            {
+                *c += 6;
+            } else {
+                self.cmds.push(Cmd::Draw { key: prog_key, first: tri_first, count: 6, uniform, scissor, blend_constant, textures });
+            }
         }
     }
 
-    fn efb_copy(&mut self, state: &GxState, ram: &mut [u8]) {
-        if let Some(sw) = self.fallen_back() {
-            return sw.efb_copy(state, ram);
-        }
+    fn gpu_efb_copy(&mut self, state: &GxState, ram: &mut [u8]) {
         self.copies += 1;
         let cmd = state.bp[0x52];
         if cmd & (1 << 14) != 0 {
@@ -1360,7 +1500,7 @@ impl Renderer for GpuRenderer {
             // An EFB-to-texture copy: the EFB read back, through mango-sw's own copy into RAM,
             // where the texture cache finds it like any texture (its clear is done here, below).
             self.flush(None);
-            let (mut color, mut depth) = self.read_efb();
+            let (mut color, mut depth) = self.read_efb(state);
             let mut st = state.clone();
             st.bp[0x52] &= !(1 << 11);
             mango_sw::efb_copy(&st, ram, &mut color, &mut depth);
@@ -1378,17 +1518,11 @@ impl Renderer for GpuRenderer {
         self.flush(None);
     }
 
-    fn bp_written(&mut self, state: &GxState, ram: &mut [u8], reg: u8) {
-        if let Some(sw) = self.fallen_back() {
-            return sw.bp_written(state, ram, reg);
-        }
+    fn gpu_bp_written(&mut self, state: &GxState, ram: &mut [u8], reg: u8) {
         self.shadow.bp_written(state, ram, reg);
     }
 
-    fn frame(&mut self, layout: &ScanLayout, ram: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-        if let Some(sw) = self.fallen_back() {
-            return sw.frame(layout, ram);
-        }
+    fn gpu_frame(&mut self, layout: &ScanLayout, ram: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         if !layout.enabled {
             return None;
         }
@@ -1441,6 +1575,58 @@ impl Renderer for GpuRenderer {
     }
 }
 
+/// The emulation thread's time in each part, since the renderer was made (diagnostics:
+/// `examples/gpucost.rs` in mango-test).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Times {
+    pub draw: std::time::Duration,
+    pub textures: std::time::Duration,
+    pub flush: std::time::Duration,
+    pub xfb_copy: std::time::Duration,
+    pub texture_copy: std::time::Duration,
+    pub frame: std::time::Duration,
+    /// Within flush: the queue's submit, and the counts of what it encoded.
+    pub submit: std::time::Duration,
+    pub passes: u64,
+    pub draw_calls: u64,
+    pub snapshots: u64,
+}
+
+
+impl Renderer for GpuRenderer {
+    fn draw(&mut self, state: &GxState, ram: &[u8], prim: Primitive, vertices: &[Vertex]) {
+        if let Some(sw) = self.fallen_back() {
+            return sw.draw(state, ram, prim, vertices);
+        }
+        timed!(self.draw, self.gpu_draw(state, ram, prim, vertices))
+    }
+
+    fn efb_copy(&mut self, state: &GxState, ram: &mut [u8]) {
+        if let Some(sw) = self.fallen_back() {
+            return sw.efb_copy(state, ram);
+        }
+        if state.bp[0x52] & (1 << 14) != 0 {
+            timed!(self.xfb_copy, self.gpu_efb_copy(state, ram))
+        } else {
+            timed!(self.texture_copy, self.gpu_efb_copy(state, ram))
+        }
+    }
+
+    fn bp_written(&mut self, state: &GxState, ram: &mut [u8], reg: u8) {
+        if let Some(sw) = self.fallen_back() {
+            return sw.bp_written(state, ram, reg);
+        }
+        self.gpu_bp_written(state, ram, reg)
+    }
+
+    fn frame(&mut self, layout: &ScanLayout, ram: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+        if let Some(sw) = self.fallen_back() {
+            return sw.frame(layout, ram);
+        }
+        timed!(self.frame, self.gpu_frame(layout, ram))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1470,6 +1656,24 @@ mod tests {
         let c = clear.types.iter().find(|(_, t)| t.name.as_deref() == Some("Clear")).unwrap().1;
         let naga::TypeInner::Struct { span, .. } = c.inner else { panic!() };
         assert_eq!(span as u64, CLEAR_BYTES);
+    }
+
+    #[test]
+    fn runs_split_only_where_pixels_overlap() {
+        let v = |x: f32, y: f32| geom::ScreenVertex { x, y, z: 0.0, attr: [0.0; geom::N_ATTR] };
+        // A quad's two triangles (positive area, y down) share an edge but no pixel.
+        let a = [v(1.0, 1.0), v(11.0, 1.0), v(11.0, 8.0)];
+        let b = [v(1.0, 1.0), v(11.0, 8.0), v(1.0, 8.0)];
+        let rect = [1, 1, 10, 7];
+        for scale in [1, 2, 3, 4] {
+            let mut cover = vec![0; EFB_WIDTH * EFB_HEIGHT * (scale * scale) as usize];
+            assert!(!covers_run(&mut cover, 1, scale, &a, rect, false));
+            covers_run(&mut cover, 1, scale, &a, rect, true);
+            assert!(!covers_run(&mut cover, 1, scale, &b, rect, false), "scale {scale}: the quad's halves overlap");
+            assert!(covers_run(&mut cover, 1, scale, &a, rect, false), "scale {scale}: a triangle must overlap itself");
+            // A later run never sees the earlier one's pixels.
+            assert!(!covers_run(&mut cover, 2, scale, &a, rect, false));
+        }
     }
 
     #[test]
