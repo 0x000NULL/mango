@@ -3,7 +3,9 @@
  * rate). One period of a sine, 64 stereo samples (left the tone, right half of it inverted), made
  * by an integer oscillator and repeated 16 times into a 4 KB buffer, is played by the audio DMA
  * over and over: 60 fields at 32 kHz (a 500 Hz tone), then 60 fields at 48 kHz (750 Hz). It counts
- * the AIDINTs each half and checks them against the time, then keeps playing at 48 kHz. */
+ * the AIDINTs each half and checks them against the time, then keeps playing at 48 kHz.
+ * First it checks that AISCNT counts output samples at 48 kHz against the time base (40.5 MHz,
+ * Gekko manual 2.1.2.4) whatever AICR bits 1 and 6 say: Melee's AI calibration needs that. */
 #include "mrt.h"
 
 #define DSP_BASE 0xCC005000u
@@ -13,9 +15,13 @@
 #define AUDIO_DMA_CTL REG16(DSP_BASE + 0x36)
 #define AUDIO_DMA_LEFT REG16(DSP_BASE + 0x3A)
 #define AICR REG32(0xCC006C00u)
+#define AISCNT REG32(0xCC006C08u)
 
 #define CSR_AIDINT 0x0008
 #define CSR_KEEP 0x0154 /* HALT and the three masks: written back as they are */
+#define AICR_PSTAT 0x01
+#define AICR_AFR 0x02
+#define AICR_SCRESET 0x20
 #define AICR_DSP_32K 0x40
 
 #define PERIOD 64
@@ -75,11 +81,34 @@ static int count_blocks(int fields) {
     return blocks;
 }
 
+static u32 time_base(void) {
+    u32 t;
+    __asm__ volatile("mftb %0" : "=r"(t));
+    return t;
+}
+
+/* AISCNT over ten fields, against the time base: 48000 / 40500000 = 64 / 54000 a tick. */
+static void counter_rate(u32 bits) {
+    AICR = bits | AICR_PSTAT | AICR_SCRESET;
+    u32 t0 = time_base(), c0 = AISCNT;
+    for (int f = 0; f < 10; f++)
+        vi_wait_field();
+    u32 t1 = time_base(), c1 = AISCNT;
+    s32 want = (s32)((t1 - t0) * 64u / 54000u), got = (s32)(c1 - c0);
+    mtty_printf("audiotest: AICR %02x: %d samples, want %d\n", bits, got, want);
+    CHECK(got - want <= 2 && want - got <= 2);
+    AICR = 0;
+}
+
 int main(void) {
     mtty_init();
     xfb_rect(0, 0, XFB_WIDTH, XFB_HEIGHT, 0xF4EFE3);
     vi_init();
     make_tone();
+    counter_rate(0);
+    counter_rate(AICR_DSP_32K);
+    counter_rate(AICR_AFR);
+    counter_rate(AICR_AFR | AICR_DSP_32K);
     mtty_puts("audiotest: 500 Hz at 32 kHz\n");
     play(1);
     /* 60 fields are 1.001 s: 32000 / 1024 x 1.001 = 31.3 blocks. */

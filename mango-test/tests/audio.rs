@@ -1,6 +1,6 @@
 //! M5's audio gate for our own programs: audiotest plays a tone through the audio DMA at 32 kHz,
 //! then at 48 kHz, and checks the AIDINTs against the time. Its sound is hashed (xxh3 of the 48 kHz
-//! PCM, `pcm_hash`) over its first 150 fields; the hash is pinned once the FLAC has been heard.
+//! PCM, `pcm_hash`) over its first 200 fields; the hash is pinned once the FLAC has been heard.
 
 use mango_core::tty;
 use mango_test::{pcm_hash, repo_root, run_field};
@@ -9,7 +9,7 @@ use mango_test::{pcm_hash, repo_root, run_field};
 fn audiotest_plays_at_both_rates() {
     let mut gc = mango_test::boot(&repo_root().join("tests/roms/bin/audiotest.iso")).unwrap();
     let mut sound = Vec::new();
-    for _ in 0..150 {
+    for _ in 0..200 {
         run_field(&mut gc, &[]).unwrap();
         gc.drain_audio(&mut sound);
     }
@@ -19,8 +19,8 @@ fn audiotest_plays_at_both_rates() {
     let want = gc.cpu.cycles / mango_core::audio::CYCLES_PER_FRAME;
     assert!(want - sound.len() as u64 <= 3, "{} frames for {want}", sound.len());
     // Both tones are there: the left channel's peak, and its sign changes over half a second
-    // (0.25-0.75 s is the 32 kHz part, the last 0.5 s the 48 kHz part).
-    let (first, second) = (&sound[12_000..36_000], &sound[sound.len() - 24_000..]);
+    // (0.9-1.4 s is the 32 kHz part, after the counter checks, the last 0.5 s the 48 kHz part).
+    let (first, second) = (&sound[43_200..67_200], &sound[sound.len() - 24_000..]);
     for (part, hz) in [(first, 500), (second, 750)] {
         let peak = part.iter().map(|f| f[0].unsigned_abs()).max().unwrap();
         assert!((11_500..=12_500).contains(&peak), "{hz} Hz: peak {peak}");
