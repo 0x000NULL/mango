@@ -6,9 +6,15 @@
 //! Needs a GPU, so it runs only with MANGO_GPU=1 (the Windows runner's dispatch-only job,
 //! or by hand); the titles also need MANGO_ROMS. Each check runs mango-sw and mango-gpu side by
 //! side in one emulation (`boot_tee`).
+//!
+//! On the development PC (`exact`) every checkpoint must also be mango-sw's frame byte for byte (
+//! 2026-10-18): the shader's arithmetic is mango-sw's f32 there. The PSNR thresholds stay the
+//! gate on other machines (the Mac, phones). A driver update that breaks exactness fails here
+//! and is investigated, never skipped.
 
-use mango_test::{Press, Psnr, boot_tee, frame, frame_hash, gpu_frame, psnr, repo_root, roms_dir, run_field};
+use mango_test::{Frame, Press, Psnr, boot_tee, frame, frame_hash, gpu_frame, psnr, repo_root, roms_dir, run_field};
 use std::path::Path;
+use std::sync::OnceLock;
 
 const OURS: (f64, f64) = (40.0, 30.0);
 const TITLES: (f64, f64) = (35.0, 25.0);
@@ -21,9 +27,41 @@ fn gpu() -> bool {
     on
 }
 
+/// Whether mango-gpu must give mango-sw's frames byte for byte here: the development PC's RTX 5060 Ti
+/// (10DE:2D04) on Vulkan. Prints the adapter and its driver once.
+fn exact() -> bool {
+    static EXACT: OnceLock<bool> = OnceLock::new();
+    *EXACT.get_or_init(|| {
+        let r = mango_gpu::GpuRenderer::new().unwrap();
+        let a = r.adapter();
+        let exact = a.vendor == 0x10DE && a.device == 0x2D04 && format!("{:?}", a.backend) == "Vulkan";
+        println!("GPU: {a}; frames must be mango-sw's byte for byte: {exact}");
+        exact
+    })
+}
+
+/// The gate for one checkpoint: `(whole, tile)` dB everywhere, and on an `exact` adapter the
+/// very same bytes.
+fn gate(name: &str, sw: &Frame, gpu: &Frame, (whole, tile): (f64, f64)) -> Psnr {
+    let p = psnr(sw, gpu).unwrap();
+    println!("{name}: {p}");
+    assert!(p.whole >= whole && p.worst_tile >= tile, "{name}: {p}; the gate is {whole} / {tile} dB");
+    if exact() && sw.rgba != gpu.rgba {
+        let n = sw.rgba.chunks(4).zip(gpu.rgba.chunks(4)).filter(|(a, b)| a != b).count();
+        let i = sw.rgba.chunks(4).zip(gpu.rgba.chunks(4)).position(|(a, b)| a != b).unwrap();
+        let (x, y) = (i as u32 % sw.width, i as u32 / sw.width);
+        panic!(
+            "{name}: {n} pixels differ from mango-sw on an exact adapter, the first at ({x}, {y}): {:?} against {:?}",
+            &gpu.rgba[4 * i..4 * i + 4],
+            &sw.rgba[4 * i..4 * i + 4]
+        );
+    }
+    p
+}
+
 /// Runs `path` for `fields` with both renderers; checks mango-sw's frame is still its golden
-/// and mango-gpu's meets `(whole, tile)`.
-fn check(path: &Path, fields: u32, presses: &[&str], golden: &str, (whole, tile): (f64, f64)) -> Psnr {
+/// and mango-gpu's passes the `gate`.
+fn check(path: &Path, fields: u32, presses: &[&str], golden: &str, limits: (f64, f64)) -> Psnr {
     let presses: Vec<Press> = presses.iter().map(|p| p.parse().unwrap()).collect();
     let mut gc = boot_tee(path).unwrap();
     for _ in 0..fields {
@@ -31,10 +69,7 @@ fn check(path: &Path, fields: u32, presses: &[&str], golden: &str, (whole, tile)
     }
     let sw = frame(&gc);
     assert_eq!(format!("{:016x}", frame_hash(&sw)), golden, "mango-sw's frame moved under the tee");
-    let p = psnr(&sw, &gpu_frame(&mut gc)).unwrap();
-    println!("{}: {p}", path.display());
-    assert!(p.whole >= whole && p.worst_tile >= tile, "{}: {p}; the gate is {whole} / {tile} dB", path.display());
-    p
+    gate(&path.display().to_string(), &sw, &gpu_frame(&mut gc), limits)
 }
 
 #[test]
@@ -76,9 +111,7 @@ fn gpu_alone_with_deferred_frames() {
         }
         // Its fallback would pass this trivially.
         assert_eq!(device.why(), None, "{name}: mango-gpu gave up");
-        let p = psnr(&sw, &last.unwrap()).unwrap();
-        println!("{name} alone, deferred: {p}");
-        assert!(p.whole >= OURS.0 && p.worst_tile >= OURS.1, "{name} alone, deferred: {p}");
+        gate(&format!("{name} alone, deferred"), &sw, &last.unwrap(), OURS);
     }
 }
 
@@ -168,9 +201,7 @@ fn gpu_alone_cpu_sees_mango_sws_copies() {
         let at = u32::from_str_radix(line.split(' ').next().unwrap(), 16).unwrap() as usize;
         assert!(gc.bus.ram[at..at + len] == sw.bus.ram[at..at + len], "RAM at {at:08x}");
     }
-    let p = psnr(&frame(&sw), &last.unwrap()).unwrap();
-    println!("gxtest4 alone: {p}");
-    assert!(p.whole >= OURS.0 && p.worst_tile >= OURS.1, "gxtest4 alone: {p}");
+    gate("gxtest4 alone", &frame(&sw), &last.unwrap(), OURS);
 }
 
 /// A texture the CPU rewrites between two draws in one flush window (gxtest5): mango-gpu alone
@@ -194,9 +225,7 @@ fn gpu_alone_sees_a_texture_the_cpu_rewrote() {
     let o = ((80 * last.width + 224) * 4) as usize;
     let green = [last.rgba[o], last.rgba[o + 1], last.rgba[o + 2]];
     assert!(green[1] > 200 && green[0] < 60 && green[2] < 60, "the second quad: {green:?}");
-    let p = psnr(&frame(&sw), &last).unwrap();
-    println!("gxtest5 alone: {p}");
-    assert!(p.whole >= OURS.0 && p.worst_tile >= OURS.1, "gxtest5 alone: {p}");
+    gate("gxtest5 alone", &frame(&sw), &last, OURS);
 }
 
 /// The pipeline cache only changes timing: gxtest3 (seven pipelines) with no cache file, with
