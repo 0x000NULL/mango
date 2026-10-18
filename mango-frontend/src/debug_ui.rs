@@ -80,7 +80,10 @@ impl HotkeyMap {
 pub fn dump_io(c: &mut Console) {
     let g = &c.gc;
     println!("--- field {} (cycle {}) ---", g.fields, g.cpu.cycles);
-    println!("pc {:08X} lr {:08X} ctr {:08X} msr {:08X} srr0 {:08X} | PI INTMR {:08X}", g.cpu.pc, g.cpu.lr, g.cpu.ctr, g.cpu.msr, g.cpu.srr0, g.bus.pi.intmr);
+    println!(
+        "pc {:08X} lr {:08X} ctr {:08X} msr {:08X} srr0 {:08X} | PI INTMR {:08X}",
+        g.cpu.pc, g.cpu.lr, g.cpu.ctr, g.cpu.msr, g.cpu.srr0, g.bus.pi.intmr
+    );
     let l = g.bus.vi.layout();
     let (_, w, h) = c.frame();
     println!(

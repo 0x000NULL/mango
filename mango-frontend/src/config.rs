@@ -178,7 +178,19 @@ mod tests {
 
     #[test]
     fn headless_command_line_parses() {
-        let c = Cli::parse_from(["mango", "--headless", "--frames", "60", "--dump", "out.png", "--renderer", "gpu", "--scale", "2", "game.iso"]);
+        let c = Cli::parse_from([
+            "mango",
+            "--headless",
+            "--frames",
+            "60",
+            "--dump",
+            "out.png",
+            "--renderer",
+            "gpu",
+            "--scale",
+            "2",
+            "game.iso",
+        ]);
         assert!(c.headless);
         assert_eq!((c.frames, c.renderer, c.scale), (60, Some(RendererArg::Gpu), Some(2)));
         assert_eq!(c.dump, Some(PathBuf::from("out.png")));

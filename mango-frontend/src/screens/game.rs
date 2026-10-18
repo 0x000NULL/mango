@@ -948,7 +948,11 @@ mod tests {
         v.queue = false;
         assert_eq!(s.update(&enter, &v), Outcome::SetQueue(true));
         s.update(&act(Action::Down), &v);
-        assert_eq!((s.focus, s.update(&enter, &v)), (Item::Renderer, Outcome::SetRenderer(false)), "the GPU is on: Enter picks the software renderer");
+        assert_eq!(
+            (s.focus, s.update(&enter, &v)),
+            (Item::Renderer, Outcome::SetRenderer(false)),
+            "the GPU is on: Enter picks the software renderer"
+        );
         assert_eq!(s.update(&act(Action::Left), &v), Outcome::SetRenderer(true));
         assert_eq!(s.update(&act(Action::Right), &v), Outcome::SetRenderer(false));
         s.update(&act(Action::Down), &v);

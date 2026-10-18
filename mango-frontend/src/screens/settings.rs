@@ -15,8 +15,8 @@
 //! treat key presses as hotkeys.
 
 use crate::debug_ui::{Hotkey, HotkeyMap};
-use crate::input::{bit, label as button_label};
 use crate::glue::RendererKind;
+use crate::input::{bit, label as button_label};
 use crate::settings::{AudioMode, FfLimit, Pacing, PictureSize, ResumeMode, SCALES, ScreenFit, Settings};
 use crate::ui::canvas::{Canvas, Clip, round_rect_path, segs_to_path};
 use crate::ui::drawings::{self, Drawing, Geometry};
@@ -362,7 +362,16 @@ impl SettingsScreen {
             }
             1 => {
                 let mut v: Vec<Item> = (0..st.library_folders.len()).map(Item::Folder).collect();
-                v.extend([Item::AddFolder, Item::Device, Item::Audio, Item::Pacing, Item::FfLimit, Item::FrameQueue, Item::Jit, Item::ShaderCache]);
+                v.extend([
+                    Item::AddFolder,
+                    Item::Device,
+                    Item::Audio,
+                    Item::Pacing,
+                    Item::FfLimit,
+                    Item::FrameQueue,
+                    Item::Jit,
+                    Item::ShaderCache,
+                ]);
                 v
             }
             _ => vec![Item::Autosave, Item::OpenFolder, Item::Resume],
@@ -1237,7 +1246,9 @@ impl SettingsScreen {
         let (ix, iw) = (x + label_w + 14.0, w - label_w - 28.0);
         // words and the keycap, flowed to the width
         let mut toks: Vec<(Option<String>, bool)> = Vec::new();
-        for wd in "A game's own saves go on its memory card, written a moment after it saves, when you quit, or when you press".split_whitespace() {
+        for wd in
+            "A game's own saves go on its memory card, written a moment after it saves, when you quit, or when you press".split_whitespace()
+        {
             toks.push((Some(wd.to_string()), false));
         }
         toks.push((None, false));
@@ -1434,7 +1445,12 @@ impl SettingsScreen {
         cv.text(x + 34.0, y1, &shown, &st);
         let bw = widgets::button_width(cv, "Clear", None).max(120.0);
         widgets::button_secondary(cv, x + 34.0, y1 + 24.0, bw, "Clear", &PAPER);
-        self.hits.push(Hit { r: R { x: x + 34.0, y: y1 + 24.0, w: bw, h: c::BUTTON_H }, item: Item::ShaderCache, kind: HitKind::Activate, page: 1 });
+        self.hits.push(Hit {
+            r: R { x: x + 34.0, y: y1 + 24.0, w: bw, h: c::BUTTON_H },
+            item: Item::ShaderCache,
+            kind: HitKind::Activate,
+            page: 1,
+        });
         let end = y1 + 24.0 + c::BUTTON_H + 14.0;
         self.item_end(cv, Item::ShaderCache, x, w, top, end, 1) + 12.0
     }

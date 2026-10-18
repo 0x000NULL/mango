@@ -1393,8 +1393,8 @@ impl App {
                     padmap: &mut self.padmap,
                     hotkeys: &mut self.hotkeys,
                     audio_devices: &self.audio_devices,
-                cards_dir: &self.cards_dir,
-                shader_cache: self.shader_cache.as_deref(),
+                    cards_dir: &self.cards_dir,
+                    shader_cache: self.shader_cache.as_deref(),
                     rebinding: false,
                 };
                 self.settings_screen.render(&mut self.canvas, &ctx);
@@ -1862,7 +1862,8 @@ mod tests {
         app.render_game(1280, 800, false);
         let held = UiInput { down: vec![minifb::Key::X, minifb::Key::Left, minifb::Key::Q], ..UiInput::default() };
         app.update_game(&held, false).unwrap();
-        let pad = |app: &mut App| app.session.as_mut().unwrap().runner.with(|c| c.gc.bus.si.pads[0].map(|p| (p.buttons, p.stick, p.triggers)));
+        let pad =
+            |app: &mut App| app.session.as_mut().unwrap().runner.with(|c| c.gc.bus.si.pads[0].map(|p| (p.buttons, p.stick, p.triggers)));
         assert_eq!(
             pad(&mut app),
             Some((crate::input::A | crate::input::L, (32, 128), (224, 0))),

@@ -29,8 +29,7 @@ pub const ICON_48_PNG: &[u8] = include_bytes!("../../docs/branding/icons/png/man
 pub const ICON_128_PNG: &[u8] = include_bytes!("../../docs/branding/icons/png/mango-icon-128.png");
 
 /// The window icon (`icon::install`).
-pub const ICON: crate::icon::Icon =
-    crate::icon::Icon { ico: ICO, ico_name: "mango.ico", pngs: &[ICON_48_PNG, ICON_128_PNG], sprite: mark };
+pub const ICON: crate::icon::Icon = crate::icon::Icon { ico: ICO, ico_name: "mango.ico", pngs: &[ICON_48_PNG, ICON_128_PNG], sprite: mark };
 
 /// The controller for the Settings Controls page, and the Library's television.
 pub const CONTROLLER_CONTROLS: &str = include_str!("../assets/drawings/controller-controls.svg");

@@ -367,9 +367,22 @@ impl Default for BlockMemo {
 
 enum Cmd {
     /// Copy this EFB rectangle (1x pixels, inclusive) to `dst` for the programmable path.
-    Snapshot { rect: [u32; 4] },
-    Draw { key: PipeKey, first: u32, count: u32, uniform: u32, scissor: [u32; 4], blend_constant: f64, textures: [u32; 8] },
-    Clear { uniform: u32, scissor: [u32; 4] },
+    Snapshot {
+        rect: [u32; 4],
+    },
+    Draw {
+        key: PipeKey,
+        first: u32,
+        count: u32,
+        uniform: u32,
+        scissor: [u32; 4],
+        blend_constant: f64,
+        textures: [u32; 8],
+    },
+    Clear {
+        uniform: u32,
+        scissor: [u32; 4],
+    },
 }
 
 /// A decoded texture: what it was decoded from, and its levels on the GPU.
@@ -879,7 +892,10 @@ impl GpuRenderer {
         let tex_copy_layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("copy_tex"),
             entries: &[
-                compute(0, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
+                compute(
+                    0,
+                    wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                ),
                 compute(
                     1,
                     wgpu::BindingType::Texture {
@@ -1539,7 +1555,11 @@ impl GpuRenderer {
                     enc.copy_texture_to_texture(
                         wgpu::TexelCopyTextureInfo { texture: &self.efb, mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
                         wgpu::TexelCopyTextureInfo { texture: &self.dst, mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
-                        wgpu::Extent3d { width: (rect[2] - rect[0] + 1) * s, height: (rect[3] - rect[1] + 1) * s, depth_or_array_layers: 1 },
+                        wgpu::Extent3d {
+                            width: (rect[2] - rect[0] + 1) * s,
+                            height: (rect[3] - rect[1] + 1) * s,
+                            depth_or_array_layers: 1,
+                        },
                     );
                     at += 1;
                     continue;
@@ -1612,7 +1632,12 @@ impl GpuRenderer {
                     _ => t.draw_calls += 1,
                 }
             }
-            t.passes += self.cmds.iter().enumerate().filter(|&(i, c)| !matches!(c, Cmd::Snapshot { .. }) && (i == 0 || matches!(self.cmds[i - 1], Cmd::Snapshot { .. }))).count() as u64;
+            t.passes += self
+                .cmds
+                .iter()
+                .enumerate()
+                .filter(|&(i, c)| !matches!(c, Cmd::Snapshot { .. }) && (i == 0 || matches!(self.cmds[i - 1], Cmd::Snapshot { .. })))
+                .count() as u64;
         }
         timed!(self.submit, queue.submit([enc.finish()]));
         self.verts.clear();
@@ -1727,8 +1752,15 @@ impl GpuRenderer {
             self.pending.push_back(PendingCopy { copy: Target::Xfb { dest, stride, pairs, height: out_h }, id: 0, back, done });
             self.times.lock().unwrap().copies_recorded += 1;
         }
-        let entry =
-            XfbEntry { dest, stride, width: pair_w, height: out_h, texture, back: Arc::default(), ram_hash: ram_hash(ram, dest, out_h * stride) };
+        let entry = XfbEntry {
+            dest,
+            stride,
+            width: pair_w,
+            height: out_h,
+            texture,
+            back: Arc::default(),
+            ram_hash: ram_hash(ram, dest, out_h * stride),
+        };
         // A copy to the same place replaces the old one; overlapping ones are dropped.
         let end = dest + out_h * stride;
         self.xfb.retain(|e| e.dest + e.height * e.stride <= dest || e.dest >= end);
@@ -2078,7 +2110,12 @@ impl GpuRenderer {
         });
         let mut enc = dev.create_command_encoder(&Default::default());
         enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo { texture: &e.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyTextureInfo {
+                texture: &e.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
             wgpu::TexelCopyBufferInfo {
                 buffer: &buf,
                 layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: Some(h) },
@@ -2299,7 +2336,15 @@ impl GpuRenderer {
             });
             self.write_rgba(&texture, w, h, &px);
             let ram_hash = ram_hash(ram, x.dest, x.height * x.stride);
-            self.xfb.push(XfbEntry { dest: x.dest, stride: x.stride, width: x.width, height: x.height, texture, back: Arc::default(), ram_hash });
+            self.xfb.push(XfbEntry {
+                dest: x.dest,
+                stride: x.stride,
+                width: x.width,
+                height: x.height,
+                texture,
+                back: Arc::default(),
+                ram_hash,
+            });
         }
         Ok(())
     }
@@ -2337,7 +2382,11 @@ impl GpuRenderer {
                     wgpu::BindGroupLayoutEntry {
                         binding: 2,
                         visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
                         count: None,
                     },
                 ],
@@ -2350,7 +2399,12 @@ impl GpuRenderer {
             let pipeline = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("restore"),
                 layout: Some(&pl),
-                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_restore"), compilation_options: Default::default(), buffers: &[] },
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_restore"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
@@ -2512,7 +2566,8 @@ impl GpuRenderer {
             self.segment = None;
             // Straight after a draw with the same everything: one call (the same primitives in
             // the same order).
-            if let Some(Cmd::Draw { key: k, first: f, count: c, uniform: u, scissor: sc, blend_constant: b, textures: tx }) = self.cmds.last_mut()
+            if let Some(Cmd::Draw { key: k, first: f, count: c, uniform: u, scissor: sc, blend_constant: b, textures: tx }) =
+                self.cmds.last_mut()
                 && *k == color_key
                 && *u == uniform
                 && *sc == scissor
@@ -2554,7 +2609,8 @@ impl GpuRenderer {
                 mark_run(&mut self.cover, self.cover_run, self.scale, t, rect);
             }
             let tri_first = first + 6 * i as u32;
-            if let Some(Cmd::Draw { key, first: f, count: c, uniform: u, scissor: sc, blend_constant: b, textures: tx }) = self.cmds.last_mut()
+            if let Some(Cmd::Draw { key, first: f, count: c, uniform: u, scissor: sc, blend_constant: b, textures: tx }) =
+                self.cmds.last_mut()
                 && *key == prog_key
                 && *u == uniform
                 && *sc == scissor
@@ -2633,7 +2689,9 @@ impl GpuRenderer {
         }
         // The lines the pool does not hold come from RAM: land what is pending over them first.
         if !self.pending.is_empty() {
-            let held = |line: u32| self.xfb.iter().any(|e| line >= e.dest && line < e.dest + e.height * e.stride && (line - e.dest) % e.stride.max(1) == 0);
+            let held = |line: u32| {
+                self.xfb.iter().any(|e| line >= e.dest && line < e.dest + e.height * e.stride && (line - e.dest) % e.stride.max(1) == 0)
+            };
             let (mut lo, mut hi) = (u32::MAX, 0);
             for y in 0..layout.height {
                 let line = layout.line_address(y);
@@ -2738,7 +2796,6 @@ pub struct Times {
     pub copies_forced: u64,
     pub landing: std::time::Duration,
 }
-
 
 impl Drop for GpuRenderer {
     fn drop(&mut self) {
@@ -2872,8 +2929,13 @@ mod tests {
     /// Every shader parses and validates with naga (no GPU needed: CI's Linux runner has none).
     #[test]
     fn shaders_validate() {
-        for (name, src) in [("uber", include_str!("uber.wgsl")), ("clear", include_str!("clear.wgsl")), ("copy", include_str!("copy.wgsl")), ("copy_tex", include_str!("copy_tex.wgsl")), ("restore", include_str!("restore.wgsl"))]
-        {
+        for (name, src) in [
+            ("uber", include_str!("uber.wgsl")),
+            ("clear", include_str!("clear.wgsl")),
+            ("copy", include_str!("copy.wgsl")),
+            ("copy_tex", include_str!("copy_tex.wgsl")),
+            ("restore", include_str!("restore.wgsl")),
+        ] {
             let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}.wgsl: {}", e.emit_to_string(src)));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::default())
                 .validate(&module)
@@ -2957,9 +3019,14 @@ mod tests {
                     for px in 0..64 * s {
                         if cover[py * w + px] == 1 {
                             let (fx, fy) = ((px as f32 + 0.5) / scale as f32, (py as f32 + 0.5) / scale as f32);
-                            let (minx, maxx) = (t.iter().map(|v| v.x).fold(f32::MAX, f32::min), t.iter().map(|v| v.x).fold(f32::MIN, f32::max));
-                            let (miny, maxy) = (t.iter().map(|v| v.y).fold(f32::MAX, f32::min), t.iter().map(|v| v.y).fold(f32::MIN, f32::max));
-                            assert!(fx >= minx - 0.01 && fx <= maxx + 0.01 && fy >= miny - 0.01 && fy <= maxy + 0.01, "scale {scale}: ({px}, {py}) marked outside");
+                            let (minx, maxx) =
+                                (t.iter().map(|v| v.x).fold(f32::MAX, f32::min), t.iter().map(|v| v.x).fold(f32::MIN, f32::max));
+                            let (miny, maxy) =
+                                (t.iter().map(|v| v.y).fold(f32::MAX, f32::min), t.iter().map(|v| v.y).fold(f32::MIN, f32::max));
+                            assert!(
+                                fx >= minx - 0.01 && fx <= maxx + 0.01 && fy >= miny - 0.01 && fy <= maxy + 0.01,
+                                "scale {scale}: ({px}, {py}) marked outside"
+                            );
                         }
                     }
                 }
