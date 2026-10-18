@@ -363,6 +363,9 @@ impl Bus {
         if self.dsp.audio_due(self.now) {
             self.audio_pump();
         }
+        if self.dsp.zelda_request_due(self.now) {
+            self.dsp.zelda_request();
+        }
         if self.di.due(self.now) {
             self.di_complete();
         }

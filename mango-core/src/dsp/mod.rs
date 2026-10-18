@@ -10,6 +10,7 @@
 
 pub mod adpcm;
 pub mod ax;
+pub mod zelda;
 
 pub const DSP_BASE: u32 = 0x0C00_5000;
 pub const DSP_SIZE: u32 = 0x200;
@@ -73,9 +74,12 @@ pub struct Dsp {
     boot_cmd: Option<u32>,
     /// The task the CPU booted last.
     pub task: Task,
-    /// A command arriving for a READY_AFTER_INIT microcode: words still to come, and its first.
+    /// A command arriving for a READY_AFTER_INIT microcode: words still to come, and those so far.
     cmd_left: u32,
-    cmd_first: Option<u32>,
+    cmd_words: Vec<u32>,
+    /// The Zelda microcode's frame state, and when it next asks for a sub-frame (u64::MAX: not).
+    zelda: zelda::Zelda,
+    zelda_request_at: u64,
     /// An AX command list header (BABExxxxh) waiting for its address.
     ax_header: Option<u32>,
     /// AX command lists the CPU has handed over (diagnostics).
@@ -191,7 +195,9 @@ impl Dsp {
             greeting_pending: false,
             boot_cmd: None,
             cmd_left: 0,
-            cmd_first: None,
+            cmd_words: Vec::new(),
+            zelda: Default::default(),
+            zelda_request_at: u64::MAX,
             ax_header: None,
             ax_lists: 0,
             written: Vec::new(),
@@ -205,9 +211,10 @@ impl Dsp {
     }
 
     /// The cycle `tick` next acts at (`Bus::next_event`): the audio DMA block's end, when `pump`
-    /// is due.
+    /// is due, or the Zelda microcode's next sub-frame request.
     pub fn next_event(&self) -> u64 {
-        if self.ai_playing && self.ai_len != 0 { self.ai_block_end } else { u64::MAX }
+        let block = if self.ai_playing && self.ai_len != 0 { self.ai_block_end } else { u64::MAX };
+        block.min(self.zelda_request_at)
     }
 
     /// Whether the block playing has ended by `now` (then `pump` is due).
@@ -331,7 +338,7 @@ impl Dsp {
                 let mail = self.to_dsp;
                 self.to_dsp &= !0x8000_0000;
                 self.mail_log.push(mail);
-                self.hle_receive(mail, ram);
+                self.hle_receive(mail, ram, now, rate32);
             }
             0x0A => {
                 let status = self.csr & csr::STATUS & !v;
@@ -468,21 +475,41 @@ impl Dsp {
     /// the first word's high half, which its reply handler matches against the oldest
     /// pending command). The command is
     /// acknowledged as soon as its last word arrives; what it asks of the DSP is M5's.
-    fn zelda_mail(&mut self, mail: u32) {
+    fn zelda_mail(&mut self, mail: u32, ram: &mut [u8], now: u64, rate32: bool) {
         if self.cmd_left == 0 {
             // A count of 0 still sends one word (the send makes it 1 after mailing it).
             self.cmd_left = mail.max(1);
-            self.cmd_first = None;
+            self.cmd_words.clear();
             return;
         }
-        self.cmd_first.get_or_insert(mail);
+        self.cmd_words.push(mail);
         self.cmd_left -= 1;
         if self.cmd_left == 0 {
-            let id = self.cmd_first.take().unwrap_or(0) >> 16;
+            let words = std::mem::take(&mut self.cmd_words);
+            let id = words[0] >> 16;
             self.send(TASK_REQUEST_MAIL);
             self.send(REPLY_BASE | id);
             self.interrupt_cpu();
+            self.zelda.command(&words, ram, &self.aram, &mut self.written);
+            if self.zelda.wants_request() {
+                // The DSP asks for the next sub-frame once this one has played (80 samples at the
+                // audio DMA's rate: 2026-10-18), in emulated time.
+                self.zelda_request_at = now + sample_cycles(zelda::SUBFRAME as u64, rate32);
+            }
         }
+    }
+
+    /// The Zelda microcode's request for the next sub-frame (F355FF00h after DCD10004h), when
+    /// its time has come (`zelda_request_at`).
+    pub fn zelda_request_due(&self, now: u64) -> bool {
+        now >= self.zelda_request_at
+    }
+
+    pub fn zelda_request(&mut self) {
+        self.zelda_request_at = u64::MAX;
+        self.send(TASK_REQUEST_MAIL);
+        self.send(READY_MAIL);
+        self.interrupt_cpu();
     }
 
     /// Melee's AX protocol (the library mails BABE0180h, then the command list's
@@ -583,7 +610,7 @@ impl Dsp {
         self.yield_to_cpu(TASK_DONE_MAIL);
     }
 
-    fn hle_receive(&mut self, mail: u32, ram: &mut [u8]) {
+    fn hle_receive(&mut self, mail: u32, ram: &mut [u8], now: u64, rate32: bool) {
         if self.tm_mail(mail, ram) {
             return;
         }
@@ -605,7 +632,7 @@ impl Dsp {
             return;
         }
         if self.task.started > 0 && self.task.ucode_hash.is_some_and(|h| READY_AFTER_INIT.contains(&h)) {
-            self.zelda_mail(mail);
+            self.zelda_mail(mail, ram, now, rate32);
             return;
         }
         if self.task.started > 0 && self.task.ucode_hash.is_some_and(|h| AX_UCODES.contains(&h)) {
@@ -871,6 +898,34 @@ mod tests {
         assert_ne!(d.csr & csr::DSPINT, 0);
     }
 
+    /// After rendering a sub-frame (group 3 of a frame begun by 82h) the Zelda HLE asks for the
+    /// next one 80 samples later at the audio DMA's rate, in emulated time, and says so in
+    /// `next_event`.
+    #[test]
+    fn the_zelda_request_comes_80_samples_after_a_subframe() {
+        for (rate32, period) in [(true, 80 * 30375 / 2), (false, 80 * 10125)] {
+            let mut d = Dsp::new();
+            let mut ram = vec![0u8; 0x1000];
+            d.task.ucode_hash = Some(READY_AFTER_INIT[0]);
+            d.task.started = 1;
+            let send = |d: &mut Dsp, ram: &mut Vec<u8>, m: u32, now: u64| {
+                d.write16(0x00, (m >> 16) as u16, ram, now, rate32);
+                d.write16(0x02, m as u16, ram, now, rate32);
+            };
+            for m in [3u32, 0x8207_5FFB, 0x8000_0000, 0x8000_0460, 0, 0x0003_0000] {
+                send(&mut d, &mut ram, m, 1000);
+            }
+            while take(&mut d).is_some() {}
+            assert_eq!(d.next_event(), 1000 + period);
+            assert!(!d.zelda_request_due(1000 + period - 1));
+            assert!(d.zelda_request_due(1000 + period));
+            d.zelda_request();
+            assert_eq!(take(&mut d), Some(TASK_REQUEST_MAIL & 0x7FFF_FFFF));
+            assert_eq!(take(&mut d), Some(READY_MAIL & 0x7FFF_FFFF));
+            assert_eq!(d.next_event(), u64::MAX);
+        }
+    }
+
     /// Wind Waker mails a count of 0 for its one-word commands (command 3) and
     /// still sends the word: the stream stays in step.
     #[test]
@@ -969,6 +1024,6 @@ mod tests {
 crate::fields!(Dsp {
     to_dsp, to_cpu, outbox, csr, aram, ar_regs, ai_start, ai_len, ai_playing, ai_block_end, ai_block_start,
     ai_block_addr, ai_block_rate32, ai_block_sent,
-    greeting_pending, boot_cmd, task, cmd_left, cmd_first, ax_header, ax_lists, tm_pending, switch, card_cmd,
+    greeting_pending, boot_cmd, task, cmd_left, cmd_words, zelda, zelda_request_at, ax_header, ax_lists, tm_pending, switch, card_cmd,
 });
 crate::fields!(Task { iram_mmem, iram_addr, iram_len, dram_mmem, init_vector, ucode_hash, started });
