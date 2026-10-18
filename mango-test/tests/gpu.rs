@@ -80,6 +80,61 @@ fn gpu_alone_with_deferred_frames() {
     }
 }
 
+/// EFB-to-texture copies on the GPU (copy_tex.wgsl, then mango-sw's TexCopy::store) write RAM
+/// byte for byte as mango-sw's copy of the same EFB does, for every copy our programs make.
+#[test]
+fn texture_copies_write_mango_sws_bytes() {
+    if !gpu() {
+        return;
+    }
+    let bin = repo_root().join("tests/roms/bin");
+    for name in ["gxtest2.iso", "gxtest3.iso"] {
+        let mut gc = mango_test::boot(&bin.join(name)).unwrap();
+        let r = mango_gpu::GpuRenderer::new().unwrap();
+        let check = r.copy_check.clone();
+        check.lock().unwrap().enabled = true;
+        gc.bus.gx.renderer = Box::new(r);
+        for _ in 0..30 {
+            run_field(&mut gc, &[]).unwrap();
+        }
+        let c = *check.lock().unwrap();
+        println!("{name}: {} texture copies checked", c.checked);
+        assert_eq!(c.mismatch, None, "{name}: a texture copy's bytes differ from mango-sw's");
+        if name == "gxtest2.iso" {
+            assert!(c.checked > 0, "gxtest2 makes a texture copy");
+        }
+    }
+}
+
+/// The same for every texture copy the titles make up to their checkpoints (many formats, the
+/// box filter, z copies), with mango-gpu alone.
+#[test]
+fn title_texture_copies_write_mango_sws_bytes() {
+    if !gpu() {
+        return;
+    }
+    let Some(dir) = roms_dir() else {
+        eprintln!("MANGO_ROMS is unset: skipping the titles");
+        return;
+    };
+    let ww = "Legend of Zelda, The - The Wind Waker/Legend of Zelda, The - The Wind Waker.iso";
+    let melee = "Super Smash Bros. Melee (v1.00)/Super Smash Bros. Melee (v1.00).iso";
+    for (name, fields, presses) in [(ww, 1200, vec![]), (melee, 1900, vec!["400:A", "700:A", "1300:START"])] {
+        let presses: Vec<Press> = presses.iter().map(|p| p.parse().unwrap()).collect();
+        let mut gc = mango_test::boot(&dir.join(name)).unwrap();
+        let r = mango_gpu::GpuRenderer::new().unwrap();
+        let check = r.copy_check.clone();
+        check.lock().unwrap().enabled = true;
+        gc.bus.gx.renderer = Box::new(r);
+        for _ in 0..fields {
+            run_field(&mut gc, &presses).unwrap();
+        }
+        let c = *check.lock().unwrap();
+        println!("{name}: {} texture copies checked", c.checked);
+        assert_eq!(c.mismatch, None, "{name}: a texture copy's bytes differ from mango-sw's");
+    }
+}
+
 /// The device-lost path, forced: from the loss on, mango-sw draws, so the pictures are its
 /// goldens exactly. gxtest2 loses the device before it draws anything (every draw, copy and BP
 /// write then goes to the fallback); hello loses it halfway, while its XFB is on the CPU.

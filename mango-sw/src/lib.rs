@@ -374,21 +374,11 @@ pub fn efb_copy(state: &GxState, ram: &mut [u8], color: &mut [[u8; 4]], depth: &
             }
         }
     } else {
-        // US6937245B1's tex_format code, as bits 4-6 with bit 3 its top bit (determined by
-        // testing: copies 01023Bh and 010263h with strides of 2560 and 5120 bytes per tile row
-        // only fit RG8 and RGBA8 at 320 texels that way; CLEAN-ROOM).
-        let fmt = ((cmd >> 4) & 7) | ((cmd >> 3) & 1) << 3;
-        let mip = cmd & (1 << 9) != 0;
-        let ccv = (cmd >> 15) & 3;
-        let to_y = match ccv {
-            0 | 1 => fmt <= 3 && !z_source,
-            2 => false,
-            _ => true,
-        };
-        let (ow, oh) = if mip { (w / 2, h / 2) } else { (w, h) };
-        for ty in 0..oh {
-            for tx in 0..ow {
-                let p = if mip {
+        let c = TexCopy::new(state);
+        let mut texels = Vec::with_capacity((c.width * c.height) as usize);
+        for ty in 0..c.height as usize {
+            for tx in 0..c.width as usize {
+                let p = if c.mip {
                     let mut acc = [0u32; 4];
                     for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                         let q = filtered(sx + 2 * tx + dx, (sy + 2 * ty + dy) as f32);
@@ -400,15 +390,15 @@ pub fn efb_copy(state: &GxState, ram: &mut [u8], color: &mut [[u8; 4]], depth: &
                 } else {
                     filtered(sx + tx, (sy + ty) as f32)
                 };
-                let p = if to_y {
+                texels.push(if c.to_y {
                     let yv = luma(p);
                     [yv, yv, yv, p[3]]
                 } else {
                     p
-                };
-                store_texel(ram, dest, stride, fmt, tx as u32, ty as u32, p);
+                });
             }
         }
+        c.store(ram, &texels);
     }
 
     if cmd & (1 << 11) != 0 {
@@ -592,6 +582,82 @@ fn ycbycr(p1: [u8; 4], p2: [u8; 4]) -> u32 {
     let cb = ((-44 * r - 87 * g + 131 * b) >> 8) + 128;
     let cr = ((131 * r - 110 * g - 21 * b) >> 8) + 128;
     (luma(p1) as u32) << 24 | (cb.clamp(0, 255) as u32) << 16 | (luma(p2) as u32) << 8 | cr.clamp(0, 255) as u32
+}
+
+/// An EFB-to-texture copy's destination (BP 49h-4Dh, 52h): what it writes where. mango-sw and
+/// mango-gpu share it, so RAM gets the same bytes from either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TexCopy {
+    pub dest: u32,
+    /// Bytes between rows of tiles.
+    pub stride: u32,
+    /// US6937245B1's tex_format code (see `store_texel`).
+    pub fmt: u32,
+    /// The 2:1 box filter.
+    pub mip: bool,
+    /// Color to intensity (luma) before the format.
+    pub to_y: bool,
+    /// The texels written: the source size, halved by the box filter.
+    pub width: u32,
+    pub height: u32,
+}
+
+impl TexCopy {
+    pub fn new(state: &GxState) -> TexCopy {
+        let cmd = state.bp[0x52];
+        let (w, h) = ((state.bp[0x4A] & 0x3FF) + 1, ((state.bp[0x4A] >> 10) & 0x3FF) + 1);
+        // US6937245B1's tex_format code, as bits 4-6 with bit 3 its top bit (determined by
+        // testing: copies 01023Bh and 010263h with strides of 2560 and 5120 bytes per tile row
+        // only fit RG8 and RGBA8 at 320 texels that way; CLEAN-ROOM).
+        let fmt = ((cmd >> 4) & 7) | ((cmd >> 3) & 1) << 3;
+        let mip = cmd & (1 << 9) != 0;
+        let z_source = state.bp[0x43] & 7 == 3;
+        let to_y = match (cmd >> 15) & 3 {
+            0 | 1 => fmt <= 3 && !z_source,
+            2 => false,
+            _ => true,
+        };
+        let (width, height) = if mip { (w / 2, h / 2) } else { (w, h) };
+        TexCopy {
+            dest: ((state.bp[0x4B] & 0x00FF_FFFF) << 5) & 0x01FF_FFFF,
+            stride: (state.bp[0x4D] & 0x3FF) * 32,
+            fmt,
+            mip,
+            to_y,
+            width,
+            height,
+        }
+    }
+
+    /// The tile geometry the copy writes: (width, height, bytes).
+    pub fn tile(&self) -> (u32, u32, u32) {
+        match self.fmt {
+            0 => (8, 8, 32),
+            1 | 2 | 7..=10 => (8, 4, 32),
+            6 => (4, 4, 64),
+            _ => (4, 4, 32),
+        }
+    }
+
+    /// The RAM bytes it can write: from `dest` through its last row of tiles.
+    pub fn span(&self) -> (u32, u32) {
+        let (tw, th, tb) = self.tile();
+        let rows = self.height.div_ceil(th);
+        let len = if rows == 0 { 0 } else { (rows - 1) * self.stride + self.width.div_ceil(tw) * tb };
+        (self.dest, len)
+    }
+
+    /// Write the texels (row-major, `width` x `height`, each as it enters the format) into RAM in
+    /// the tiled layout, as the copy does. Bytes outside the texels (a partial tile's rest, the
+    /// other nibble of a 4-bit texel's byte) keep what RAM held.
+    pub fn store(&self, ram: &mut [u8], texels: &[[u8; 4]]) {
+        for ty in 0..self.height {
+            for tx in 0..self.width {
+                let p = texels[(ty * self.width + tx) as usize];
+                store_texel(ram, self.dest as usize, self.stride as usize, self.fmt, tx, ty, p);
+            }
+        }
+    }
 }
 
 /// Write one texel of an EFB-to-texture copy in the tiled layout `tex` reads (US6937245B1's

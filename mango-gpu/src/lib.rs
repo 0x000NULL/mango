@@ -225,6 +225,15 @@ pub struct GpuRenderer {
     clear_pipeline: wgpu::RenderPipeline,
     copy_layout: wgpu::BindGroupLayout,
     copy_pipeline: wgpu::ComputePipeline,
+    /// EFB-to-texture copies (copy_tex.wgsl): `stage` gives the 1x texels for RAM, `expand` the
+    /// texture at scale.
+    tex_copy_layout: wgpu::BindGroupLayout,
+    stage_pipeline: wgpu::ComputePipeline,
+    #[allow(dead_code)]
+    expand_pipeline: wgpu::ComputePipeline,
+    /// Checks EFB-to-texture copies against mango-sw (tests; slow). Shared, so a test keeps a
+    /// handle after installing the renderer.
+    pub copy_check: Arc<Mutex<CopyCheck>>,
     /// Vertex words (f32 x and y, u32 triangle) and the triangles' planes.
     verts: Vec<u32>,
     planes: Vec<f32>,
@@ -506,6 +515,70 @@ impl GpuRenderer {
             compilation_options: Default::default(),
             cache: None,
         });
+        let copy_tex = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("copy_tex"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("copy_tex.wgsl").into()),
+        });
+        let compute = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty,
+            count: None,
+        };
+        let tex_copy_layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("copy_tex"),
+            entries: &[
+                compute(0, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
+                compute(
+                    1,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
+                compute(
+                    2,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
+                compute(
+                    3,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
+                compute(
+                    4,
+                    wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: COLOR_FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                ),
+            ],
+        });
+        let tex_copy_pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("copy_tex"),
+            bind_group_layouts: &[Some(&tex_copy_layout)],
+            immediate_size: 0,
+        });
+        let tex_copy_pipeline = |entry: &str| {
+            dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("copy_tex"),
+                layout: Some(&tex_copy_pl),
+                module: &copy_tex,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let (stage_pipeline, expand_pipeline) = (tex_copy_pipeline("stage"), tex_copy_pipeline("expand"));
 
         let mut r = GpuRenderer {
             gpu,
@@ -527,6 +600,10 @@ impl GpuRenderer {
             clear_pipeline,
             copy_layout,
             copy_pipeline,
+            tex_copy_layout,
+            stage_pipeline,
+            expand_pipeline,
+            copy_check: Arc::default(),
             verts: Vec::new(),
             planes: Vec::new(),
             uniforms: Vec::new(),
@@ -1189,6 +1266,116 @@ impl GpuRenderer {
         self.xfb.push(entry);
     }
 
+    /// copy_tex.wgsl's parameters for this copy.
+    fn tex_copy_params(&self, state: &GxState, copy: &mango_sw::TexCopy) -> Vec<u32> {
+        let cmd = state.bp[0x52];
+        let (sx, sy) = (state.bp[0x49] & 0x3FF, (state.bp[0x49] >> 10) & 0x3FF);
+        let (w, h) = ((state.bp[0x4A] & 0x3FF) + 1, ((state.bp[0x4A] >> 10) & 0x3FF) + 1);
+        let gamma = (cmd >> 7) & 3;
+        let (f0, f1) = (state.bp[0x53], state.bp[0x54]);
+        let c = |v: u32, k: u32| (v >> (6 * k)) & 0x3F;
+        let mut k = vec![0u32; 16 + 256];
+        k[0..4].copy_from_slice(&[sx, sy, w, h]);
+        k[4..8].copy_from_slice(&[cmd & 1, (cmd >> 1) & 1, (state.bp[0x43] & 7 == 3) as u32, (gamma != 0) as u32]);
+        k[8..12].copy_from_slice(&[c(f0, 0) + c(f0, 1), c(f0, 2) + c(f0, 3) + c(f1, 0), c(f1, 1) + c(f1, 2), self.scale]);
+        k[12..16].copy_from_slice(&[copy.fmt, copy.mip as u32, copy.to_y as u32, copy.width]);
+        let g = if gamma == 1 { 1.7f32 } else { 2.2 };
+        for v in 0..256u32 {
+            // mango-sw's gamma, the same expression.
+            k[16 + v as usize] = if gamma != 0 { (255.0 * (v as f32 / 255.0).powf(1.0 / g) + 0.5) as u8 as u32 } else { v };
+        }
+        k
+    }
+
+    /// The copy's 1x texels (row-major, as they enter the format), computed on the GPU after
+    /// the draws before it, and read back. None when it has no texels.
+    fn stage_copy(&mut self, state: &GxState, copy: &mango_sw::TexCopy) -> Option<Vec<[u8; 4]>> {
+        let n = (copy.width * copy.height) as u64;
+        if n == 0 {
+            return None;
+        }
+        let k = self.tex_copy_params(state, copy);
+        let dev = self.gpu.device.clone();
+        let kbuf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("copy_tex params"),
+            size: (k.len() * 4) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.gpu.queue.write_buffer(&kbuf, 0, &words(&k));
+        let staged = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("copy_tex staged"),
+            size: n * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let back = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("copy_tex readback"),
+            size: n * 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        // `stage` writes no texture; a 1x1 one fills the binding.
+        let dummy = dev.create_texture(&wgpu::TextureDescriptor {
+            label: Some("copy_tex unused"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: COLOR_FORMAT,
+            usage: wgpu::TextureUsages::STORAGE_BINDING,
+            view_formats: &[],
+        });
+        let dummy_view = dummy.create_view(&Default::default());
+        let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("copy_tex"),
+            layout: &self.tex_copy_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: kbuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.efb_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.depth_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: staged.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&dummy_view) },
+            ],
+        });
+        let (gx, gy) = (copy.width.div_ceil(8), copy.height.div_ceil(8));
+        self.flush(Some(&|r: &GpuRenderer, enc: &mut wgpu::CommandEncoder| {
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&r.stage_pipeline);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+            enc.copy_buffer_to_buffer(&staged, 0, &back, 0, n * 4);
+        }));
+        back.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = dev.poll(wgpu::PollType::wait_indefinitely());
+        let mapped = back.slice(..).get_mapped_range().ok()?;
+        let texels = mapped.chunks_exact(4).map(|b| [b[0], b[1], b[2], b[3]]).collect();
+        drop(mapped);
+        back.unmap();
+        Some(texels)
+    }
+
+    /// `copy_check`: mango-sw's copy of the same EFB (read back) into a scratch RAM, against
+    /// what `texels` store.
+    fn check_copy(&mut self, state: &GxState, ram: &[u8], copy: &mango_sw::TexCopy, texels: &[[u8; 4]]) {
+        let (mut color, mut depth) = self.read_efb(state);
+        let mut theirs = ram.to_vec();
+        let mut st = state.clone();
+        st.bp[0x52] &= !(1 << 11);
+        mango_sw::efb_copy(&st, &mut theirs, &mut color, &mut depth);
+        let mut ours = ram.to_vec();
+        copy.store(&mut ours, texels);
+        let (a, n) = copy.span();
+        let r = a as usize..(a as usize + n as usize).min(ram.len());
+        let mut c = self.copy_check.lock().unwrap();
+        c.checked += 1;
+        if ours[r.clone()] != theirs[r] && c.mismatch.is_none() {
+            c.mismatch = Some((copy.dest, copy.fmt));
+        }
+    }
+
     /// A texture's level 0 read back (synchronously), `bpp` bytes a texel, rows packed.
     /// Rows `y0..y1` (at the render scale) of the EFB's color and, when asked, all of its depth
     /// (wgpu copies a depth texture only whole), read back in one submission: tightly packed, 4
@@ -1511,13 +1698,16 @@ impl GpuRenderer {
         if cmd & (1 << 14) != 0 {
             self.xfb_copy(state, ram);
         } else if self.writes_ram {
-            // An EFB-to-texture copy: the EFB read back, through mango-sw's own copy into RAM,
-            // where the texture cache finds it like any texture (its clear is done here, below).
-            self.flush(None);
-            let (mut color, mut depth) = self.read_efb(state);
-            let mut st = state.clone();
-            st.bp[0x52] &= !(1 << 11);
-            mango_sw::efb_copy(&st, ram, &mut color, &mut depth);
+            // An EFB-to-texture copy: its 1x texels from copy_tex.wgsl, written into RAM by
+            // mango-sw's TexCopy, where the texture cache finds them like any texture (its clear
+            // is done here, below).
+            let copy = mango_sw::TexCopy::new(state);
+            if let Some(texels) = self.stage_copy(state, &copy) {
+                if self.copy_check.lock().unwrap().enabled {
+                    self.check_copy(state, ram, &copy, &texels);
+                }
+                copy.store(ram, &texels);
+            }
         }
         if cmd & (1 << 11) != 0 {
             let (sx, sy) = (state.bp[0x49] & 0x3FF, (state.bp[0x49] >> 10) & 0x3FF);
@@ -1589,6 +1779,16 @@ impl GpuRenderer {
     }
 }
 
+/// When enabled, every EFB-to-texture copy is also run through mango-sw's copy of the same EFB
+/// (read back), and RAM must come out byte-identical.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CopyCheck {
+    pub enabled: bool,
+    pub checked: u64,
+    /// The first copy that differed: (destination, copy format).
+    pub mismatch: Option<(u32, u32)>,
+}
+
 /// The emulation thread's time in each part, since the renderer was made (diagnostics:
 /// `perf/gpucost.rs` in mango-test).
 #[derive(Clone, Copy, Debug, Default)]
@@ -1654,7 +1854,7 @@ mod tests {
     /// Every shader parses and validates with naga (no GPU needed: CI's Linux runner has none).
     #[test]
     fn shaders_validate() {
-        for (name, src) in [("uber", include_str!("uber.wgsl")), ("clear", include_str!("clear.wgsl")), ("copy", include_str!("copy.wgsl"))]
+        for (name, src) in [("uber", include_str!("uber.wgsl")), ("clear", include_str!("clear.wgsl")), ("copy", include_str!("copy.wgsl")), ("copy_tex", include_str!("copy_tex.wgsl"))]
         {
             let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}.wgsl: {}", e.emit_to_string(src)));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::default())
