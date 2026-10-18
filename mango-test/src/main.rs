@@ -51,6 +51,12 @@ struct Args {
     /// xxh3 (the audio golden's hash).
     #[arg(long)]
     wav: Option<PathBuf>,
+    /// Put a blank memory card in slot A (the title formats it; never written to disk).
+    #[arg(long)]
+    card: bool,
+    /// Print each DSP task the machine boots or switches to (its microcode hash and size).
+    #[arg(long)]
+    dsp_tasks: bool,
 }
 
 fn main() -> ExitCode {
@@ -88,8 +94,12 @@ fn run() -> Result<bool> {
             anyhow::bail!("the CPU stopped: {h:?}");
         }
     }
+    if args.card {
+        gc.bus.exi.insert_card(0, mango_core::card::CardImage::blank());
+    }
     let mut ok = true;
     let mut sound = Vec::new();
+    let mut tasks = gc.bus.dsp.task.started;
     gc.drain_audio(&mut Vec::new());
     for _ in 0..args.frames {
         if let Err(e) = run_field(&mut gc, &args.press) {
@@ -98,6 +108,11 @@ fn run() -> Result<bool> {
             break;
         }
         gc.drain_audio(&mut sound);
+        if args.dsp_tasks && gc.bus.dsp.task.started != tasks {
+            tasks = gc.bus.dsp.task.started;
+            let t = &gc.bus.dsp.task;
+            println!("field {}: DSP task {tasks}: microcode {:016x?}, {:x} bytes from {:08x}", gc.fields, t.ucode_hash, t.iram_len, t.iram_mmem);
+        }
     }
     if let Some(p) = &args.wav {
         mango_test::write_wav(&sound, p)?;

@@ -1,8 +1,8 @@
 //! What a title asks of the audio hardware (M5-DESIGN step 1): `audioprobe <image> <fields>
 //! [presses...]` runs the image and prints, by field, each DSP task booted (its microcode hash
-//! and size), the mails to the DSP after it, the audio DMA set-ups (DSP 5030h-5036h), the AICR
-//! writes and any DVD audio-stream commands (DI E1h-E4h). It reads only the hardware register
-//! trace; the output about titles stays out of git.
+//! and size), the mails to the DSP after it, the audio DMA set-ups (DSP 5030h-5036h), the DSP
+//! control register's writes, the AICR writes and any DVD audio-stream commands (DI E1h-E4h). It
+//! reads only the hardware register trace; the output about titles stays out of git.
 
 use mango_test::{Press, boot, run_field};
 use std::collections::BTreeMap;
@@ -23,6 +23,7 @@ fn main() -> anyhow::Result<()> {
     let (mut dma_hi, mut dma_lo) = (0u32, 0u32);
     let mut dma_setups: BTreeMap<(u32, u32), u64> = BTreeMap::new();
     let mut di_cmd0 = 0u32;
+    let mut csr_writes: BTreeMap<u16, u64> = BTreeMap::new();
     for _ in 0..fields {
         run_field(&mut gc, &presses)?;
         let f = gc.fields;
@@ -62,6 +63,14 @@ fn main() -> anyhow::Result<()> {
                     }
                     *n += 1;
                 }
+                // The DSP control register: the first of each value written, then a count.
+                0x0C00_500A => {
+                    let n = csr_writes.entry(acc.value as u16).or_default();
+                    if *n == 0 {
+                        println!("field {f}: DSP CSR <- {:04x}", acc.value);
+                    }
+                    *n += 1;
+                }
                 0x0C00_6C00 => println!("field {f}: AICR <- {:08x}", acc.value),
                 0x0C00_6C04 => println!("field {f}: AIVR <- {:08x}", acc.value),
                 0x0C00_6008 => di_cmd0 = acc.value,
@@ -74,5 +83,7 @@ fn main() -> anyhow::Result<()> {
     }
     println!("after field {}: {} mails; later mails by high half: {by_high:x?}", gc.fields, mails_seen);
     println!("audio DMA set-ups (start, length) -> count: {dma_setups:x?}");
+    println!("DSP CSR writes (value -> count): {csr_writes:x?}");
+    println!("mails from the DSP still queued: {:x?}; CSR now {:04x}", gc.bus.dsp.outbox, gc.bus.dsp.csr);
     Ok(())
 }

@@ -79,6 +79,11 @@ pub struct Dsp {
     ax_header: Option<u32>,
     /// AX command lists the CPU has handed over (diagnostics).
     pub ax_lists: u64,
+    /// The task manager: a yield or finish awaiting its answer, and the switch mails so far.
+    tm_pending: bool,
+    switch: Option<Vec<u32>>,
+    /// The card unlock task: FF000000h received, its parameter block's address next.
+    card_cmd: bool,
     /// RAM the HLE wrote since the bus last took them (for its page marks; not state).
     pub written: Vec<(u32, u32)>,
     /// The first unknown AX command met (logged once; not state).
@@ -117,6 +122,32 @@ const AX_UCODES: &[u64] = &[0x22F5_50C4_A656_EDE8];
 /// The DSP handing the CPU back its turn (the task manager's DSP interrupt handler calls the
 /// task's resume callback, task+2Ch, for this mail).
 pub const TASK_RESUME_MAIL: u32 = 0xDCD1_0001;
+
+/// A task yielding: the CPU's task manager then carries on, switches or halts (its DSP
+/// interrupt handler answers CDD10003h, CDD10001h or CDD10002h).
+pub const TASK_YIELD_MAIL: u32 = 0xDCD1_0002;
+
+/// A task finished (the handler calls the task's done callback, task+30h).
+pub const TASK_DONE_MAIL: u32 = 0xDCD1_0003;
+
+/// The task manager's answers to a yield or a finish.
+pub mod tm {
+    /// Switch: ten mails follow: the outgoing task's save area (three words, zeros
+    /// when none), the incoming task's IRAM (main-memory address, length, DSP address), then its
+    /// init vector and three zeros when it has never run, or its resume vector and its save area.
+    pub const SWITCH: u32 = 0xCDD1_0001;
+    /// No task left: the DSP is free.
+    pub const HALT: u32 = 0xCDD1_0002;
+    /// Carry on with the task that yielded.
+    pub const CONTINUE: u32 = 0xCDD1_0003;
+}
+
+/// Microcodes, by hash, HLE'd as the memory card unlock's task (CLEAN-ROOM): FF000000h, then
+/// a parameter block's address; one word is written to the
+/// block's output pointer and the task finishes. Melee's: its 160h-byte IRAM image (at 00401040h)
+/// reads as all zeros when the task manager switches to it, so this is the hash of 352 zero bytes
+/// (Melee with a blank card, field 85: CLEAN-ROOM).
+const CARD_UNLOCK_UCODES: &[u64] = &[0x5882_0DFB_800F_FF2A];
 
 /// A task's request to the CPU (the DSP interrupt handler passes this mail to the task's
 /// request callback, which then reads one more mail).
@@ -161,6 +192,9 @@ impl Dsp {
             ax_header: None,
             ax_lists: 0,
             written: Vec::new(),
+            tm_pending: false,
+            switch: None,
+            card_cmd: false,
             ax_unknown: None,
 
             task: Task::default(),
@@ -462,12 +496,87 @@ impl Dsp {
                 eprintln!("dsp: AX list {mail:08x}: unknown command {c:04x}; the rest of the list is skipped");
                 self.ax_unknown = Some(c);
             }
-            self.send(TASK_RESUME_MAIL);
-            self.interrupt_cpu();
+            // A list ends at a yield, the task manager's chance to run another task (the card
+            // unlock's); alone, it answers CDD10003h and calls the resume callback all the same.
+            self.yield_to_cpu(TASK_YIELD_MAIL);
         }
     }
 
+    /// A yield or finish, with DSPINT; the task manager's answer comes next.
+    fn yield_to_cpu(&mut self, mail: u32) {
+        self.send(mail);
+        self.interrupt_cpu();
+        self.tm_pending = true;
+    }
+
+    /// The task manager's answer to a yield or finish, and a switch's ten mails. Returns whether
+    /// the mail was the task manager's.
+    fn tm_mail(&mut self, mail: u32, ram: &[u8]) -> bool {
+        if let Some(m) = &mut self.switch {
+            m.push(mail);
+            if m.len() == 10 {
+                let m = self.switch.take().unwrap();
+                self.task.iram_mmem = m[3];
+                self.task.iram_len = m[4];
+                self.task.iram_addr = m[5];
+                self.task.init_vector = m[6];
+                let (at, len) = ((m[3] & 0x01FF_FFFF) as usize, m[4] as usize);
+                self.task.ucode_hash = ram.get(at..at + len).map(fnv1a64);
+                self.task.started += 1;
+                self.card_cmd = false;
+                if m[7..10] == [0, 0, 0] {
+                    // Never run: it starts at its init vector and greets like a booted task.
+                    if self.task.ucode_hash.is_some_and(|h| !self.known_ucode(h)) {
+                        eprintln!("dsp: switch to an unknown microcode {:016x?} ({:x} bytes)", self.task.ucode_hash, m[4]);
+                    }
+                    self.task_started();
+                } else {
+                    self.send(TASK_RESUME_MAIL);
+                    self.interrupt_cpu();
+                }
+            }
+            return true;
+        }
+        if !self.tm_pending {
+            return false;
+        }
+        match mail {
+            tm::SWITCH => self.switch = Some(Vec::with_capacity(10)),
+            tm::HALT | tm::CONTINUE => {}
+            _ => return false,
+        }
+        self.tm_pending = false;
+        true
+    }
+
+    fn known_ucode(&self, h: u64) -> bool {
+        AX_UCODES.contains(&h) || READY_AFTER_INIT.contains(&h) || CARD_UNLOCK_UCODES.contains(&h)
+    }
+
+    /// The memory card unlock's task: FF000000h, then
+    /// its parameter block (+0 input, +4 length 8, +8 0, +Ch output). Our card takes any answer,
+    /// so the HLE writes 0 to the output and finishes (CLEAN-ROOM: never read, never computed).
+    fn card_mail(&mut self, mail: u32, ram: &mut [u8]) {
+        if mail == 0xFF00_0000 {
+            self.card_cmd = true;
+            return;
+        }
+        if !std::mem::take(&mut self.card_cmd) {
+            return;
+        }
+        let block = (mail & 0x01FF_FFFF) as usize;
+        let out = ram.get(block + 0xC..block + 0x10).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) & 0x01FF_FFFF);
+        if let Some(out) = out.filter(|&o| (o as usize) + 4 <= ram.len()) {
+            ram[out as usize..out as usize + 4].fill(0);
+            self.written.push((out, 4));
+        }
+        self.yield_to_cpu(TASK_DONE_MAIL);
+    }
+
     fn hle_receive(&mut self, mail: u32, ram: &mut [u8]) {
+        if self.tm_mail(mail, ram) {
+            return;
+        }
         if let Some(cmd) = self.boot_cmd.take() {
             match cmd {
                 0x80F3_A001 => self.task.iram_mmem = mail,
@@ -491,6 +600,10 @@ impl Dsp {
         }
         if self.task.started > 0 && self.task.ucode_hash.is_some_and(|h| AX_UCODES.contains(&h)) {
             self.ax_mail(mail, ram);
+            return;
+        }
+        if self.task.started > 0 && self.task.ucode_hash.is_some_and(|h| CARD_UNLOCK_UCODES.contains(&h)) {
+            self.card_mail(mail, ram);
             return;
         }
         if mail >> 16 == 0x80F3 {
@@ -638,18 +751,85 @@ mod tests {
         assert_ne!(d.csr & csr::DSPINT, 0);
     }
 
+    fn mail(d: &mut Dsp, ram: &mut [u8], m: u32) {
+        d.write16(0x00, (m >> 16) as u16, ram, 0, true);
+        d.write16(0x02, m as u16, ram, 0, true);
+    }
+
+    fn take(d: &mut Dsp) -> Option<u32> {
+        let hi = d.read16(0x04, 0);
+        (hi & 0x8000 != 0).then(|| ((hi as u32) << 16 | d.read16(0x06, 0) as u32) & 0x7FFF_FFFF)
+    }
+
     #[test]
-    fn ax_command_lists_are_answered_with_resume() {
+    fn ax_command_lists_end_at_a_yield() {
         let mut d = Dsp::new();
-        let mut ram = vec![0u8; 0x10];
+        let mut ram = vec![0u8; 0x1000];
+        // An empty list (0Fh) at 800h.
+        ram[0x800..0x802].copy_from_slice(&0x000Fu16.to_be_bytes());
         d.task.ucode_hash = Some(AX_UCODES[0]);
         d.task.started = 1;
-        for m in [0xBABE_0180u32, 0x804A_9A00] {
-            d.write16(0x00, (m >> 16) as u16, &mut ram, 0, true);
-            d.write16(0x02, m as u16, &mut ram, 0, true);
-        }
+        mail(&mut d, &mut ram, 0xBABE_0180);
+        mail(&mut d, &mut ram, 0x8000_0800);
         assert_eq!(d.ax_lists, 1);
-        assert_eq!((d.read16(0x04, 0), d.read16(0x06, 0)), (0xDCD1, 0x0001));
+        assert_eq!(take(&mut d), Some(TASK_YIELD_MAIL & 0x7FFF_FFFF));
+        assert_ne!(d.csr & csr::DSPINT, 0);
+        // Alone, the task manager carries on, and the next list follows.
+        mail(&mut d, &mut ram, tm::CONTINUE);
+        mail(&mut d, &mut ram, 0xBABE_0180);
+        mail(&mut d, &mut ram, 0x8000_0800);
+        assert_eq!(d.ax_lists, 2);
+    }
+
+    /// A task added while AX runs (Melee's card unlock): at AX's yield the task manager switches
+    /// to the new task (never run: zeros after its init vector), which greets; when it finishes,
+    /// back to AX with its save area, which resumes.
+    #[test]
+    fn the_task_manager_switches_tasks_at_a_yield() {
+        let mut d = Dsp::new();
+        let mut ram = vec![0u8; 0x2000];
+        ram[0x800..0x802].copy_from_slice(&0x000Fu16.to_be_bytes());
+        ram[0x1040..0x11A0].fill(0x77); // the new task's IRAM image
+        d.task.ucode_hash = Some(AX_UCODES[0]);
+        d.task.started = 1;
+        mail(&mut d, &mut ram, 0xBABE_0180);
+        mail(&mut d, &mut ram, 0x8000_0800);
+        assert_eq!(take(&mut d), Some(TASK_YIELD_MAIL & 0x7FFF_FFFF));
+        mail(&mut d, &mut ram, tm::SWITCH);
+        for m in [0x0000_0100, 0x2000, 0, 0x0000_1040, 0x160, 0, 0x10, 0, 0, 0] {
+            assert_eq!(take(&mut d), None, "nothing before the tenth mail");
+            mail(&mut d, &mut ram, m);
+        }
+        assert_eq!(d.task.ucode_hash, Some(fnv1a64(&[0x77; 0x160])));
+        assert_eq!((d.task.iram_mmem, d.task.iram_len, d.task.init_vector), (0x1040, 0x160, 0x10));
+        assert_eq!(take(&mut d), Some(TASK_INIT_MAIL & 0x7FFF_FFFF), "a new task greets");
+        // Its work (the card HLE below) ends in a finish; the manager switches back to AX.
+        d.yield_to_cpu(TASK_DONE_MAIL);
+        assert_eq!(take(&mut d), Some(TASK_DONE_MAIL & 0x7FFF_FFFF));
+        mail(&mut d, &mut ram, tm::SWITCH);
+        for m in [0, 0, 0, 0x0000_0400, 0x19E0, 0, 0x22, 0x0000_0100, 0x2000, 0] {
+            mail(&mut d, &mut ram, m);
+        }
+        assert_eq!(take(&mut d), Some(TASK_RESUME_MAIL & 0x7FFF_FFFF), "a task with a save area resumes");
+        // Only an answer the manager owes is read as one: CDD1xxxxh is otherwise the task's.
+        assert!(!d.tm_mail(tm::CONTINUE, &ram));
+    }
+
+    #[test]
+    fn the_card_unlock_task_answers_and_finishes() {
+        let mut d = Dsp::new();
+        let mut ram = vec![0u8; 0x1000];
+        // Its parameter block at 100h: input 200h, length 8, 0, output 300h.
+        for (o, v) in [(0x100, 0x8000_0200u32), (0x104, 8), (0x108, 0), (0x10C, 0x8000_0300)] {
+            ram[o..o + 4].copy_from_slice(&v.to_be_bytes());
+        }
+        ram[0x300..0x304].fill(0xEE);
+        d.card_mail(0xFF00_0000, &mut ram);
+        assert_eq!(take(&mut d), None);
+        d.card_mail(0x8000_0100, &mut ram);
+        assert_eq!(&ram[0x300..0x304], &[0; 4], "one word written to the output");
+        assert_eq!(d.written, [(0x300, 4)]);
+        assert_eq!(take(&mut d), Some(TASK_DONE_MAIL & 0x7FFF_FFFF));
         assert_ne!(d.csr & csr::DSPINT, 0);
     }
 
@@ -735,6 +915,6 @@ mod tests {
 crate::fields!(Dsp {
     to_dsp, to_cpu, outbox, csr, aram, ar_regs, ai_start, ai_len, ai_playing, ai_block_end, ai_block_start,
     ai_block_addr, ai_block_rate32, ai_block_sent,
-    greeting_pending, boot_cmd, task, cmd_left, cmd_first, ax_header, ax_lists,
+    greeting_pending, boot_cmd, task, cmd_left, cmd_first, ax_header, ax_lists, tm_pending, switch, card_cmd,
 });
 crate::fields!(Task { iram_mmem, iram_addr, iram_len, dram_mmem, init_vector, ucode_hash, started });
