@@ -122,7 +122,7 @@ pub trait Renderer: Send {
     fn bp_written(&mut self, _state: &GxState, _ram: &mut [u8], _reg: u8) {}
     /// The picture the VI shows, when the renderer holds it (a GPU renderer keeps the XFB on
     /// the GPU): (width, height, RGBA). `None` means the VI scans the XFB out of RAM.
-    fn frame(&mut self, _layout: &crate::vi::ScanLayout, _ram: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    fn frame(&mut self, _layout: &crate::vi::ScanLayout, _ram: &mut [u8]) -> Option<(u32, u32, Vec<u8>)> {
         None
     }
     /// RAM ranges (start, length) that copies recorded on a GPU have not written yet. Gx marks
@@ -265,6 +265,15 @@ impl Gx {
             self.renderer.land(ram, 0, ram.len() as u32);
             self.refresh_pending();
         }
+    }
+
+    /// The renderer's picture (`Renderer::frame`), which may land copies over the RAM it reads.
+    pub fn frame(&mut self, layout: &crate::vi::ScanLayout, ram: &mut [u8]) -> Option<(u32, u32, Vec<u8>)> {
+        let f = self.renderer.frame(layout, ram);
+        if self.copies_pending.any() {
+            self.refresh_pending();
+        }
+        f
     }
 
     /// The end of a field: the renderer writes the copies that have arrived.

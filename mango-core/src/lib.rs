@@ -73,19 +73,20 @@ impl Gamecube {
         self.bus.vi.scan_out(&self.bus.ram)
     }
 
-    /// The picture on screen from the renderer when it holds the XFB (the GPU), else as `frame`.
+    /// The picture on screen from the renderer when it holds the XFB (the GPU; it lands what it
+    /// reads of RAM), else as `frame`.
     pub fn renderer_frame(&mut self) -> (u32, u32, Vec<u8>) {
         let layout = self.bus.vi.layout();
+        if let Some(f) = self.bus.renderer_frame(&layout) {
+            return f;
+        }
         if self.bus.gx.copies_pending.any() && layout.height > 0 {
             // The VI scans these lines of RAM (both fields' first and last lines bound them).
             let ends = [0, 1, layout.height.saturating_sub(2), layout.height - 1].map(|y| layout.line_address(y.min(layout.height - 1)));
             let (lo, hi) = (ends.iter().copied().min().unwrap(), ends.iter().copied().max().unwrap() + layout.width * 2);
             self.bus.land(lo, hi - lo);
         }
-        match self.bus.gx.renderer.frame(&layout, &self.bus.ram) {
-            Some(f) => f,
-            None => self.frame(),
-        }
+        self.frame()
     }
 
     /// The game a state belongs to: the disc's six-byte ID, or zeros with no disc (a DOL).

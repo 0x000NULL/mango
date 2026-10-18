@@ -310,6 +310,13 @@ impl Bus {
         self.sync_fast();
     }
 
+    /// The picture the renderer holds (`Renderer::frame`), or None when the VI scans RAM.
+    pub fn renderer_frame(&mut self, layout: &crate::vi::ScanLayout) -> Option<(u32, u32, Vec<u8>)> {
+        let f = self.gx.frame(layout, &mut self.ram);
+        self.sync_fast();
+        f
+    }
+
     /// A field ended: the renderer writes the copies that have arrived.
     pub fn end_field(&mut self) {
         if self.ram_fast == 0 {

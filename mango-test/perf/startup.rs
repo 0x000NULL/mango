@@ -24,7 +24,7 @@ fn main() -> anyhow::Result<()> {
     for f in 0..fields {
         run_field(&mut gc, &[])?;
         let layout = gc.bus.vi.layout();
-        if first.is_none() && gc.bus.gx.renderer.frame(&layout, &gc.bus.ram).is_some() {
+        if first.is_none() && gc.bus.renderer_frame(&layout).is_some() {
             first = Some((f, start.elapsed()));
         }
     }

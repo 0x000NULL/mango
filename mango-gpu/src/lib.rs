@@ -398,11 +398,45 @@ struct TexEntry {
 /// GPU-resident copies). Its texture is already in `textures` under `id`, and draws that read its
 /// destination as its texture format use it at once.
 struct PendingCopy {
-    copy: mango_sw::TexCopy,
+    copy: Target,
+    /// The texture entry a texture copy made (none for an XFB copy).
     id: u32,
     /// The 1x texels on their way back, and whether the map has completed.
     back: wgpu::Buffer,
     done: Arc<AtomicBool>,
+}
+
+/// Where a pending copy's bytes go: a texture copy's tiles, or an XFB copy's YCbYCr rows
+/// (`pairs` words a row, `height` rows `stride` bytes apart).
+enum Target {
+    Tex(mango_sw::TexCopy),
+    Xfb { dest: u32, stride: u32, pairs: u32, height: u32 },
+}
+
+impl Target {
+    fn span(&self) -> (u32, u32) {
+        match self {
+            Target::Tex(c) => c.span(),
+            Target::Xfb { dest, stride, pairs, height } => (*dest, (height - 1) * stride + pairs * 4),
+        }
+    }
+
+    /// Write the staged words (as RAM holds them: four bytes each) into RAM.
+    fn store(&self, ram: &mut [u8], words: &[[u8; 4]]) {
+        match self {
+            Target::Tex(c) => c.store(ram, words),
+            Target::Xfb { dest, stride, pairs, height } => {
+                for y in 0..*height {
+                    for i in 0..*pairs {
+                        let a = (dest + y * stride + i * 4) as usize;
+                        if let Some(b) = ram.get_mut(a..a + 4) {
+                            b.copy_from_slice(&words[(y * pairs + i) as usize]);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn overlaps((a, n): (u32, u32), (b, m): (u32, u32)) -> bool {
@@ -478,6 +512,8 @@ pub struct GpuRenderer {
     clear_pipeline: wgpu::RenderPipeline,
     copy_layout: wgpu::BindGroupLayout,
     copy_pipeline: wgpu::ComputePipeline,
+    /// copy.wgsl's `stage_xfb`: an XFB copy's 1x YCbYCr words, for RAM.
+    xfb_stage_pipeline: wgpu::ComputePipeline,
     /// EFB-to-texture copies (copy_tex.wgsl): `stage` gives the 1x texels for RAM, `expand` the
     /// texture at scale.
     tex_copy_layout: wgpu::BindGroupLayout,
@@ -797,6 +833,16 @@ impl GpuRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let copy_pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -809,6 +855,14 @@ impl GpuRenderer {
             layout: Some(&copy_pl),
             module: &copy,
             entry_point: Some("cs"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let xfb_stage_pipeline = dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("copy stage_xfb"),
+            layout: Some(&copy_pl),
+            module: &copy,
+            entry_point: Some("stage_xfb"),
             compilation_options: Default::default(),
             cache: None,
         });
@@ -907,6 +961,7 @@ impl GpuRenderer {
             clear_pipeline,
             copy_layout,
             copy_pipeline,
+            xfb_stage_pipeline,
             tex_copy_layout,
             stage_pipeline,
             expand_pipeline,
@@ -1035,8 +1090,9 @@ impl GpuRenderer {
         let pal = map.palette_entries();
         // The newest pending copy over these bytes stands in for them when the draw reads them
         // as that copy's texture; anything else lands them (`hash_ram`).
-        if let Some(p) = self.pending.iter().rev().find(|p| overlaps(p.copy.span(), (map.base as u32, len as u32))) {
-            let c = &p.copy;
+        if let Some(p) = self.pending.iter().rev().find(|p| overlaps(p.copy.span(), (map.base as u32, len as u32)))
+            && let Target::Tex(c) = &p.copy
+        {
             if c.dest as usize == map.base
                 && copy_texture_format(c.fmt) == map.fmt
                 && (c.width, c.height) == (map.width, map.height)
@@ -1571,6 +1627,8 @@ impl GpuRenderer {
 
     /// An EFB-to-XFB copy into the pool (mango-sw's display copy).
     fn xfb_copy(&mut self, state: &GxState, ram: &[u8]) {
+        // Its 1x words go to RAM as a pending copy, unless mango-sw writes RAM (the tee).
+        let to_ram = self.writes_ram;
         let cmd = state.bp[0x52];
         let (sx, sy) = (state.bp[0x49] & 0x3FF, (state.bp[0x49] >> 10) & 0x3FF);
         let (w, h) = ((state.bp[0x4A] & 0x3FF) + 1, ((state.bp[0x4A] >> 10) & 0x3FF) + 1);
@@ -1616,6 +1674,22 @@ impl GpuRenderer {
         });
         self.gpu.queue.write_buffer(&kbuf, 0, &words(&k));
         let out_view = texture.create_view(&Default::default());
+        let pairs = pair_w / 2;
+        let bytes = if to_ram { (pairs * out_h * 4) as u64 } else { 4 };
+        let staged = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("xfb staged"),
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let back = to_ram.then(|| {
+            dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("xfb readback"),
+                size: bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
         let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("copy"),
             layout: &self.copy_layout,
@@ -1624,16 +1698,35 @@ impl GpuRenderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.efb_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.depth_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&out_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: staged.as_entire_binding() },
             ],
         });
         let groups = (pair_w * self.scale / 2).div_ceil(8);
         let rows = (out_h * self.scale).div_ceil(8);
         self.flush(Some(&|r: &GpuRenderer, enc: &mut wgpu::CommandEncoder| {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&r.copy_pipeline);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(groups, rows, 1);
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_bind_group(0, &bg, &[]);
+                pass.set_pipeline(&r.copy_pipeline);
+                pass.dispatch_workgroups(groups, rows, 1);
+                if back.is_some() {
+                    pass.set_pipeline(&r.xfb_stage_pipeline);
+                    pass.dispatch_workgroups(pairs.div_ceil(8), out_h.div_ceil(8), 1);
+                }
+            }
+            if let Some(b) = &back {
+                enc.copy_buffer_to_buffer(&staged, 0, b, 0, bytes);
+            }
         }));
+        if let Some(back) = back {
+            let done = Arc::new(AtomicBool::new(false));
+            let flag = done.clone();
+            if !self.hold_copy_bytes {
+                back.slice(..).map_async(wgpu::MapMode::Read, move |r| flag.store(r.is_ok(), Ordering::Release));
+            }
+            self.pending.push_back(PendingCopy { copy: Target::Xfb { dest, stride, pairs, height: out_h }, id: 0, back, done });
+            self.times.lock().unwrap().copies_recorded += 1;
+        }
         let entry =
             XfbEntry { dest, stride, width: pair_w, height: out_h, texture, back: Arc::default(), ram_hash: ram_hash(ram, dest, out_h * stride) };
         // A copy to the same place replaces the old one; overlapping ones are dropped.
@@ -1780,13 +1873,24 @@ impl GpuRenderer {
                 p.copy.store(ram, &t);
                 // Hashes taken before these bytes are stale.
                 self.hash_memo.clear();
-                self.enter_copy(ram, &p.copy, p.id);
+                match &p.copy {
+                    Target::Tex(c) => self.enter_copy(ram, c, p.id),
+                    // The pool's entry for these lines now matches RAM: what it hashed then
+                    // was RAM before the copy reached it.
+                    Target::Xfb { dest, .. } => {
+                        for e in self.xfb.iter_mut().filter(|e| e.dest == *dest) {
+                            e.ram_hash = ram_hash(ram, e.dest, e.height * e.stride);
+                        }
+                    }
+                }
             }
             None => {
                 let (a, n) = p.copy.span();
                 eprintln!("mango-gpu: device lost, the EFB copy to {a:08x} ({n} bytes) is dropped");
                 self.dropped.lock().unwrap().push((a, n));
-                self.textures.remove(&p.id);
+                if let Target::Tex(_) = p.copy {
+                    self.textures.remove(&p.id);
+                }
             }
         }
         true
@@ -2495,7 +2599,7 @@ impl GpuRenderer {
                         self.enter_copy(ram, &copy, id);
                     }
                 } else {
-                    self.pending.push_back(PendingCopy { copy, id, back, done });
+                    self.pending.push_back(PendingCopy { copy: Target::Tex(copy), id, back, done });
                     self.times.lock().unwrap().copies_recorded += 1;
                 }
             }
@@ -2523,9 +2627,23 @@ impl GpuRenderer {
         self.shadow.bp_written(state, ram, reg);
     }
 
-    fn gpu_frame(&mut self, layout: &ScanLayout, ram: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    fn gpu_frame(&mut self, layout: &ScanLayout, ram: &mut [u8]) -> Option<(u32, u32, Vec<u8>)> {
         if !layout.enabled {
             return None;
+        }
+        // The lines the pool does not hold come from RAM: land what is pending over them first.
+        if !self.pending.is_empty() {
+            let held = |line: u32| self.xfb.iter().any(|e| line >= e.dest && line < e.dest + e.height * e.stride && (line - e.dest) % e.stride.max(1) == 0);
+            let (mut lo, mut hi) = (u32::MAX, 0);
+            for y in 0..layout.height {
+                let line = layout.line_address(y);
+                if !held(line) {
+                    (lo, hi) = (lo.min(line), hi.max(line + layout.width * 2));
+                }
+            }
+            if lo < hi {
+                self.land_range(ram, (lo, hi - lo));
+            }
         }
         // Drop the entries the CPU has written over since their copy.
         self.xfb.retain(|e| ram_hash(ram, e.dest, e.height * e.stride) == e.ram_hash);
@@ -2739,7 +2857,7 @@ impl Renderer for GpuRenderer {
         self.gpu_bp_written(state, ram, reg)
     }
 
-    fn frame(&mut self, layout: &ScanLayout, ram: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    fn frame(&mut self, layout: &ScanLayout, ram: &mut [u8]) -> Option<(u32, u32, Vec<u8>)> {
         if let Some(sw) = self.fallen_back() {
             return sw.frame(layout, ram);
         }

@@ -121,9 +121,12 @@ the renderer's own reads, all through mango-core's pending-page map.
   DMA wrote before the GP next runs, and it drops the hashes over them (gxtest5).
 - **A device lost with copies in flight can drop their bytes.** The drop is logged, and RAM keeps
   what it held before them.
-- **XFB copies still do not write RAM** (the XFB pool, M3-DESIGN). A title that reads its XFB on
-  the CPU would see stale bytes. None is known; such a title would put XFB copies on the same
-  pending path.
+- **XFB copies write RAM too (2026-10-18).** Besides its picture for the pool, each XFB copy
+  stages its YCbYCr words at 1x on the GPU, exactly as mango-sw writes them (from the EFB
+  averaged to 1x, as texture copies read it), and they land in RAM like a texture copy. So the
+  CPU, the VI's RAM scan-out and a save state all see mango-sw's bytes. With mango-gpu alone,
+  every byte of RAM is mango-sw's after 30 fields of each program (`gpu_alone_leaves_mango_sws_ram`),
+  and save states cross renderers either way with identical frames.
 
 Render scale 2x-4x (upscale contact sheets for Wind Waker and Melee approved
 2026-10-17, at 03784ad). EFB-to-texture copies are made at the render scale (GPU-resident

@@ -230,10 +230,11 @@ fn gpu_alone_sees_a_texture_the_cpu_rewrote() {
 }
 
 /// Save states under mango-gpu (M4): one taken at field 20 and loaded again gives the same
-/// frames over the next 10, and a mango-sw state loaded under mango-gpu reaches mango-sw's own
-/// frame at field 30 (the gate). Frames are synchronous here, so timing cannot move them.
+/// frames over the next 10, and a state crosses renderers either way: a mango-gpu state loaded
+/// under mango-sw, and a mango-sw state loaded under mango-gpu, both reach mango-sw's own frame
+/// at field 30 (the gate). Frames are synchronous here, so timing cannot move them.
 #[test]
-fn save_states_round_trip_under_mango_gpu() {
+fn save_states_round_trip_and_cross_renderers() {
     if !gpu() {
         return;
     }
@@ -264,6 +265,11 @@ fn save_states_round_trip_under_mango_gpu() {
         let first = fields(&mut gc, 10);
         gc.load_state(&state).unwrap();
         assert_eq!(fields(&mut gc, 10), first, "{name}: mango-gpu's fields after loading its own state");
+        // mango-gpu's state under mango-sw (its XFB copies are in RAM).
+        let mut sw = mango_test::boot(&path).unwrap();
+        sw.load_state(&state).unwrap();
+        fields(&mut sw, 10);
+        gate(&format!("{name}: mango-gpu's state under mango-sw"), &sw_30, &frame(&sw), OURS);
         // mango-sw's state under mango-gpu.
         let mut sw20 = mango_test::run(&path, 20).unwrap();
         let sw_state = sw20.save_state();
@@ -271,6 +277,29 @@ fn save_states_round_trip_under_mango_gpu() {
         g.load_state(&sw_state).unwrap();
         fields(&mut g, 10);
         gate(&format!("{name}: mango-sw's state under mango-gpu"), &sw_30, &gpu_frame(&mut g), OURS);
+    }
+}
+
+/// mango-gpu alone writes RAM as mango-sw does: once its pending copies land (texture and XFB
+/// copies alike), every byte of RAM is mango-sw's after 30 fields of each program.
+#[test]
+fn gpu_alone_leaves_mango_sws_ram() {
+    if !gpu() {
+        return;
+    }
+    let bin = repo_root().join("tests/roms/bin");
+    for name in ["hello.iso", "gxtest.iso", "gxtest2.iso", "gxtest3.iso", "gxtest4.iso", "gxtest5.iso", "gxtest6.iso"] {
+        let path = bin.join(name);
+        let sw = mango_test::run(&path, 30).unwrap();
+        let mut gc = mango_test::boot(&path).unwrap();
+        gc.bus.gx.renderer = Box::new(mango_gpu::GpuRenderer::new().unwrap());
+        for _ in 0..30 {
+            run_field(&mut gc, &[]).unwrap();
+            gpu_frame(&mut gc);
+        }
+        gc.bus.land_all();
+        let differ = gc.bus.ram.iter().zip(&sw.bus.ram).position(|(a, b)| a != b);
+        assert!(differ.is_none(), "{name}: RAM differs from mango-sw's first at {:08x}", differ.unwrap_or(0));
     }
 }
 
