@@ -281,7 +281,10 @@ fn save_states_round_trip_and_cross_renderers() {
 }
 
 /// mango-gpu alone writes RAM as mango-sw does: once its pending copies land (texture and XFB
-/// copies alike), every byte of RAM is mango-sw's after 30 fields of each program.
+/// copies alike), every byte of RAM is mango-sw's after 30 fields of each program, on an
+/// `exact` adapter. Elsewhere a copy carries the GPU's own pixels into RAM, so bytes may differ
+/// there, and only there (COMPAT): every differing byte must lie inside a copy's destination,
+/// and the count is printed. The copied pictures are held to the PSNR gate by the frame checks.
 #[test]
 fn gpu_alone_leaves_mango_sws_ram() {
     if !gpu() {
@@ -292,14 +295,22 @@ fn gpu_alone_leaves_mango_sws_ram() {
         let path = bin.join(name);
         let sw = mango_test::run(&path, 30).unwrap();
         let mut gc = mango_test::boot(&path).unwrap();
-        gc.bus.gx.renderer = Box::new(mango_gpu::GpuRenderer::new().unwrap());
+        let log = mango_test::CopyLog { gpu: mango_gpu::GpuRenderer::new().unwrap(), ranges: Default::default() };
+        let ranges = log.ranges.clone();
+        gc.bus.gx.renderer = Box::new(log);
         for _ in 0..30 {
             run_field(&mut gc, &[]).unwrap();
             gpu_frame(&mut gc);
         }
         gc.bus.land_all();
-        let differ = gc.bus.ram.iter().zip(&sw.bus.ram).position(|(a, b)| a != b);
-        assert!(differ.is_none(), "{name}: RAM differs from mango-sw's first at {:08x}", differ.unwrap_or(0));
+        let copies = ranges.lock().unwrap().clone();
+        let copied: u64 = copies.iter().map(|&(_, n)| n as u64).sum();
+        let (n, outside, first_out, first) = mango_test::ram_diff(&gc.bus.ram, &sw.bus.ram, &copies);
+        println!("{name}: {n} bytes of RAM differ from mango-sw's, all inside {} copies ({copied} bytes): {}", copies.len(), outside == 0);
+        assert!(outside == 0, "{name}: {outside} bytes of RAM differ outside every copy, the first at {:08x}", first_out.unwrap());
+        if exact() {
+            assert!(n == 0, "{name}: RAM differs from mango-sw's first at {:08x} on an exact adapter", first.unwrap());
+        }
     }
 }
 

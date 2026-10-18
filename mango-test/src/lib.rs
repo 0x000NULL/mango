@@ -301,6 +301,78 @@ impl mango_core::gx::Renderer for Tee {
     }
 }
 
+/// mango-gpu alone, recording where its EFB copies write RAM: after each copy, every range still
+/// pending (mango-gpu records each copy, texture or XFB, as pending until it lands). On an
+/// adapter that is not exact, RAM may differ from mango-sw's only inside these ranges.
+pub struct CopyLog {
+    pub gpu: mango_gpu::GpuRenderer,
+    pub ranges: std::sync::Arc<std::sync::Mutex<Vec<(u32, u32)>>>,
+}
+
+impl mango_core::gx::Renderer for CopyLog {
+    fn draw(
+        &mut self,
+        state: &mango_core::gx::GxState,
+        ram: &mut [u8],
+        prim: mango_core::gx::Primitive,
+        v: &[mango_core::gx::vertex::Vertex],
+    ) {
+        self.gpu.draw(state, ram, prim, v);
+    }
+    fn efb_copy(&mut self, state: &mango_core::gx::GxState, ram: &mut [u8]) {
+        self.gpu.efb_copy(state, ram);
+        let mut r = self.ranges.lock().unwrap();
+        for p in self.gpu.pending() {
+            if !r.contains(&p) {
+                r.push(p);
+            }
+        }
+    }
+    fn bp_written(&mut self, state: &mango_core::gx::GxState, ram: &mut [u8], reg: u8) {
+        self.gpu.bp_written(state, ram, reg);
+    }
+    fn frame(&mut self, layout: &mango_core::vi::ScanLayout, ram: &mut [u8]) -> Option<(u32, u32, Vec<u8>)> {
+        self.gpu.frame(layout, ram)
+    }
+    fn pending(&self) -> Vec<(u32, u32)> {
+        self.gpu.pending()
+    }
+    fn land(&mut self, ram: &mut [u8], from: u32, len: u32) {
+        self.gpu.land(ram, from, len);
+    }
+    fn end_field(&mut self, ram: &mut [u8]) {
+        self.gpu.end_field(ram);
+    }
+    fn ram_written(&mut self, pages: &[u32]) {
+        self.gpu.ram_written(pages);
+    }
+    fn save_state(&mut self) -> Vec<u8> {
+        self.gpu.save_state()
+    }
+    fn load_state(&mut self, data: &[u8], ram: &[u8]) -> Result<(), String> {
+        self.gpu.load_state(data, ram)
+    }
+}
+
+/// Where mango-gpu's RAM differs from mango-sw's: (differing bytes, of them outside every
+/// copy range, the first outside, the first of all).
+pub fn ram_diff(gpu: &[u8], sw: &[u8], copies: &[(u32, u32)]) -> (usize, usize, Option<u32>, Option<u32>) {
+    let inside = |a: u32| copies.iter().any(|&(s, n)| a >= s && a - s < n);
+    let (mut n, mut out, mut first_out, mut first) = (0, 0, None, None);
+    for (i, (a, b)) in gpu.iter().zip(sw).enumerate() {
+        if a != b {
+            let i = i as u32;
+            n += 1;
+            first.get_or_insert(i);
+            if !inside(i) {
+                out += 1;
+                first_out.get_or_insert(i);
+            }
+        }
+    }
+    (n, out, first_out, first)
+}
+
 /// Opens and boots an image with both renderers (see `Tee`); the error says why the GPU did not
 /// open.
 pub fn boot_tee(path: &Path) -> Result<Gamecube> {

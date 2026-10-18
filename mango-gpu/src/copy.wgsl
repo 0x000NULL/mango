@@ -28,6 +28,9 @@ struct Copy {
 
 // A product rounded on its own (uber.wgsl's `rnd`): k.yscale.w is zero, which the driver cannot
 // know, so it cannot fuse the product into the add after it.
+fn rnd(x: f32) -> f32 {
+    return bitcast<f32>(bitcast<u32>(x) ^ bitcast<u32>(k.yscale.w));
+}
 fn rnd4(x: vec4<f32>) -> vec4<f32> {
     return bitcast<vec4<f32>>(bitcast<vec4<u32>>(x) ^ vec4<u32>(bitcast<u32>(k.yscale.w)));
 }
@@ -157,7 +160,7 @@ fn stage_xfb(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= pairs || id.y >= k.rect.w) {
         return;
     }
-    let y = f32(k.rect.y) + f32(id.y) * k.yscale.x;
+    let y = f32(k.rect.y) + rnd(f32(id.y) * k.yscale.x);
     let x = i32(k.rect.x + id.x * 2u);
     let w = ycbycr(filtered_1x(x, y), filtered_1x(x + 1, y));
     // Little-endian: the bytes Y1 Cb Y2 Cr, as RAM holds them.
@@ -188,7 +191,7 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
     if (ox >= k.rect.z * s || oy >= k.rect.w * s) {
         return;
     }
-    let y = f32(k.rect.y * s) + f32(oy) * k.yscale.x;
+    let y = f32(k.rect.y * s) + rnd(f32(oy) * k.yscale.x);
     let x = i32(k.rect.x * s + ox);
     let w = ycbycr(filtered(x, y), filtered(x + 1, y));
     let q1 = ycbcr_to_rgb(w.x, w.y, w.w);

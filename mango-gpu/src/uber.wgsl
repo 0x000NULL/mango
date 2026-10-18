@@ -63,14 +63,17 @@ const PLANES: u32 = 36u;
 // driver may fuse a product into the add after it (an FMA, one rounding), and whether it does
 // moves with the shader's text, so the picture moved with unrelated edits (PROGRESS, the float
 // paths). `rnd` rounds a product on its own: d.screen.w is always zero, but the driver cannot
-// know it, so it cannot fuse across the XOR. `dv` is a / b correctly rounded (a GPU's division
-// is not): the quotient, then one residual step.
+// know it, so it cannot fuse across the XOR. A fast-math compiler (Metal's, always on under
+// wgpu) may also reorder a sum of three terms, so the first two go through `rnd` as well.
+// `dv` is a / b correctly rounded (a GPU's division is not): the quotient, then one residual
+// step, the quotient behind `rnd` so that the residual cannot be folded to zero.
 fn rnd(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) ^ bitcast<u32>(d.screen.w)); }
+fn rnd2(x: vec2<f32>) -> vec2<f32> { return bitcast<vec2<f32>>(bitcast<vec2<u32>>(x) ^ vec2<u32>(bitcast<u32>(d.screen.w))); }
 fn rnd3(x: vec3<f32>) -> vec3<f32> { return bitcast<vec3<f32>>(bitcast<vec3<u32>>(x) ^ vec3<u32>(bitcast<u32>(d.screen.w))); }
 fn rnd4(x: vec4<f32>) -> vec4<f32> { return bitcast<vec4<f32>>(bitcast<vec4<u32>>(x) ^ vec4<u32>(bitcast<u32>(d.screen.w))); }
 
 fn dv(a: f32, b: f32) -> f32 {
-    let q = a / b;
+    let q = rnd(a / b);
     let e = fma(-q, b, a);
     return fma(e, 1.0 / b, q);
 }
@@ -132,7 +135,7 @@ fn vs(v: In) -> Varyings {
 // Plane `i` of triangle `base` at (x, y): geom::eval.
 fn ev(base: u32, i: u32, x: f32, y: f32) -> f32 {
     let p = planes[base + i];
-    return (rnd(p.x * x) + rnd(p.y * y)) + p.z;
+    return rnd(rnd(p.x * x) + rnd(p.y * y)) + p.z;
 }
 
 // The konst fractions 1, 7/8 ... 1/8 on the 8-bit scale (mango-sw's KONST_FRACTIONS).
@@ -297,7 +300,7 @@ fn fog(c: vec4<u32>, z: u32, x: u32) -> vec4<u32> {
         case 7u: { f = exp2(-8.0 * zn * zn); }
         default: { f = zn; }
     }
-    let rgb = clamp(rnd3(vec3<f32>(c.xyz) * (1.0 - f)) + rnd3(d.fog_color.xyz * f) + 0.5, vec3<f32>(0.0), vec3<f32>(255.0));
+    let rgb = clamp(rnd3(rnd3(vec3<f32>(c.xyz) * (1.0 - f)) + rnd3(d.fog_color.xyz * f)) + 0.5, vec3<f32>(0.0), vec3<f32>(255.0));
     return vec4<u32>(vec3<u32>(rgb), c.w);
 }
 
@@ -565,7 +568,7 @@ fn ind_coord(s: u32, direct: vec2<f32>, texel: vec4<i32>, prev: ptr<function, ve
     if (m >= 1u && m <= 3u) {
         let k0 = d.ind_mtx[2u * (m - 1u)];
         let k1 = d.ind_mtx[2u * (m - 1u) + 1u];
-        off = vec2<f32>(((rnd(k0.x * v.x) + rnd(k0.z * v.y)) + rnd(k1.x * v.z)) * k1.z, ((rnd(k0.y * v.x) + rnd(k0.w * v.y)) + rnd(k1.y * v.z)) * k1.z);
+        off = vec2<f32>((rnd(rnd(k0.x * v.x) + rnd(k0.z * v.y)) + rnd(k1.x * v.z)) * k1.z, (rnd(rnd(k0.y * v.x) + rnd(k0.w * v.y)) + rnd(k1.y * v.z)) * k1.z);
     } else if (m >= 5u && m <= 7u) {
         let e = d.ind_mtx[2u * (m - 5u) + 1u].z;
         off = vec2<f32>((direct.x / 256.0 * v.x) * e, (direct.y / 256.0 * v.x) * e);
@@ -640,8 +643,8 @@ fn fs(v: Varyings) -> Out {
             // so at a render scale the footprint (and the level) is the output pixel's.
             let off = p - p0;
             let step = 1.0 / sc;
-            let px = uv(base, c, fx + step, fy) + off;
-            let py = uv(base, c, fx, fy + step) + off;
+            let px = rnd2(uv(base, c, fx + step, fy) + off);
+            let py = rnd2(uv(base, c, fx, fy + step) + off);
             let ex = px - p;
             let ey = py - p;
             let rho = sqrt(max(rnd(ex.x * ex.x) + rnd(ex.y * ex.y), rnd(ey.x * ey.x) + rnd(ey.y * ey.y)));

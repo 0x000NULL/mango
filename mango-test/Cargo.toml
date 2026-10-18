@@ -37,3 +37,7 @@ path = "perf/gpucost.rs"
 [[example]]
 name = "startup"
 path = "perf/startup.rs"
+
+[[example]]
+name = "gpudiff"
+path = "perf/gpudiff.rs"
