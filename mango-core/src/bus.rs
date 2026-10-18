@@ -757,7 +757,15 @@ impl Bus {
                 self.mark_range(a, n);
             }
             let rate32 = self.ai.dsp_32k();
-            return self.dsp.write16(pa - DSP_BASE, v, &mut self.ram, now, rate32);
+            if pa - DSP_BASE == 0x02 && self.ram_fast == 0 {
+                // A mail may make the HLE read and write RAM anywhere (an AX list, its PBs).
+                self.land_all();
+            }
+            self.dsp.write16(pa - DSP_BASE, v, &mut self.ram, now, rate32);
+            for (a, n) in std::mem::take(&mut self.dsp.written) {
+                self.mark_range(a, n);
+            }
+            return;
         }
         if (CP_BASE..CP_BASE + CP_SIZE).contains(&pa) {
             self.tell_written();

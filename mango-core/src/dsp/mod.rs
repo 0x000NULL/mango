@@ -9,6 +9,7 @@
 //! RAM as they play (`pump`), into the machine's 48 kHz output (`audio.rs`).
 
 pub mod adpcm;
+pub mod ax;
 
 pub const DSP_BASE: u32 = 0x0C00_5000;
 pub const DSP_SIZE: u32 = 0x200;
@@ -78,6 +79,10 @@ pub struct Dsp {
     ax_header: Option<u32>,
     /// AX command lists the CPU has handed over (diagnostics).
     pub ax_lists: u64,
+    /// RAM the HLE wrote since the bus last took them (for its page marks; not state).
+    pub written: Vec<(u32, u32)>,
+    /// The first unknown AX command met (logged once; not state).
+    pub ax_unknown: Option<u16>,
 }
 
 /// A DSP task as the boot mails describe it.
@@ -155,6 +160,8 @@ impl Dsp {
             cmd_first: None,
             ax_header: None,
             ax_lists: 0,
+            written: Vec::new(),
+            ax_unknown: None,
 
             task: Task::default(),
         }
@@ -442,20 +449,25 @@ impl Dsp {
 
     /// Melee's AX protocol (the library mails BABE0180h, then the command list's
     /// address; the task's resume callback, reached by DCD10001h, hands over the next
-    /// list or marks the DSP free). The list is taken as done at once; mixing it is M5's.
-    fn ax_mail(&mut self, mail: u32) {
+    /// list or marks the DSP free). The list runs at once (`ax::run_list`) and is answered.
+    fn ax_mail(&mut self, mail: u32, ram: &mut [u8]) {
         if mail >> 16 == 0xBABE {
             self.ax_header = Some(mail);
             return;
         }
         if self.ax_header.take().is_some() {
             self.ax_lists += 1;
+            let report = ax::run_list(mail, ram, &self.aram, &mut self.written);
+            if let (Some(c), None) = (report.unknown_command, self.ax_unknown) {
+                eprintln!("dsp: AX list {mail:08x}: unknown command {c:04x}; the rest of the list is skipped");
+                self.ax_unknown = Some(c);
+            }
             self.send(TASK_RESUME_MAIL);
             self.interrupt_cpu();
         }
     }
 
-    fn hle_receive(&mut self, mail: u32, ram: &[u8]) {
+    fn hle_receive(&mut self, mail: u32, ram: &mut [u8]) {
         if let Some(cmd) = self.boot_cmd.take() {
             match cmd {
                 0x80F3_A001 => self.task.iram_mmem = mail,
@@ -478,7 +490,7 @@ impl Dsp {
             return;
         }
         if self.task.started > 0 && self.task.ucode_hash.is_some_and(|h| AX_UCODES.contains(&h)) {
-            self.ax_mail(mail);
+            self.ax_mail(mail, ram);
             return;
         }
         if mail >> 16 == 0x80F3 {
