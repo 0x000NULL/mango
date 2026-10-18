@@ -4,6 +4,7 @@
 pub mod ai;
 pub mod boot;
 pub mod bus;
+pub mod card;
 pub mod cpu;
 pub mod di;
 pub mod disc;

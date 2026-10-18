@@ -3,9 +3,9 @@
 //!
 //! Devices: channel 0 device 1 is the IPL chip, one device at four address ranges (YAGCD 10.1):
 //! the mask ROM (we have no IPL, so it reads as zeros), the RTC, the 64-byte SRAM and the UART
-//! (whose writes are kept as a debug log). The memory card slots (channel 0 and 1, device 0) are
-//! empty for now (EXT = 0), as are serial port 1 and channel 2's AD16. An absent device reads
-//! zeros. Transfers complete at once, inside the write that starts them. Each choice is in
+//! (whose writes are kept as a debug log). The memory card slots (channel 0 and 1, device 0) hold
+//! the frontend's cards (`card`), shown by EXT; serial port 1 and channel 2's AD16 are empty. An
+//! absent device reads zeros. Transfers complete at once, inside the write that starts them. Each choice is in
 //! CLEAN-ROOM.
 
 /// The register block's physical base.
@@ -69,6 +69,10 @@ pub struct Exi {
     pub rtc_base: u32,
     /// Everything written to the UART (OS debug output on development units; nowhere on retail).
     pub uart: Vec<u8>,
+    /// The cards in slots A and B (the frontend's; not in save states).
+    pub cards: [Option<crate::card::CardImage>; 2],
+    /// Each slot's command in progress.
+    pub card_bus: [crate::card::CardBus; 2],
 }
 
 impl Default for Exi {
@@ -79,7 +83,31 @@ impl Default for Exi {
 
 impl Exi {
     pub fn new() -> Self {
-        Exi { ch: Default::default(), ipl: IplChip::default(), sram: default_sram(), rtc_base: RTC_DEFAULT, uart: Vec::new() }
+        Exi {
+            ch: Default::default(),
+            ipl: IplChip::default(),
+            sram: default_sram(),
+            rtc_base: RTC_DEFAULT,
+            uart: Vec::new(),
+            cards: [None, None],
+            card_bus: [crate::card::CardBus::new(), crate::card::CardBus::new()],
+        }
+    }
+
+    /// Put a card in slot 0 (A) or 1 (B), raising the slot's EXTINT (a title watches for it).
+    pub fn insert_card(&mut self, slot: usize, card: crate::card::CardImage) {
+        self.cards[slot] = Some(card);
+        self.card_bus[slot] = crate::card::CardBus::new();
+        self.ch[slot].csr |= csr::EXTINT;
+    }
+
+    /// Take the card out of a slot, raising its EXTINT.
+    pub fn eject_card(&mut self, slot: usize) -> Option<crate::card::CardImage> {
+        let card = self.cards[slot].take();
+        if card.is_some() {
+            self.ch[slot].csr |= csr::EXTINT;
+        }
+        card
     }
 
     /// The EXI line into the PI: any channel with an enabled interrupt raised.
@@ -97,8 +125,10 @@ impl Exi {
             return 0;
         }
         let c = &self.ch[n];
+        // EXT: a card is in the slot.
+        let ext = if n < 2 && self.cards[n].is_some() { csr::EXT } else { 0 };
         match reg & !3 {
-            0x00 => c.csr,
+            0x00 => c.csr | ext,
             0x04 => c.mar,
             0x08 => c.len,
             0x0C => c.cr,
@@ -126,10 +156,17 @@ impl Exi {
                 let status = c.csr & csr::STATUS & !v;
                 let romdis = (c.csr | v) & csr::ROMDIS & if n == 0 { !0 } else { 0 };
                 let keep = csr::EXIINTMASK | csr::TCINTMASK | csr::CLK | csr::CS | csr::EXTINTMASK;
-                c.csr = (v & keep) | status | romdis | (c.csr & csr::EXT);
+                c.csr = (v & keep) | status | romdis;
+                let after = c.csr & csr::CS;
                 // Deselecting the IPL chip ends its command.
-                if n == 0 && before == 1 << 8 && c.csr & csr::CS != before {
+                if n == 0 && before == 1 << 8 && after != before {
                     self.ipl = IplChip::default();
+                }
+                // Deselecting a card ends its command (an erase or write takes effect).
+                if n < 2 && before == 1 << 7 && after != before {
+                    if let Some(card) = &mut self.cards[n] {
+                        self.card_bus[n].end(card);
+                    }
                 }
             }
             0x04 => self.ch[n].mar = v & 0x03FF_FFE0,
@@ -195,6 +232,10 @@ impl Exi {
     fn exchange(&mut self, n: usize, device: Option<u32>, send: Option<u8>, seconds: u32) -> u8 {
         match (n, device) {
             (0, Some(1)) => self.ipl_byte(send, seconds),
+            (0 | 1, Some(0)) => match &mut self.cards[n] {
+                Some(card) => self.card_bus[n].exchange(card, send),
+                None => 0,
+            },
             _ => 0,
         }
     }
@@ -345,4 +386,5 @@ mod tests {
 
 crate::fields!(Channel { csr, mar, len, cr, data });
 crate::fields!(IplChip { command, pending, offset });
-crate::fields!(Exi { ch, ipl, sram, rtc_base, uart });
+// The cards' images are the frontend's, not state: a loaded state never rolls a card back.
+crate::fields!(Exi { ch, ipl, sram, rtc_base, uart, card_bus });

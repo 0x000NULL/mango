@@ -1,0 +1,166 @@
+//! Memory cards (YAGCD 10.7), on EXI channels 0 (slot A) and 1 (slot B), device 0.
+//!
+//! A Memory Card 2043: 16 MB of flash, 8 KB sectors, written 128 bytes at a time. Each select
+//! carries one command, its arguments and its data, byte by byte:
+//! - `00 00`, then the EXI device ID (YAGCD 10.2: 00000080h for a 2043);
+//! - `85 00`, then the card's two-byte ID; `83 00`, then the status byte; `89`: clear status;
+//! - `52` and four address bytes and four dummy bytes, then data from that offset;
+//! - `F1` and two sector address bytes: erase that 8 KB sector (to FFh);
+//! - `F2` and four address bytes, then up to 128 bytes to write there;
+//! - `F4 00 00`: erase the whole card.
+//!
+//! Erases and writes take effect when the command ends (the card is deselected) and complete at
+//! once, so the status always reads ready. The address bytes are YAGCD's: `(a >> 17) & 7Fh`,
+//! `(a >> 9) & FFh`, `(a >> 7) & 3`, `a & 7Fh`. Values YAGCD leaves open are our choices
+//! (CLEAN-ROOM): the card ID reads 0000h, and the card answers as already unlocked
+//! (M4-DESIGN, answer 1). Other commands are logged and ignored.
+//!
+//! The image belongs to the frontend (one file per slot, flushed when `dirty`), not to save
+//! states: loading a state never rolls a card back. Its command state is in the state.
+
+/// Bytes in a Memory Card 2043.
+pub const CARD_SIZE: usize = 16 * 1024 * 1024;
+const SECTOR: usize = 8 * 1024;
+/// YAGCD 10.2's ID for a Memory Card 2043.
+pub const CARD_2043_ID: u32 = 0x0000_0080;
+/// The status byte: bit 0, ready.
+const READY: u8 = 0x01;
+
+/// A card's image.
+#[derive(Clone, Debug)]
+pub struct CardImage {
+    pub data: Vec<u8>,
+    /// Written since the frontend last saved it.
+    pub dirty: bool,
+}
+
+impl CardImage {
+    /// A blank card, as flash comes erased: all FFh (the title formats it).
+    pub fn blank() -> Self {
+        CardImage { data: vec![0xFF; CARD_SIZE], dirty: false }
+    }
+
+    /// An image read back from a file; one of the wrong size is refused.
+    pub fn from_bytes(data: Vec<u8>) -> Option<Self> {
+        (data.len() == CARD_SIZE).then_some(CardImage { data, dirty: false })
+    }
+}
+
+/// One command's progress on the card's side of the bus.
+#[derive(Clone, Debug, Default)]
+pub struct CardBus {
+    /// The bytes sent this select (the command and its arguments, then write data).
+    sent: Vec<u8>,
+    /// Bytes exchanged this select.
+    at: u32,
+    status: u8,
+    /// Commands seen that the card ignores (a probe's log: first byte, count).
+    pub unknown: Vec<(u8, u32)>,
+    /// When set, every command as it ends: its first bytes sent and the bytes exchanged (probes).
+    pub trace: Option<Vec<(Vec<u8>, u32)>>,
+}
+
+crate::fields!(CardBus { sent, at, status });
+
+fn address(b: &[u8]) -> usize {
+    ((b[0] as usize & 0x7F) << 17) | ((b[1] as usize) << 9) | ((b[2] as usize & 3) << 7) | (b[3] as usize & 0x7F)
+}
+
+impl CardBus {
+    pub fn new() -> Self {
+        CardBus { status: READY, ..Default::default() }
+    }
+
+    /// One byte each way during a select.
+    pub fn exchange(&mut self, image: &mut CardImage, send: Option<u8>) -> u8 {
+        let i = self.at as usize;
+        self.at += 1;
+        if let Some(b) = send {
+            if self.sent.len() < 4096 {
+                self.sent.push(b);
+            }
+        }
+        let Some(&cmd) = self.sent.first() else { return 0xFF };
+        match cmd {
+            0x00 if i >= 2 => CARD_2043_ID.to_be_bytes()[(i - 2) % 4],
+            0x85 if i >= 2 => 0x00,
+            0x83 if i >= 2 => self.status,
+            0x52 if i >= 9 && self.sent.len() >= 5 => image.data[(address(&self.sent[1..5]) + i - 9) % CARD_SIZE],
+            _ => 0xFF,
+        }
+    }
+
+    /// The card is deselected: the command ends, and an erase or write takes effect.
+    pub fn end(&mut self, image: &mut CardImage) {
+        let sent = std::mem::take(&mut self.sent);
+        if let Some(t) = &mut self.trace {
+            t.push((sent.iter().take(9).copied().collect(), self.at));
+        }
+        self.at = 0;
+        let Some(&cmd) = sent.first() else { return };
+        match cmd {
+            0x00 | 0x83 | 0x85 | 0x52 => {}
+            0x89 => self.status = READY,
+            0xF1 if sent.len() >= 3 => {
+                let at = (((sent[1] as usize & 0x7F) << 17) | ((sent[2] as usize) << 9)) % CARD_SIZE & !(SECTOR - 1);
+                image.data[at..at + SECTOR].fill(0xFF);
+                image.dirty = true;
+            }
+            0xF2 if sent.len() >= 5 => {
+                let base = address(&sent[1..5]);
+                // A write stays within its 128-byte page.
+                let page = base & !0x7F;
+                for (k, &b) in sent[5..].iter().take(0x80).enumerate() {
+                    image.data[(page + ((base + k) & 0x7F)) % CARD_SIZE] = b;
+                }
+                image.dirty = true;
+            }
+            0xF4 if sent.len() >= 3 => {
+                image.data.fill(0xFF);
+                image.dirty = true;
+            }
+            _ => match self.unknown.iter_mut().find(|(c, _)| *c == cmd) {
+                Some((_, n)) => *n += 1,
+                None => self.unknown.push((cmd, 1)),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command(bus: &mut CardBus, card: &mut CardImage, out: &[u8], read: usize) -> Vec<u8> {
+        for &b in out {
+            bus.exchange(card, Some(b));
+        }
+        let got = (0..read).map(|_| bus.exchange(card, None)).collect();
+        bus.end(card);
+        got
+    }
+
+    #[test]
+    fn a_card_identifies_writes_reads_and_erases() {
+        let mut card = CardImage::blank();
+        let mut bus = CardBus::new();
+        assert_eq!(command(&mut bus, &mut card, &[0, 0], 4), CARD_2043_ID.to_be_bytes());
+        assert_eq!(command(&mut bus, &mut card, &[0x83, 0], 1), [READY]);
+        // Write 128 bytes at 2000h + 80h (sector 1, page 1), then read them back.
+        let a = 0x2080usize;
+        let addr = [((a >> 17) & 0x7F) as u8, ((a >> 9) & 0xFF) as u8, ((a >> 7) & 3) as u8, (a & 0x7F) as u8];
+        let data: Vec<u8> = (0..128).map(|i| i as u8).collect();
+        let mut out = vec![0xF2];
+        out.extend_from_slice(&addr);
+        out.extend_from_slice(&data);
+        command(&mut bus, &mut card, &out, 0);
+        assert!(card.dirty);
+        let mut rd = vec![0x52];
+        rd.extend_from_slice(&addr);
+        rd.extend_from_slice(&[0; 4]);
+        assert_eq!(command(&mut bus, &mut card, &rd, 128), data);
+        // Erase sector 1: FFh again.
+        command(&mut bus, &mut card, &[0xF1, ((a >> 17) & 0x7F) as u8, ((a >> 9) & 0xFF) as u8], 0);
+        assert_eq!(command(&mut bus, &mut card, &rd, 4), [0xFF; 4]);
+    }
+}
