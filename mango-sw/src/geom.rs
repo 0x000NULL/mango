@@ -24,9 +24,9 @@ pub struct ScreenVertex {
 /// A triangle's plane equations (a x + b y + c, in EFB pixels) for screen z and every
 /// interpolant: both renderers evaluate these, mango-gpu per pixel in its shader.
 pub fn planes(v: &[ScreenVertex; 3]) -> ([f32; 3], [[f32; 3]; N_ATTR]) {
+    let (x0, y0, x1, y1, x2, y2) = (v[0].x, v[0].y, v[1].x, v[1].y, v[2].x, v[2].y);
+    let det = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
     let plane = |f0: f32, f1: f32, f2: f32| -> [f32; 3] {
-        let (x0, y0, x1, y1, x2, y2) = (v[0].x, v[0].y, v[1].x, v[1].y, v[2].x, v[2].y);
-        let det = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
         let a = ((f1 - f0) * (y2 - y0) - (f2 - f0) * (y1 - y0)) / det;
         let b = ((x1 - x0) * (f2 - f0) - (x2 - x0) * (f1 - f0)) / det;
         [a, b, f0 - a * x0 - b * y0]
@@ -53,34 +53,69 @@ pub fn eval(p: &[f32; 3], x: f32, y: f32) -> f32 {
 
 /// One primitive's triangles, culled and wound with positive area (y down).
 pub fn triangles(state: &GxState, prim: Primitive, vertices: &[Vertex]) -> Vec<[ScreenVertex; 3]> {
-    let xv: Vec<XfVertex> = vertices.iter().map(|v| xform::transform(state, v)).collect();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(vertices.len());
+    triangles_into(state, prim, vertices, &mut out);
+    out
+}
+
+/// `triangles` into `out` (cleared first), for a caller that keeps the buffer.
+pub fn triangles_into(state: &GxState, prim: Primitive, vertices: &[Vertex], out: &mut Vec<[ScreenVertex; 3]>) {
+    out.clear();
+    // The transformed vertices and their screen mappings, kept between calls (draws are small
+    // and many: Wind Waker makes about 10,000 a field).
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<XfVertex>, Vec<Option<ScreenVertex>>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    SCRATCH.with_borrow_mut(|(xv, sv)| {
+        xv.clear();
+        xv.extend(vertices.iter().map(|v| xform::transform(state, v)));
+        if !matches!(prim, Primitive::Triangles | Primitive::Quads | Primitive::TriangleStrip | Primitive::TriangleFan) {
+            points_and_lines(state, xv, prim, out);
+        } else {
+            // Each vertex's screen mapping, once (a strip's or a fan's triangles share them),
+            // where the near plane leaves it whole; a triangle with a vertex beyond it is
+            // clipped from xv.
+            sv.clear();
+            sv.extend(xv.iter().map(|v| inside(v).then(|| to_screen(state, v))));
+            surfaces(state, prim, xv, sv, out);
+        }
+    })
+}
+
+fn surfaces(state: &GxState, prim: Primitive, xv: &[XfVertex], sv: &[Option<ScreenVertex>], out: &mut Vec<[ScreenVertex; 3]>) {
+    let mut tri = |i: usize, j: usize, k: usize| match (&sv[i], &sv[j], &sv[k]) {
+        (Some(a), Some(b), Some(c)) => emit(state, &[*a, *b, *c], true, out),
+        _ => triangle(state, [&xv[i], &xv[j], &xv[k]], true, out),
+    };
+    let n = xv.len();
     match prim {
         Primitive::Triangles => {
-            for t in xv.chunks_exact(3) {
-                triangle(state, [&t[0], &t[1], &t[2]], true, &mut out);
+            for i in (0..n / 3 * 3).step_by(3) {
+                tri(i, i + 1, i + 2);
             }
         }
         Primitive::Quads => {
-            for q in xv.chunks_exact(4) {
-                triangle(state, [&q[0], &q[1], &q[2]], true, &mut out);
-                triangle(state, [&q[0], &q[2], &q[3]], true, &mut out);
+            for i in (0..n / 4 * 4).step_by(4) {
+                tri(i, i + 1, i + 2);
+                tri(i, i + 2, i + 3);
             }
         }
         Primitive::TriangleStrip => {
-            for i in 2..xv.len() {
-                let t = if i % 2 == 0 { [&xv[i - 2], &xv[i - 1], &xv[i]] } else { [&xv[i - 1], &xv[i - 2], &xv[i]] };
-                triangle(state, t, true, &mut out);
+            for i in 2..n {
+                if i % 2 == 0 { tri(i - 2, i - 1, i) } else { tri(i - 1, i - 2, i) }
             }
         }
-        Primitive::TriangleFan => {
-            for i in 2..xv.len() {
-                triangle(state, [&xv[0], &xv[i - 1], &xv[i]], true, &mut out);
+        _ => {
+            for i in 2..n {
+                tri(0, i - 1, i);
             }
         }
-        _ => points_and_lines(state, &xv, prim, &mut out),
     }
-    out
+}
+
+/// In front of the near plane (z >= -w), with a usable w.
+fn inside(v: &XfVertex) -> bool {
+    v.clip[2] + v.clip[3] >= 0.0 && v.clip[3] > 1e-7
 }
 
 fn to_screen(state: &GxState, v: &XfVertex) -> ScreenVertex {
@@ -103,27 +138,41 @@ fn to_screen(state: &GxState, v: &XfVertex) -> ScreenVertex {
 
 /// Clip a triangle against the near plane (z >= -w) and emit what is left.
 fn triangle(state: &GxState, tri: [&XfVertex; 3], cull: bool, out: &mut Vec<[ScreenVertex; 3]>) {
-    let inside = |v: &XfVertex| v.clip[2] + v.clip[3] >= 0.0 && v.clip[3] > 1e-7;
-    let mut poly: Vec<XfVertex> = tri.iter().map(|v| **v).collect();
-    if !tri.iter().all(|v| inside(v)) {
-        let mut clipped = Vec::with_capacity(4);
-        for i in 0..poly.len() {
-            let (a, b) = (&poly[i], &poly[(i + 1) % poly.len()]);
-            let (da, db) = (a.clip[2] + a.clip[3], b.clip[2] + b.clip[3]);
-            if da >= 0.0 {
-                clipped.push(*a);
-            }
-            if (da >= 0.0) != (db >= 0.0) {
-                let t = da / (da - db);
-                clipped.push(lerp_vertex(a, b, t));
-            }
-        }
-        poly = clipped.into_iter().filter(|v| v.clip[3] > 1e-7).collect();
-    }
-    if poly.len() < 3 {
+    if tri.iter().all(|v| inside(v)) {
+        emit(state, &tri.map(|v| to_screen(state, v)), cull, out);
         return;
     }
-    let sv: Vec<ScreenVertex> = poly.iter().map(|v| to_screen(state, v)).collect();
+    // One plane cuts a triangle into at most four vertices.
+    let mut clipped = [*tri[0]; 4];
+    let mut n = 0;
+    for i in 0..3 {
+        let (a, b) = (tri[i], tri[(i + 1) % 3]);
+        let (da, db) = (a.clip[2] + a.clip[3], b.clip[2] + b.clip[3]);
+        if da >= 0.0 && a.clip[3] > 1e-7 {
+            clipped[n] = *a;
+            n += 1;
+        }
+        if (da >= 0.0) != (db >= 0.0) {
+            let t = da / (da - db);
+            let v = lerp_vertex(a, b, t);
+            if v.clip[3] > 1e-7 {
+                clipped[n] = v;
+                n += 1;
+            }
+        }
+    }
+    if n < 3 {
+        return;
+    }
+    let mut sv = [ScreenVertex { x: 0.0, y: 0.0, z: 0.0, attr: [0.0; N_ATTR] }; 4];
+    for i in 0..n {
+        sv[i] = to_screen(state, &clipped[i]);
+    }
+    emit(state, &sv[..n], cull, out);
+}
+
+/// A convex polygon's fan of triangles, culled and wound with positive area.
+fn emit(state: &GxState, sv: &[ScreenVertex], cull: bool, out: &mut Vec<[ScreenVertex; 3]>) {
     for i in 1..sv.len() - 1 {
         let mut v = [sv[0], sv[i], sv[i + 1]];
         let area = (v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y);

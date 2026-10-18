@@ -271,6 +271,82 @@ fn overlapping_pending_copies_land_in_order() {
     );
 }
 
+/// Two programmable-path draws in a row whose blocks are equal and whose triangles do not
+/// overlap, but whose scissors differ (left half, right half): mango-gpu must not join them into
+/// one draw call (the second would be cut by the first's scissor). The EFB, copied to RAM, must
+/// be mango-sw's, and the right half drawn.
+#[test]
+fn draws_with_other_state_are_never_joined() {
+    if !gpu() {
+        return;
+    }
+    use mango_core::gx::{Primitive, Renderer, vertex::Vertex};
+    let mut sw = mango_sw::SwRenderer::new();
+    let mut gpu = mango_gpu::GpuRenderer::new().unwrap();
+    let mut ram_sw = vec![0u8; 0x40000];
+    let mut ram_gpu = ram_sw.clone();
+    // Clear the EFB to black (a copy to scratch RAM).
+    let clear = copy_state(0x20000, [0, 0, 0, 255]);
+    sw.efb_copy(&clear, &mut ram_sw);
+    gpu.efb_copy(&clear, &mut ram_gpu);
+    // Positions in EFB pixels: identity position matrix, an orthographic identity projection,
+    // the viewport only adding the 342 bias that BP 59h's scissor offset takes away.
+    let mut st = mango_core::gx::GxState::default();
+    for r in 0..3 {
+        st.xf[r * 4 + r] = 1.0f32.to_bits();
+    }
+    let xf = |st: &mut mango_core::gx::GxState, reg: usize, v: u32| st.xf[0x1000 + reg] = v;
+    for (i, v) in [1.0f32, 0.0, 1.0, 0.0, 0.0, 0.5].iter().enumerate() {
+        xf(&mut st, 0x20 + i, v.to_bits());
+    }
+    xf(&mut st, 0x26, 1);
+    for (i, v) in [1.0f32, 1.0, 0.0, 342.0, 342.0, 0.0].iter().enumerate() {
+        xf(&mut st, 0x1A + i, v.to_bits());
+    }
+    st.bp[0x59] = 171 | 171 << 10;
+    // One color channel, material from the vertex; one TEV stage passing the rasterized color.
+    xf(&mut st, 0x09, 1);
+    xf(&mut st, 0x0E, 1);
+    xf(&mut st, 0x10, 1);
+    st.bp[0xC0] = 0xA | 0xF << 4 | 0xF << 8 | 0xF << 12;
+    st.bp[0xC1] = 5 << 4 | 7 << 7 | 7 << 10 | 7 << 13;
+    st.bp[0xF3] = 7 << 16 | 7 << 19;
+    st.bp[0xF6] = 4;
+    st.bp[0xF7] = 0xE;
+    // A logic op (OR) with color and alpha updates: the programmable path.
+    st.bp[0x41] = 1 << 1 | 1 << 3 | 1 << 4 | 7 << 12;
+    st.bp[0x43] = 1;
+    let vertex = |x: f32, y: f32, color: [u8; 4]| Vertex {
+        pos_mtx: 0,
+        tex_mtx: [0; 8],
+        pos: [x, y, 0.0],
+        nrm: [[0.0; 3]; 3],
+        color: [color, color],
+        tex: [[0.0; 2]; 8],
+        has: Default::default(),
+    };
+    // SU_SCIS0/1: x in bits 12-22, y in 0-10, both biased by 342.
+    let scissor = |x0: u32, x1: u32| ((x0 + 342) << 12 | 342, (x1 + 342) << 12 | (31 + 342));
+    for (x0, color) in [(0u32, [255, 0, 0, 255]), (32, [0, 255, 0, 255])] {
+        (st.bp[0x20], st.bp[0x21]) = scissor(x0, x0 + 31);
+        let (l, r) = (x0 as f32, x0 as f32 + 32.0);
+        let quad = [vertex(l, 0.0, color), vertex(r, 0.0, color), vertex(r, 32.0, color), vertex(l, 32.0, color)];
+        sw.draw(&st, &mut ram_sw, Primitive::Quads, &quad);
+        gpu.draw(&st, &mut ram_gpu, Primitive::Quads, &quad);
+    }
+    let copy = copy_state(0x10000, [0, 0, 0, 255]);
+    sw.efb_copy(&copy, &mut ram_sw);
+    gpu.efb_copy(&copy, &mut ram_gpu);
+    let len = ram_gpu.len() as u32;
+    gpu.land(&mut ram_gpu, 0, len);
+    assert!(gpu.pending().is_empty());
+    assert_eq!(gpu.lost(), None, "mango-gpu gave up");
+    // RGBA8 tiles are 4x4, AR then GB halves: the first tile at x 32 starts 8 tiles (512 bytes) in.
+    let right = &ram_sw[0x10000 + 8 * 64..0x10000 + 8 * 64 + 64];
+    assert!(right[32..].chunks(2).any(|gb| gb[0] != 0), "mango-sw drew the right half green: {right:02x?}");
+    assert!(ram_gpu[..] == ram_sw[..], "RAM is mango-sw's");
+}
+
 /// A device lost with a copy pending whose bytes never arrive (forced): landing it must neither
 /// hang nor panic, and the copy is dropped and logged, RAM keeping what it held.
 #[test]

@@ -146,20 +146,24 @@ pub fn transform(state: &GxState, v: &Vertex) -> XfVertex {
         let at = 0x400 + ((v.pos_mtx as usize + r) % 32) * 3;
         [state.xf_f32(at), state.xf_f32(at + 1), state.xf_f32(at + 2)]
     };
-    let n_in = v.nrm[0];
+    let ncolors = state.xf_reg(reg::NUMCOLORS).min(2) as usize;
+    // Only lighting reads the transformed normal (texgen takes the vertex's own).
+    let lit = (0..ncolors.max(1)).any(|n| (state.xf_reg(reg::COLOR0CNTRL + n) | state.xf_reg(reg::ALPHA0CNTRL + n)) & 2 != 0);
     let mut nrm = [0.0f32; 3];
-    for (r, out) in nrm.iter_mut().enumerate() {
-        let m = nrow(r);
-        *out = m[0] * n_in[0] + m[1] * n_in[1] + m[2] * n_in[2];
-    }
-    let len = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt();
-    if len > 0.0 {
-        for c in &mut nrm {
-            *c /= len;
+    if lit {
+        let n_in = v.nrm[0];
+        for (r, out) in nrm.iter_mut().enumerate() {
+            let m = nrow(r);
+            *out = m[0] * n_in[0] + m[1] * n_in[1] + m[2] * n_in[2];
+        }
+        let len = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt();
+        if len > 0.0 {
+            for c in &mut nrm {
+                *c /= len;
+            }
         }
     }
     let mut out = XfVertex { clip: project(state, eye), ..Default::default() };
-    let ncolors = state.xf_reg(reg::NUMCOLORS).min(2) as usize;
     for n in 0..ncolors.max(1) {
         out.color[n] = channel(state, v, n, eye, nrm);
     }

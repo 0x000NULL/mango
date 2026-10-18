@@ -348,6 +348,23 @@ struct BlendKey {
 const PE_SKIP_ALPHA_TEST: u32 = 1;
 const PE_PROGRAMMABLE: u32 = 2;
 
+/// The last draw block built (`draw_uniform`) and its inputs; empty bytes before the first.
+struct BlockMemo {
+    bp: [u32; 256],
+    tev_regs: [[i32; 4]; 4],
+    konst: [[i32; 4]; 4],
+    tops: [u32; 8],
+    scales: [u32; 8],
+    pe: u32,
+    bytes: Vec<u8>,
+}
+
+impl Default for BlockMemo {
+    fn default() -> Self {
+        BlockMemo { bp: [0; 256], tev_regs: [[0; 4]; 4], konst: [[0; 4]; 4], tops: [0; 8], scales: [0; 8], pe: 0, bytes: Vec::new() }
+    }
+}
+
 enum Cmd {
     /// Copy this EFB rectangle (1x pixels, inclusive) to `dst` for the programmable path.
     Snapshot { rect: [u32; 4] },
@@ -472,6 +489,11 @@ pub struct GpuRenderer {
     /// Vertex words (f32 x and y, u32 triangle) and the triangles' planes.
     verts: Vec<u32>,
     planes: Vec<f32>,
+    /// A draw's triangles, the buffer kept between draws.
+    tris: Vec<[geom::ScreenVertex; 3]>,
+    /// Where the last block pushed to `uniforms` starts.
+    last_uniform: u32,
+    block_memo: BlockMemo,
     uniforms: Vec<u8>,
     cmds: Vec<Cmd>,
     vbuf: Option<wgpu::Buffer>,
@@ -889,6 +911,9 @@ impl GpuRenderer {
             copy_check: Arc::default(),
             verts: Vec::new(),
             planes: Vec::new(),
+            tris: Vec::new(),
+            last_uniform: 0,
+            block_memo: BlockMemo::default(),
             uniforms: Vec::new(),
             cmds: Vec::new(),
             vbuf: None,
@@ -1097,9 +1122,16 @@ impl GpuRenderer {
     }
 
     fn push_uniform(&mut self, bytes: &[u8]) -> u32 {
+        // The same block as the last one pushed (draws in a row mostly differ only in their
+        // vertices): use it again.
+        let last = self.last_uniform as usize;
+        if self.uniforms.len() == last + bytes.len() && self.uniforms[last..] == *bytes {
+            return self.last_uniform;
+        }
         let at = align(self.uniforms.len() as u64, self.uniform_stride());
         self.uniforms.resize(at as usize, 0);
         self.uniforms.extend_from_slice(bytes);
+        self.last_uniform = at as u32;
         at as u32
     }
 
@@ -1109,6 +1141,35 @@ impl GpuRenderer {
         let uniform = self.push_uniform(&b);
         self.segment = None;
         self.cmds.push(Cmd::Clear { uniform, scissor });
+    }
+
+    /// The draw's block in `uniforms`: built as `draw_block`, unless it would be built from the
+    /// same inputs as the last (every BP register, the shadow's TEV registers and konst colors,
+    /// the textures' tops and scales, the PE flags), then the last one's bytes.
+    fn draw_uniform(&mut self, state: &GxState, tops: &[u32; 8], scales: &[u32; 8], pe: u32) -> u32 {
+        let m = &self.block_memo;
+        let hit = !m.bytes.is_empty()
+            && m.pe == pe
+            && m.tops == *tops
+            && m.scales == *scales
+            && m.bp == state.bp
+            && m.tev_regs == self.shadow.tev_regs
+            && m.konst == self.shadow.konst;
+        if !hit {
+            self.block_memo = BlockMemo {
+                bp: state.bp,
+                tev_regs: self.shadow.tev_regs,
+                konst: self.shadow.konst,
+                tops: *tops,
+                scales: *scales,
+                pe,
+                bytes: self.draw_block(state, tops, scales, pe),
+            };
+        }
+        let bytes = std::mem::take(&mut self.block_memo.bytes);
+        let uniform = self.push_uniform(&bytes);
+        self.block_memo.bytes = bytes;
+        uniform
     }
 
     /// The `Draw` block for this draw (uber.wgsl's layout).
@@ -2040,10 +2101,15 @@ impl GpuRenderer {
 
 impl GpuRenderer {
     fn gpu_draw(&mut self, state: &GxState, ram: &mut [u8], prim: Primitive, vertices: &[Vertex]) {
-        let tris = geom::triangles(state, prim, vertices);
-        if tris.is_empty() {
-            return;
+        let mut tris = std::mem::take(&mut self.tris);
+        geom::triangles_into(state, prim, vertices, &mut tris);
+        if !tris.is_empty() {
+            self.gpu_draw_triangles(state, ram, &tris);
         }
+        self.tris = tris;
+    }
+
+    fn gpu_draw_triangles(&mut self, state: &GxState, ram: &mut [u8], tris: &[[geom::ScreenVertex; 3]]) {
         let (s0, s1) = (state.bp[0x20], state.bp[0x21]);
         let sc =
             [((s0 >> 12) & 0x7FF) as i32 - 342, (s0 & 0x7FF) as i32 - 342, ((s1 >> 12) & 0x7FF) as i32 - 342, (s1 & 0x7FF) as i32 - 342];
@@ -2054,7 +2120,7 @@ impl GpuRenderer {
         }
         self.draws += 1;
         let first = (self.verts.len() / VERTEX_WORDS) as u32;
-        for t in &tris {
+        for t in tris {
             let tri = (self.planes.len() / (4 * PLANES)) as u32;
             let (zp, ap) = geom::planes(t);
             for p in std::iter::once(&zp).chain(ap.iter()) {
@@ -2097,8 +2163,7 @@ impl GpuRenderer {
         if split {
             // The depth pass: z as the draw asks, no alpha compare, no color. Then the color
             // pass where z now equals the pixel's (it passed and was written), z untouched.
-            let block = self.draw_block(state, &tops, &scales, PE_SKIP_ALPHA_TEST);
-            let uniform = self.push_uniform(&block);
+            let uniform = self.draw_uniform(state, &tops, &scales, PE_SKIP_ALPHA_TEST);
             let depth_key = PipeKey { blend: None, write_mask: 0, ..key };
             self.segment = None;
             self.cmds.push(Cmd::Draw { key: depth_key, first, count, uniform, scissor, blend_constant, textures });
@@ -2111,17 +2176,28 @@ impl GpuRenderer {
             self.times.lock().unwrap().stand_ins += 1;
         }
         if !programmable && !stand_in {
-            let block = self.draw_block(state, &tops, &scales, 0);
-            let uniform = self.push_uniform(&block);
+            let uniform = self.draw_uniform(state, &tops, &scales, 0);
             self.segment = None;
-            self.cmds.push(Cmd::Draw { key: color_key, first, count, uniform, scissor, blend_constant, textures });
+            // Straight after a draw with the same everything: one call (the same primitives in
+            // the same order).
+            if let Some(Cmd::Draw { key: k, first: f, count: c, uniform: u, scissor: sc, blend_constant: b, textures: tx }) = self.cmds.last_mut()
+                && *k == color_key
+                && *u == uniform
+                && *sc == scissor
+                && *b == blend_constant
+                && *tx == textures
+                && *f + *c == first
+            {
+                *c += count;
+            } else {
+                self.cmds.push(Cmd::Draw { key: color_key, first, count, uniform, scissor, blend_constant, textures });
+            }
             return;
         }
         // The programmable path: each triangle must see the ones before it in its destination.
         // Triangles whose pixels do not overlap share one snapshot (taken before the first, over
         // all of their boxes) and one draw call; an overlap starts a new run.
-        let block = self.draw_block(state, &tops, &scales, PE_PROGRAMMABLE);
-        let uniform = self.push_uniform(&block);
+        let uniform = self.draw_uniform(state, &tops, &scales, PE_PROGRAMMABLE);
         let prog_key = PipeKey { blend: None, write_mask: 0b1111, ..color_key };
         for (i, t) in tris.iter().enumerate() {
             let bx0 = (t.iter().map(|v| v.x).fold(f32::MAX, f32::min).floor() as i32).max(x0);
@@ -2146,9 +2222,12 @@ impl GpuRenderer {
                 mark_run(&mut self.cover, self.cover_run, self.scale, t, rect);
             }
             let tri_first = first + 6 * i as u32;
-            if let Some(Cmd::Draw { key, first: f, count: c, uniform: u, .. }) = self.cmds.last_mut()
+            if let Some(Cmd::Draw { key, first: f, count: c, uniform: u, scissor: sc, blend_constant: b, textures: tx }) = self.cmds.last_mut()
                 && *key == prog_key
                 && *u == uniform
+                && *sc == scissor
+                && *b == blend_constant
+                && *tx == textures
                 && *f + *c == tri_first
             {
                 *c += 6;
