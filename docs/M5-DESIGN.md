@@ -105,6 +105,12 @@ transcribed.
    the other AX titles.
 5. **Zelda/JAudio** for Wind Waker, then Pikmin/Luigi's Mansion as the probe sorts them. FLACs.
 6. **DTK** only if step 1 finds an exit title using it (question 2).
+6a. **The memory card unlock's DSP task** (2026-10-18, for M4's exit): Melee's
+   card library adds a 352-byte task while AX runs. First the DSP task switch (a task added
+   while another runs: the task manager's yield/resume handshake), then that
+   task HLE'd by hash from its interface only (FF000000h, its parameter block, one word
+   written to the output pointer, then done). After AX works for Melee. M4 owns the card
+   side.
 7. **Goldens**: after the listening pass, each exit title's PCM hash over its title-screen
    fields is pinned in `titles.rs` (local, MANGO_ROMS), beside the frame goldens.
 
