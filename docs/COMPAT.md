@@ -64,16 +64,16 @@ investigated, never answered by lowering a threshold. Upscaled frames (2-4x) hav
 go on a contact sheet beside mango-sw's 1x frame. The test needs MANGO_GPU=1 (the titles also
 MANGO_ROMS); `mango-test --psnr-against-sw` measures one run.
 
-| Checkpoint | Development PC, RTX 5060 Ti, Vulkan (616.92) | Mac, Apple A18 Pro, Metal (macOS 26.7.2; at 31d29a8) |
+| Checkpoint | Development PC, RTX 5060 Ti, Vulkan (616.92) | Mac, Apple A18 Pro, Metal (macOS 26.7.2; at 99d14be) |
 |---|---|---|
 | hello, 30 fields | identical | identical |
-| gxtest, 30 fields | identical (94.35 dB before the exact arithmetic below) | 87.48 / 68.86 dB (worst tile at 64, 160: the Gouraud triangle) |
+| gxtest, 30 fields | identical (94.35 dB before the exact arithmetic below) | identical (87.48 / 68.86 dB at 31d29a8, before the fast-math barriers) |
 | gxtest2, 30 fields | identical | identical |
 | gxtest3, 30 fields | identical | identical |
-| Wind Waker title, 1200 fields | identical (82.78 / 67.69 dB before the exact arithmetic, 88.48 with the shader text before that; 49.67 / 43.25 before the programmable path) | owed |
-| Melee title, 1900 fields | identical (79.76 / 68.38 dB before the exact arithmetic; 88.53 / 70.45 with the earlier shader text) | owed |
+| Wind Waker title, 1200 fields | identical (82.78 / 67.69 dB before the exact arithmetic, 88.48 with the shader text before that; 49.67 / 43.25 before the programmable path) | 60.91 / 41.14 dB at 31d29a8 (not re-run since the barriers) |
+| Melee title, 1900 fields | identical (79.76 / 68.38 dB before the exact arithmetic; 88.53 / 70.45 with the earlier shader text) | 80.03 / 68.69 dB at 31d29a8 |
 | gxtest4, 30 fields | in the tee gate (golden 2e1c2c9ffa57961e); mango-gpu alone identical (78.79 dB before the exact arithmetic), RAM and text byte-identical | identical |
-| gxtest6, 30 fields | in the tee gate (golden 7168ef7f0fab8b0d); identical (fog exp2, LOD log2/sqrt) | 81.61 / 63.46 dB (worst tile at 416, 320: the trilinear floor) |
+| gxtest6, 30 fields | in the tee gate (golden 7168ef7f0fab8b0d); identical (fog exp2, LOD log2/sqrt) | identical (81.61 / 63.46 dB at 31d29a8) |
 | gxtest5, 30 fields | in the tee gate (golden 75ae8d44c67cf3bf); mango-gpu alone identical (before Bus told it which pages were written, its second quad was red) | identical |
 
 **Exact on the development PC since the exact arithmetic (2026-10-18).** The numbers used to move with the
