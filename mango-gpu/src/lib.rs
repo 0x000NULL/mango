@@ -12,7 +12,10 @@
 //! so a game that draws its XFB on the CPU still shows (and a pool entry whose RAM has since been
 //! written by the CPU is dropped).
 
+mod cache;
 pub mod device;
+
+pub use cache::user_dir as cache_dir;
 
 use mango_core::gx::vertex::Vertex;
 use mango_core::gx::{GxState, Primitive, Renderer};
@@ -116,6 +119,179 @@ fn covers_run(cover: &mut [u32], run: u32, scale: u32, t: &[geom::ScreenVertex; 
         }
     }
     false
+}
+
+/// A draw pipeline for `key`: the ubershader with the pixel engine's fixed-function state. Each
+/// is a full compile of the ubershader, so they are built on worker threads (`PipeSlot`).
+fn build_pipeline(
+    dev: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    cache: Option<&wgpu::PipelineCache>,
+    key: PipeKey,
+) -> wgpu::RenderPipeline {
+    let factor = |f: u8| match f {
+        0 => wgpu::BlendFactor::Zero,
+        1 => wgpu::BlendFactor::One,
+        2 => wgpu::BlendFactor::Src,
+        3 => wgpu::BlendFactor::OneMinusSrc,
+        4 => wgpu::BlendFactor::SrcAlpha,
+        5 => wgpu::BlendFactor::OneMinusSrcAlpha,
+        6 => wgpu::BlendFactor::DstAlpha,
+        7 => wgpu::BlendFactor::OneMinusDstAlpha,
+        8 => wgpu::BlendFactor::Dst,
+        9 => wgpu::BlendFactor::OneMinusDst,
+        _ => wgpu::BlendFactor::Constant,
+    };
+    let component = |(s, d, op): (u8, u8, u8)| wgpu::BlendComponent {
+        src_factor: factor(s),
+        dst_factor: factor(d),
+        operation: if op == 1 { wgpu::BlendOperation::ReverseSubtract } else { wgpu::BlendOperation::Add },
+    };
+    let compare = |c: u32| match c {
+        0 => wgpu::CompareFunction::Never,
+        1 => wgpu::CompareFunction::Less,
+        2 => wgpu::CompareFunction::Equal,
+        3 => wgpu::CompareFunction::LessEqual,
+        4 => wgpu::CompareFunction::Greater,
+        5 => wgpu::CompareFunction::NotEqual,
+        6 => wgpu::CompareFunction::GreaterEqual,
+        _ => wgpu::CompareFunction::Always,
+    };
+    let attrs = [
+        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 0, shader_location: 0 },
+        wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32, offset: 8, shader_location: 1 },
+    ];
+    dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("uber"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: module,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: (VERTEX_WORDS * 4) as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &attrs,
+            })],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(key.depth_write),
+            depth_compare: Some(key.depth_compare.map(compare).unwrap_or(wgpu::CompareFunction::Always)),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: module,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: COLOR_FORMAT,
+                blend: key.blend.map(|b| wgpu::BlendState { color: component(b.color), alpha: component(b.alpha) }),
+                write_mask: wgpu::ColorWrites::from_bits_truncate(key.write_mask),
+            })],
+        }),
+        multiview_mask: None,
+        cache,
+    })
+}
+
+/// A draw pipeline on its way: the worker fills it in and wakes whoever waits.
+#[derive(Default)]
+struct PipeSlot {
+    done: Mutex<Option<(wgpu::RenderPipeline, std::time::Duration)>>,
+    ready: std::sync::Condvar,
+}
+
+impl PipeSlot {
+    fn fill(&self, p: wgpu::RenderPipeline, took: std::time::Duration) {
+        *self.done.lock().unwrap() = Some((p, took));
+        self.ready.notify_all();
+    }
+}
+
+/// What builds a pipeline: the device, the ubershader, its layout and the driver's cache.
+#[derive(Clone)]
+struct PipeSource {
+    dev: wgpu::Device,
+    module: wgpu::ShaderModule,
+    layout: wgpu::PipelineLayout,
+    cache: Option<wgpu::PipelineCache>,
+}
+
+impl PipeSource {
+    fn build(&self, key: PipeKey, slot: &PipeSlot) {
+        let t = std::time::Instant::now();
+        let p = build_pipeline(&self.dev, &self.module, &self.layout, self.cache.as_ref(), key);
+        slot.fill(p, t.elapsed());
+    }
+}
+
+#[derive(Default)]
+struct BuildQueue {
+    jobs: std::collections::VecDeque<(PipeKey, Arc<PipeSlot>)>,
+    stop: bool,
+}
+
+/// A few worker threads that build pipelines from a queue, oldest first. A pipeline someone has
+/// to wait for that no worker has taken yet is built by the waiter itself, so the one a draw
+/// needs never queues behind the others.
+struct Builder {
+    queue: Arc<(Mutex<BuildQueue>, std::sync::Condvar)>,
+    source: PipeSource,
+}
+
+impl Builder {
+    const WORKERS: usize = 2;
+
+    fn new(source: PipeSource) -> Builder {
+        let queue: Arc<(Mutex<BuildQueue>, std::sync::Condvar)> = Arc::default();
+        for _ in 0..Self::WORKERS {
+            let (q, src) = (queue.clone(), source.clone());
+            std::thread::spawn(move || {
+                loop {
+                    let job = {
+                        let mut g = q.0.lock().unwrap();
+                        while g.jobs.is_empty() && !g.stop {
+                            g = q.1.wait(g).unwrap();
+                        }
+                        if g.stop {
+                            return;
+                        }
+                        g.jobs.pop_front().unwrap()
+                    };
+                    src.build(job.0, &job.1);
+                }
+            });
+        }
+        Builder { queue, source }
+    }
+
+    fn push(&self, key: PipeKey, slot: Arc<PipeSlot>) {
+        self.queue.0.lock().unwrap().jobs.push_back((key, slot));
+        self.queue.1.notify_one();
+    }
+
+    /// Build `key` here and now if no worker has taken it yet.
+    fn take_over(&self, key: PipeKey) {
+        let job = {
+            let mut g = self.queue.0.lock().unwrap();
+            g.jobs.iter().position(|j| j.0 == key).and_then(|i| g.jobs.remove(i))
+        };
+        if let Some((k, slot)) = job {
+            self.source.build(k, &slot);
+        }
+    }
+}
+
+impl Drop for Builder {
+    fn drop(&mut self) {
+        self.queue.0.lock().unwrap().stop = true;
+        self.queue.1.notify_all();
+    }
 }
 
 /// What a pipeline is built for: the pixel engine's fixed-function state.
@@ -235,11 +411,19 @@ pub struct GpuRenderer {
     dst_view: wgpu::TextureView,
     efb_depth: wgpu::Texture,
     depth_view: wgpu::TextureView,
-    uber: wgpu::ShaderModule,
-    draw_layout: wgpu::PipelineLayout,
     uniform_layout: wgpu::BindGroupLayout,
     clear_layout: wgpu::BindGroupLayout,
     pipelines: HashMap<PipeKey, wgpu::RenderPipeline>,
+    /// Pipelines being built on worker threads.
+    building: HashMap<PipeKey, Arc<PipeSlot>>,
+    builder: Builder,
+    /// Wait for every pipeline a draw asks for (the harness: deterministic output), instead of
+    /// drawing through the programmable path while it builds (the frontend: no stalls).
+    pub sync_pipelines: bool,
+    /// The driver's pipeline cache (where the backend has one), and its file.
+    pipeline_cache: Option<wgpu::PipelineCache>,
+    pipeline_cache_file: Option<std::path::PathBuf>,
+    pipeline_cache_dirty: bool,
     clear_pipeline: wgpu::RenderPipeline,
     copy_layout: wgpu::BindGroupLayout,
     copy_pipeline: wgpu::ComputePipeline,
@@ -355,6 +539,13 @@ impl GpuRenderer {
     /// Opens the GPU and builds the EFB at an internal resolution scale (1-4): the EFB, copies
     /// and frames are `scale` times as large; copies to RAM stay 1x (box-downsampled).
     pub fn with_scale(scale: u32) -> Result<GpuRenderer, String> {
+        Self::with_options(scale, None)
+    }
+
+    /// `with_scale`, keeping the driver's pipeline cache in `cache_dir` (the frontend's per-user
+    /// cache directory) where the backend has one (Vulkan). Deleting it changes only how long
+    /// pipelines take to build.
+    pub fn with_options(scale: u32, cache_dir: Option<&std::path::Path>) -> Result<GpuRenderer, String> {
         if !(1..=4).contains(&scale) {
             return Err(format!("render scale {scale}: 1 to 4"));
         }
@@ -371,6 +562,10 @@ impl GpuRenderer {
         gpu.device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
             l.lock().unwrap().get_or_insert_with(|| format!("a GPU error: {e}"));
         }));
+        let (pipeline_cache, pipeline_cache_file) = match cache_dir {
+            Some(dir) if gpu.device.features().contains(wgpu::Features::PIPELINE_CACHE) => cache::open(&gpu, dir),
+            _ => (None, None),
+        };
         let dev = &gpu.device;
         let size = wgpu::Extent3d { width: EFB_WIDTH as u32 * scale, height: EFB_HEIGHT as u32 * scale, depth_or_array_layers: 1 };
         let efb = dev.create_texture(&wgpu::TextureDescriptor {
@@ -624,6 +819,12 @@ impl GpuRenderer {
         };
         let (stage_pipeline, expand_pipeline) = (tex_copy_pipeline("stage"), tex_copy_pipeline("expand"));
 
+        let builder = Builder::new(PipeSource {
+            dev: gpu.device.clone(),
+            module: uber.clone(),
+            layout: draw_layout.clone(),
+            cache: pipeline_cache.clone(),
+        });
         let mut r = GpuRenderer {
             gpu,
             lost,
@@ -636,11 +837,15 @@ impl GpuRenderer {
             dst_view,
             efb_depth,
             depth_view,
-            uber,
-            draw_layout,
             uniform_layout,
             clear_layout,
             pipelines: HashMap::new(),
+            building: HashMap::new(),
+            builder,
+            sync_pipelines: false,
+            pipeline_cache,
+            pipeline_cache_file,
+            pipeline_cache_dirty: false,
             clear_pipeline,
             copy_layout,
             copy_pipeline,
@@ -685,6 +890,12 @@ impl GpuRenderer {
         let full = [0, 0, EFB_WIDTH as u32 - 1, EFB_HEIGHT as u32 - 1];
         r.push_clear([0.0; 4], Z_FAR, full);
         r.flush(None);
+        // The programmable path's pipelines, one per depth state: the stand-ins for everything.
+        for depth_compare in std::iter::once(None).chain((0..8).map(Some)) {
+            for depth_write in [false, true] {
+                r.start_pipeline(PipeKey { blend: None, write_mask: 0b1111, depth_compare, depth_write });
+            }
+        }
         {
             let mut t = r.times.lock().unwrap();
             t.open = open;
@@ -1031,84 +1242,61 @@ impl GpuRenderer {
         (key, blend_constant)
     }
 
-    fn pipeline(&mut self, key: PipeKey) -> &wgpu::RenderPipeline {
-        if !self.pipelines.contains_key(&key) {
-            let factor = |f: u8| match f {
-                0 => wgpu::BlendFactor::Zero,
-                1 => wgpu::BlendFactor::One,
-                2 => wgpu::BlendFactor::Src,
-                3 => wgpu::BlendFactor::OneMinusSrc,
-                4 => wgpu::BlendFactor::SrcAlpha,
-                5 => wgpu::BlendFactor::OneMinusSrcAlpha,
-                6 => wgpu::BlendFactor::DstAlpha,
-                7 => wgpu::BlendFactor::OneMinusDstAlpha,
-                8 => wgpu::BlendFactor::Dst,
-                9 => wgpu::BlendFactor::OneMinusDst,
-                _ => wgpu::BlendFactor::Constant,
-            };
-            let component = |(s, d, op): (u8, u8, u8)| wgpu::BlendComponent {
-                src_factor: factor(s),
-                dst_factor: factor(d),
-                operation: if op == 1 { wgpu::BlendOperation::ReverseSubtract } else { wgpu::BlendOperation::Add },
-            };
-            let compare = |c: u32| match c {
-                0 => wgpu::CompareFunction::Never,
-                1 => wgpu::CompareFunction::Less,
-                2 => wgpu::CompareFunction::Equal,
-                3 => wgpu::CompareFunction::LessEqual,
-                4 => wgpu::CompareFunction::Greater,
-                5 => wgpu::CompareFunction::NotEqual,
-                6 => wgpu::CompareFunction::GreaterEqual,
-                _ => wgpu::CompareFunction::Always,
-            };
-            let attrs = [
-                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 0, shader_location: 0 },
-                wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32, offset: 8, shader_location: 1 },
-            ];
-            let t = std::time::Instant::now();
-            let p = self.gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("uber"),
-                layout: Some(&self.draw_layout),
-                vertex: wgpu::VertexState {
-                    module: &self.uber,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: (VERTEX_WORDS * 4) as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &attrs,
-                    })],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(key.depth_write),
-                    depth_compare: Some(key.depth_compare.map(compare).unwrap_or(wgpu::CompareFunction::Always)),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &self.uber,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: COLOR_FORMAT,
-                        blend: key.blend.map(|b| wgpu::BlendState { color: component(b.color), alpha: component(b.alpha) }),
-                        write_mask: wgpu::ColorWrites::from_bits_truncate(key.write_mask),
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
-            {
-                let mut times = self.times.lock().unwrap();
-                times.pipelines += t.elapsed();
-                times.pipeline_count += 1;
-            }
-            self.pipelines.insert(key, p);
+    /// Start building `key`'s pipeline on a worker thread, unless it is built or on its way.
+    fn start_pipeline(&mut self, key: PipeKey) {
+        if self.pipelines.contains_key(&key) || self.building.contains_key(&key) {
+            return;
         }
-        &self.pipelines[&key]
+        let slot = Arc::new(PipeSlot::default());
+        self.builder.push(key, slot.clone());
+        self.building.insert(key, slot);
+    }
+
+    /// Whether `key`'s pipeline is built (starting it if not). With `sync_pipelines`, it waits.
+    fn pipeline_ready(&mut self, key: PipeKey) -> bool {
+        if self.pipelines.contains_key(&key) {
+            return true;
+        }
+        if self.sync_pipelines {
+            self.wait_pipeline(key);
+            return true;
+        }
+        self.start_pipeline(key);
+        self.collect_pipeline(key, false)
+    }
+
+    /// Move a finished pipeline in from its slot, waiting for it if `wait`.
+    fn collect_pipeline(&mut self, key: PipeKey, wait: bool) -> bool {
+        let Some(slot) = self.building.get(&key).cloned() else { return self.pipelines.contains_key(&key) };
+        let t = std::time::Instant::now();
+        let mut done = slot.done.lock().unwrap();
+        while wait && done.is_none() {
+            done = slot.ready.wait(done).unwrap();
+        }
+        let Some((p, took)) = done.take() else { return false };
+        drop(done);
+        self.building.remove(&key);
+        self.pipelines.insert(key, p);
+        self.pipeline_cache_dirty = true;
+        let mut times = self.times.lock().unwrap();
+        times.pipelines += took;
+        times.pipeline_count += 1;
+        if wait {
+            times.pipeline_waits += t.elapsed();
+        }
+        true
+    }
+
+    /// `key`'s pipeline, built now if it must be.
+    fn wait_pipeline(&mut self, key: PipeKey) {
+        if self.pipelines.contains_key(&key) {
+            return;
+        }
+        self.start_pipeline(key);
+        let t = std::time::Instant::now();
+        self.builder.take_over(key);
+        self.times.lock().unwrap().pipeline_waits += t.elapsed();
+        self.collect_pipeline(key, true);
     }
 
     /// Upload the batch and record it (and `then`, a copy, after it) in one submission.
@@ -1145,7 +1333,7 @@ impl GpuRenderer {
         }
         let keys: Vec<PipeKey> = self.cmds.iter().filter_map(|c| if let Cmd::Draw { key, .. } = c { Some(*key) } else { None }).collect();
         for k in keys {
-            self.pipeline(k);
+            self.wait_pipeline(k);
         }
         let sets: Vec<[u32; 8]> =
             self.cmds.iter().filter_map(|c| if let Cmd::Draw { textures, .. } = c { Some(*textures) } else { None }).collect();
@@ -1882,7 +2070,13 @@ impl GpuRenderer {
             self.cmds.push(Cmd::Draw { key: depth_key, first, count, uniform, scissor, blend_constant, textures });
             color_key = PipeKey { depth_compare: Some(2), depth_write: false, ..key };
         }
-        if !programmable {
+        // Its fixed-function pipeline still building: the programmable path stands in (mango-sw's
+        // blend in the shader, one pipeline per depth state, built at start-up).
+        let stand_in = !programmable && !self.pipeline_ready(color_key);
+        if stand_in {
+            self.times.lock().unwrap().stand_ins += 1;
+        }
+        if !programmable && !stand_in {
             let block = self.draw_block(state, &tops, &scales, 0);
             let uniform = self.push_uniform(&block);
             self.segment = None;
@@ -2076,6 +2270,10 @@ pub struct Times {
     pub setup: std::time::Duration,
     pub pipelines: std::time::Duration,
     pub pipeline_count: u64,
+    /// The emulation thread's time blocked on pipelines being built.
+    pub pipeline_waits: std::time::Duration,
+    /// Draws that went through the programmable path while their pipeline was built.
+    pub stand_ins: u64,
     /// EFB-to-texture copies: recorded, landed (in all), landed by force (waiting for the GPU),
     /// and the time spent landing.
     pub copies_recorded: u64,
@@ -2085,7 +2283,27 @@ pub struct Times {
 }
 
 
+impl Drop for GpuRenderer {
+    fn drop(&mut self) {
+        self.save_pipeline_cache();
+    }
+}
+
 impl GpuRenderer {
+    /// Write the pipeline cache's file if pipelines were added since (atomically; at most every
+    /// few seconds of fields would do, but adds are rare after start-up).
+    fn save_pipeline_cache(&mut self) {
+        if !self.pipeline_cache_dirty || self.lost().is_some() {
+            return;
+        }
+        self.pipeline_cache_dirty = false;
+        if let (Some(c), Some(f)) = (&self.pipeline_cache, &self.pipeline_cache_file)
+            && let Some(data) = c.get_data()
+        {
+            cache::save(f, &data);
+        }
+    }
+
     /// After a device loss: land what arrived, drop (and log) the rest, so nothing waits on a
     /// GPU that is gone.
     fn settle(&mut self, ram: &mut [u8]) {
@@ -2111,6 +2329,7 @@ impl Renderer for GpuRenderer {
         if self.lost().is_some() {
             return self.settle(ram);
         }
+        self.save_pipeline_cache();
         let _ = self.gpu.device.poll(wgpu::PollType::Poll);
         while !self.pending.is_empty() && self.land_front(ram, false) {}
     }

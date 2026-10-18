@@ -114,7 +114,9 @@ pub fn open() -> Result<Gpu, String> {
         });
         adapters.sort_by_key(|a| rank(a.get_info().device_type));
         for adapter in adapters {
-            let desc = wgpu::DeviceDescriptor { label: Some("mango-gpu"), ..Default::default() };
+            // The driver's pipeline cache where the adapter has one (Vulkan).
+            let required_features = adapter.features() & wgpu::Features::PIPELINE_CACHE;
+            let desc = wgpu::DeviceDescriptor { label: Some("mango-gpu"), required_features, ..Default::default() };
             match pollster::block_on(adapter.request_device(&desc)) {
                 Ok((device, queue)) => {
                     let info = summary(adapter.get_info());

@@ -315,7 +315,7 @@ under 1% (the bar), measured in release on the interpreter, Wind Waker fields
    snapshot runs, and copy readback limited to the lines reached.
 8. GPU-resident EFB-to-texture copies (the proposal above, once approved).
 9. Start-up: pipelines on a worker thread with the programmable path as the stand-in, and the
-   Vulkan pipeline cache on disk.
+   Vulkan pipeline cache on disk (done; cold and warm readings taken on the development PC).
 10. The draw setup's CPU cost.
 
 Specialised pipelines (`spec.rs`) move to M9's speed work, on one condition
@@ -333,7 +333,11 @@ Each step lands green with its tests. The PSNR numbers go to PROGRESS as they ar
 - The ubershader's GPU time on the Mac's Apple GPU, Wind Waker fields 1100-1200, when the Mac is
   back. If GPU time dominates there, specialised pipelines are M3 work after all.
 - Start-up explained and handled: time to first frame, cold and warm, on the development PC and the Mac, with
-  no pipeline compile stalling play (step 9).
+  no pipeline compile stalling play (step 9; the development PC done, the Mac owed).
+- The float paths that move with the shader's text found, and moved to fixed point where cheap
+  (2026-10-17), with a report either way.
+- The texture hash memo made safe against CPU writes: per-page write stamps in Bus, under the 1%
+  bar, with a homebrew cell that fails without them.
 
 ## Open questions
 

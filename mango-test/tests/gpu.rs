@@ -172,6 +172,51 @@ fn gpu_alone_cpu_sees_mango_sws_copies() {
     assert!(p.whole >= OURS.0 && p.worst_tile >= OURS.1, "gxtest4 alone: {p}");
 }
 
+/// The pipeline cache only changes timing: gxtest3 (seven pipelines) with no cache file, with
+/// the file it saved, and with that file replaced by garbage, gives the same picture each time,
+/// and the garbage is rewritten as a cache file. On backends without a cache (no file), the
+/// first run's picture is all there is to compare.
+#[test]
+fn the_pipeline_cache_only_changes_timing() {
+    if !gpu() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("mango-pipecache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = repo_root().join("tests/roms/bin/gxtest3.iso");
+    let frame_with = |dir: &Path| {
+        let mut gc = mango_test::boot(&path).unwrap();
+        let mut r = mango_gpu::GpuRenderer::with_options(1, Some(dir)).unwrap();
+        r.sync_pipelines = true;
+        r.sync_frames = true;
+        gc.bus.gx.renderer = Box::new(r);
+        for _ in 0..30 {
+            run_field(&mut gc, &[]).unwrap();
+        }
+        let f = frame_hash(&gpu_frame(&mut gc));
+        drop(gc);
+        f
+    };
+    let files = || -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(&dir).map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).collect()).unwrap_or_default()
+    };
+    let first = frame_with(&dir);
+    let saved = files();
+    if saved.is_empty() {
+        eprintln!("no pipeline cache on this backend");
+        return;
+    }
+    assert_eq!(frame_with(&dir), first, "with the saved cache");
+    for f in &saved {
+        std::fs::write(f, b"garbage, not a pipeline cache").unwrap();
+    }
+    assert_eq!(frame_with(&dir), first, "with a garbage cache file");
+    for f in &saved {
+        assert_eq!(&std::fs::read(f).unwrap()[..8], b"MNGOPC01", "the garbage is rewritten");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A GX state for an RGBA8 EFB-to-texture copy of the 64x32 at (0, 0) to `dest`, then a clear
 /// of the EFB to `clear` (RGBA).
 fn copy_state(dest: u32, clear: [u8; 4]) -> mango_core::gx::GxState {

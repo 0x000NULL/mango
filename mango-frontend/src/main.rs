@@ -44,7 +44,7 @@ fn main() -> Result<()> {
     }
     let mut gc = boot(&args.image)?;
     if args.renderer == Renderer::Gpu {
-        match mango_gpu::GpuRenderer::with_scale(args.scale) {
+        match mango_gpu::GpuRenderer::with_options(args.scale, mango_gpu::cache_dir().as_deref()) {
             Ok(r) => {
                 eprintln!("GPU: {}", r.adapter());
                 gc.bus.gx.renderer = Box::new(r);
