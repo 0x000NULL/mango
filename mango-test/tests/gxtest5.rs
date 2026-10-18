@@ -17,6 +17,13 @@ fn gxtest5_draws_the_rewritten_texture() {
     assert!(green[1] > 200 && green[0] < 60 && green[2] < 60, "the second quad: {green:?}");
 }
 
+/// The golden, approved from gxtest5's contact sheet (2026-10-18).
+#[test]
+fn gxtest5_golden() {
+    let gc = run(&repo_root().join("tests/roms/bin/gxtest5.iso"), 30).unwrap();
+    assert_eq!(format!("{:016x}", mango_test::frame_hash(&frame(&gc))), "75ae8d44c67cf3bf");
+}
+
 /// The two quads' centres.
 fn gxtest5_quads(f: &mango_test::Frame) -> ([u8; 3], [u8; 3]) {
     let px = |x: u32, y: u32| {
