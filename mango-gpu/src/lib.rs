@@ -15,7 +15,7 @@
 mod cache;
 pub mod device;
 
-pub use cache::user_dir as cache_dir;
+pub use cache::{clear as clear_cache, user_dir as cache_dir};
 
 use mango_core::gx::vertex::Vertex;
 use mango_core::gx::{GxState, Primitive, Renderer};

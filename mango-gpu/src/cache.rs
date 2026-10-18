@@ -86,6 +86,18 @@ pub fn save(path: &Path, data: &[u8]) {
     }
 }
 
+/// Delete every pipeline cache file of ours in `dir` (Settings › Shader cache › Clear); other
+/// files are left alone. Returns how many went.
+pub fn clear(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == EXT) && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("mango-")))
+        .filter(|p| std::fs::remove_file(p).is_ok())
+        .count()
+}
+
 /// The per-user cache directory for a frontend: MANGO_CACHE_DIR, else the platform's (Windows
 /// %LOCALAPPDATA%\mango\cache, macOS ~/Library/Caches/mango, else $XDG_CACHE_HOME/mango or
 /// ~/.cache/mango). Never beside discs or the executable.
@@ -130,6 +142,11 @@ mod tests {
         }
         let n = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == EXT)).count();
         assert_eq!(n, KEEP);
+        // Clear takes our files and leaves the rest.
+        std::fs::write(dir.join("notes.txt"), b"keep").unwrap();
+        assert_eq!(clear(&dir), KEEP);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "only notes.txt is left");
+        assert_eq!(clear(&dir.join("missing")), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

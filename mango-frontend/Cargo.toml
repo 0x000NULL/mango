@@ -5,15 +5,40 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 rust-version.workspace = true
-description = "Mango, the desktop player. Until M4 only the headless runner (--headless --frames N --dump out.png); the window, library and settings arrive on basket v0.6.0 at M4."
+description = "Mango, the desktop player for mango-core: the wgpu renderer (mango-sw where no GPU opens), library, memory cards, save states, input, the frame queue, bench (pure Rust: minifb + cpal + gilrs, on the fruit-basket crates)."
 
 [[bin]]
 name = "mango"
 path = "src/main.rs"
 
 [dependencies]
+basket-app = { git = "https://github.com/0x000NULL/fruit-basket", tag = "v0.6.0" }
+basket-ui = { git = "https://github.com/0x000NULL/fruit-basket", tag = "v0.6.0" }
 mango-core = { path = "../mango-core" }
 mango-gpu = { path = "../mango-gpu" }
+mango-sw = { path = "../mango-sw" }
 mango-test = { path = "../mango-test" }
 anyhow = "1"
+chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
+minifb = "0.29"
+gilrs = "0.11"
+tiny-skia = "0.12"
+dirs = "7"
+toml = "1"
+serde = { version = "1", features = ["derive"] }
+png = "0.18"
+# Save-state compression (MIT; M4-DESIGN answer 4, docs/DEPS.md): the block format only.
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+basket-ui = { git = "https://github.com/0x000NULL/fruit-basket", tag = "v0.6.0", features = ["testing"] }
+
+[build-dependencies]
+basket-build = { git = "https://github.com/0x000NULL/fruit-basket", tag = "v0.6.0" }

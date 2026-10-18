@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="504" height="300" viewBox="0 0 504 300" fill="none" stroke="#1A1A1A" stroke-width="1.5">
+  <!-- Settings > Controls: a GameCube controller from above, drawn like a manual (no logos, no
+       marks): two grips, the control stick top left and the D-pad below it, START in the middle,
+       A with B, X and Y round it, the C-stick below them, L and R on the shoulders and Z above R
+       (shaded). Leader lines end at x=126 (left callouts, right-aligned keycaps end there) and
+       x=378 (right callouts start there). Callout rows, top y of each 22px keycap row: left L 20,
+       START 56, Stick / D-pad 124 (label) / 146 (keys); right Z 20, R 56, Y 92, X 128, A 164,
+       B 200, C-stick 236. Red dots mark the button each leader points at. -->
+  <rect x="158" y="54" width="52" height="10" rx="4" fill="#E7E0CF"/>
+  <rect x="294" y="54" width="52" height="10" rx="4" fill="#E7E0CF"/>
+  <rect x="302" y="44" width="34" height="8" rx="3" fill="#E7E0CF"/>
+  <path d="M160 66C200 58 304 58 344 66C366 72 374 88 372 110C370 140 366 176 360 206C354 236 330 244 318 226C308 210 300 200 286 198L218 198C204 200 196 210 186 226C174 244 150 236 144 206C138 176 134 140 132 110C130 88 138 72 160 66Z" fill="#F4EFE3"/>
+  <circle cx="184" cy="112" r="15"/><circle cx="184" cy="112" r="8" fill="#E7E0CF"/>
+  <path d="M200 160h12v6h6v12h-6v6h-12v-6h-6v-12h6z" fill="#E7E0CF"/>
+  <circle cx="252" cy="116" r="4.5"/>
+  <circle cx="322" cy="116" r="11"/>
+  <circle cx="300" cy="136" r="6"/>
+  <circle cx="348" cy="108" r="6"/>
+  <circle cx="320" cy="92" r="6"/>
+  <circle cx="298" cy="172" r="10"/><circle cx="298" cy="172" r="5" fill="#E7E0CF"/>
+  <g stroke-width="1">
+    <path d="M184 59 L126 31"/><path d="M252 116 L126 67"/><path d="M184 112 L126 157"/><path d="M206 172 L126 157"/>
+    <path d="M319 48 L378 31"/><path d="M330 59 L378 67"/><path d="M320 92 L378 103"/>
+    <path d="M348 108 L378 139"/><path d="M322 116 L378 175"/><path d="M300 136 L378 211"/>
+    <path d="M298 172 L378 247"/>
+  </g>
+  <g fill="#C8322A" stroke="none">
+    <circle cx="184" cy="59" r="2.6"/><circle cx="252" cy="116" r="2.6"/><circle cx="184" cy="112" r="2.6"/>
+    <circle cx="206" cy="172" r="2.6"/><circle cx="319" cy="48" r="2.6"/><circle cx="330" cy="59" r="2.6"/>
+    <circle cx="320" cy="92" r="2.6"/><circle cx="348" cy="108" r="2.6"/><circle cx="322" cy="116" r="2.6"/>
+    <circle cx="300" cy="136" r="2.6"/><circle cx="298" cy="172" r="2.6"/>
+  </g>
+</svg>

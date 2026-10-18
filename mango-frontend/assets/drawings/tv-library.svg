@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="436" height="288" viewBox="0 0 436 288" fill="none" stroke="#1A1A1A" stroke-width="1.5">
+  <!-- Library, right column: the television (Crabapple's tv-library.svg, its screen cut to
+       4:3). Layering, back to front: the selected disc's jewel case standing behind the set
+       (drawn by the app at x=77 y=0, 150x84, label from y=21; the set hides it below y=56),
+       then this drawing, then the game picture at x=24 y=72, 256x192, 1x, with a 1.5px ink
+       outline. Keycaps are placed by the app: "X" beside the upper knob at (362,101) in spot,
+       "Z" beside the lower knob at (362,155). The upper knob's ring is the screen's selection
+       mark. Line style of the Fruit Basket drawings. -->
+  <rect x="1" y="56" width="434" height="224" rx="22" fill="#F4EFE3"/>
+  <rect x="14" y="64" width="276" height="208" rx="10" fill="#E7E0CF"/>
+  <rect x="48" y="280" width="44" height="7" rx="2"/>
+  <rect x="344" y="280" width="44" height="7" rx="2"/>
+  <circle cx="340" cy="112" r="15" stroke="#C8322A" stroke-width="3"/>
+  <circle cx="340" cy="166" r="15"/>
+  <circle cx="340" cy="204" r="4"/>
+  <g stroke-width="1">
+    <path d="M312 222h98"/><path d="M312 230h98"/><path d="M312 238h98"/><path d="M312 246h98"/>
+    <path d="M312 254h98"/><path d="M312 262h98"/>
+  </g>
+</svg>
