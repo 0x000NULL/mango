@@ -66,20 +66,25 @@ MANGO_ROMS); `mango-test --psnr-against-sw` measures one run.
 | Checkpoint | Development PC, RTX 5060 Ti, Vulkan (616.92) | Mac |
 |---|---|---|
 | hello, 30 fields | identical | owed |
-| gxtest, 30 fields | 94.35 dB, worst tile 70.22 dB | owed |
+| gxtest, 30 fields | identical (94.35 dB before the exact arithmetic below) | owed |
 | gxtest2, 30 fields | identical | owed |
 | gxtest3, 30 fields | identical | owed |
-| Wind Waker title, 1200 fields | 82.78 dB, worst tile 67.69 dB (88.48 before the shader change below; 49.67 / 43.25 before the programmable path) | owed |
-| Melee title, 1900 fields | 79.76 dB, worst tile 68.38 dB (88.53 / 70.45 before the shader change below) | owed |
-| gxtest4, 30 fields | in the tee gate (golden 2e1c2c9ffa57961e); mango-gpu alone 78.79 dB, worst tile 60.17 dB, RAM and text byte-identical | owed |
+| Wind Waker title, 1200 fields | identical (82.78 / 67.69 dB before the exact arithmetic, 88.48 with the shader text before that; 49.67 / 43.25 before the programmable path) | owed |
+| Melee title, 1900 fields | identical (79.76 / 68.38 dB before the exact arithmetic; 88.53 / 70.45 with the earlier shader text) | owed |
+| gxtest4, 30 fields | in the tee gate (golden 2e1c2c9ffa57961e); mango-gpu alone identical (78.79 dB before the exact arithmetic), RAM and text byte-identical | owed |
 | gxtest5, 30 fields | in the tee gate (golden 75ae8d44c67cf3bf); mango-gpu alone identical (before Bus told it which pages were written, its second quad was red) | owed |
 
-**The numbers move with the shader's text.** Adding the scaled-copy sampler to uber.wgsl moved
-Melee from 88.53 to 79.76 dB, though the code it adds never runs there: Melee makes no texture
-copies, and its frame is 88.53 dB again with the old shader and the new Rust. The driver compiles
-the float arithmetic differently, so pixels move by one more often. None moves by more than 16.
-So a GPU number belongs to its build and its driver, and the thresholds' margin (35 / 25 dB)
-takes it.
+**Exact on the development PC since the exact arithmetic (2026-10-18).** The numbers used to move with the
+shader's text: adding the scaled-copy sampler moved Melee from 88.53 to 79.76 dB though that code
+never runs there. Two things made the GPU differ from mango-sw's f32 arithmetic.
+- **The driver fusing products into adds** (FMAs), which it does or not depending on the text
+  around them. This was the text-sensitive part. With every product rounded on its own (uber.wgsl
+  `rnd`), both shader texts gave the same frame, and Wind Waker differed in 5 pixels, not 79.
+- **Division**, which a GPU does not round correctly. With `dv` (one residual step), the last 5
+  pixels went.
+Every checkpoint above is now identical to mango-sw on the development PC. The thresholds stay as they are:
+`log2`, `sqrt` (the LOD) and `exp2` (fog modes 4-7) are still the GPU's own approximations, and
+another GPU or driver (the Mac's Metal) is measured on its own.
 
 How it gets there (docs/M3-DESIGN.md): mango-gpu shares mango-sw's geometry (geom), and the GPU
 rasterizer only proposes pixels. Each triangle is drawn as its bounding box, and the shader

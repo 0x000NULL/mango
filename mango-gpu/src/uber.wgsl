@@ -28,7 +28,7 @@ struct Draw {
     fog_color: vec4<f32>,
     // The ten range samples (and two unused).
     fog_range: array<vec4<f32>, 3>,
-    // x, y: the EFB size in pixels (at 1x); z: the render scale.
+    // x, y: the EFB size in pixels (at 1x); z: the render scale; w: zero (`rnd`).
     screen: vec4<f32>,
     // Per texture map, two vectors: (wrap s, wrap t, mag linear, min filter) and (width,
     // height, the deepest level uploaded, texels per texel: the render scale for an EFB copy
@@ -59,9 +59,25 @@ struct Draw {
 @group(0) @binding(1) var<storage, read> planes: array<vec4<f32>>;
 const PLANES: u32 = 36u;
 
+// mango-sw's arithmetic, exactly. The CPU rounds every product and quotient to f32; a GPU
+// driver may fuse a product into the add after it (an FMA, one rounding), and whether it does
+// moves with the shader's text, so the picture moved with unrelated edits (PROGRESS, the float
+// paths). `rnd` rounds a product on its own: d.screen.w is always zero, but the driver cannot
+// know it, so it cannot fuse across the XOR. `dv` is a / b correctly rounded (a GPU's division
+// is not): the quotient, then one residual step.
+fn rnd(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) ^ bitcast<u32>(d.screen.w)); }
+fn rnd3(x: vec3<f32>) -> vec3<f32> { return bitcast<vec3<f32>>(bitcast<vec3<u32>>(x) ^ vec3<u32>(bitcast<u32>(d.screen.w))); }
+fn rnd4(x: vec4<f32>) -> vec4<f32> { return bitcast<vec4<f32>>(bitcast<vec4<u32>>(x) ^ vec4<u32>(bitcast<u32>(d.screen.w))); }
+
+fn dv(a: f32, b: f32) -> f32 {
+    let q = a / b;
+    let e = fma(-q, b, a);
+    return fma(e, 1.0 / b, q);
+}
+
 // mango-sw's edge function: from a to b, at (px, py).
 fn edge(a: vec2<f32>, b: vec2<f32>, px: f32, py: f32) -> f32 {
-    return (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x);
+    return rnd((b.x - a.x) * (py - a.y)) - rnd((b.y - a.y) * (px - a.x));
 }
 
 // mango-sw's coverage test at (fx, fy): every edge positive, or zero on a top-left edge.
@@ -116,7 +132,7 @@ fn vs(v: In) -> Varyings {
 // Plane `i` of triangle `base` at (x, y): geom::eval.
 fn ev(base: u32, i: u32, x: f32, y: f32) -> f32 {
     let p = planes[base + i];
-    return p.x * x + p.y * y + p.z;
+    return (rnd(p.x * x) + rnd(p.y * y)) + p.z;
 }
 
 // The konst fractions 1, 7/8 ... 1/8 on the 8-bit scale (mango-sw's KONST_FRACTIONS).
@@ -255,7 +271,7 @@ fn range_adjust(x: u32) -> f32 {
         return k0;
     }
     let k1 = d.fog_range[(i + 1u) / 4u][(i + 1u) % 4u];
-    return k0 + (k1 - k0) * t;
+    return k0 + rnd((k1 - k0) * t);
 }
 
 // mango-sw's Fog::apply.
@@ -270,9 +286,9 @@ fn fog(c: vec4<u32>, z: u32, x: u32) -> vec4<u32> {
         ze = d.fog_k.x * zs;
     } else {
         let den = d.fog_k.y - zs / f32(1u << d.fog_mode.z);
-        if (den == 0.0) { ze = 3.4028235e38; } else { ze = d.fog_k.x / den; }
+        if (den == 0.0) { ze = 3.4028235e38; } else { ze = dv(d.fog_k.x, den); }
     }
-    let zn = clamp(ze * range_adjust(x) - d.fog_k.z, 0.0, 1.0);
+    let zn = clamp(rnd(ze * range_adjust(x)) - d.fog_k.z, 0.0, 1.0);
     var f: f32;
     switch sel {
         case 4u: { f = 1.0 - exp2(-8.0 * zn); }
@@ -281,7 +297,7 @@ fn fog(c: vec4<u32>, z: u32, x: u32) -> vec4<u32> {
         case 7u: { f = exp2(-8.0 * zn * zn); }
         default: { f = zn; }
     }
-    let rgb = clamp(vec3<f32>(c.xyz) * (1.0 - f) + d.fog_color.xyz * f + 0.5, vec3<f32>(0.0), vec3<f32>(255.0));
+    let rgb = clamp(rnd3(vec3<f32>(c.xyz) * (1.0 - f)) + rnd3(d.fog_color.xyz * f) + 0.5, vec3<f32>(0.0), vec3<f32>(255.0));
     return vec4<u32>(vec3<u32>(rgb), c.w);
 }
 
@@ -385,9 +401,9 @@ fn sample_scaled(m: u32, u_in: f32, v_in: f32, linear: bool) -> vec4<f32> {
     let t10 = fetch_scaled(m, xi + 1, yi);
     let t01 = fetch_scaled(m, xi, yi + 1);
     let t11 = fetch_scaled(m, xi + 1, yi + 1);
-    let top = t00 * (1.0 - fx) + t10 * fx;
-    let bot = t01 * (1.0 - fx) + t11 * fx;
-    return top * (1.0 - fy) + bot * fy;
+    let top = rnd4(t00 * (1.0 - fx)) + rnd4(t10 * fx);
+    let bot = rnd4(t01 * (1.0 - fx)) + rnd4(t11 * fx);
+    return rnd4(top * (1.0 - fy)) + rnd4(bot * fy);
 }
 
 // TexMap::sample_level.
@@ -410,9 +426,9 @@ fn sample_level(m: u32, l: u32, u_in: f32, v_in: f32, linear: bool) -> vec4<f32>
     let t10 = fetch(m, l, xi + 1, yi);
     let t01 = fetch(m, l, xi, yi + 1);
     let t11 = fetch(m, l, xi + 1, yi + 1);
-    let top = t00 * (1.0 - fx) + t10 * fx;
-    let bot = t01 * (1.0 - fx) + t11 * fx;
-    return top * (1.0 - fy) + bot * fy;
+    let top = rnd4(t00 * (1.0 - fx)) + rnd4(t10 * fx);
+    let bot = rnd4(t01 * (1.0 - fx)) + rnd4(t11 * fx);
+    return rnd4(top * (1.0 - fy)) + rnd4(bot * fy);
 }
 
 // TexMap::sample: texel coordinates and the LOD before the bias.
@@ -437,7 +453,7 @@ fn sample(m: u32, u: f32, v: f32, lod_in: f32) -> vec4<i32> {
                 let l0 = min(u32(floor(lod)), top);
                 let l1 = min(l0 + 1u, top);
                 let f = lod - floor(lod);
-                c = sample_level(m, l0, u, v, linear) * (1.0 - f) + sample_level(m, l1, u, v, linear) * f;
+                c = rnd4(sample_level(m, l0, u, v, linear) * (1.0 - f)) + rnd4(sample_level(m, l1, u, v, linear) * f);
             }
             default: { c = sample_level(m, 0u, u, v, linear); }
         }
@@ -549,7 +565,7 @@ fn ind_coord(s: u32, direct: vec2<f32>, texel: vec4<i32>, prev: ptr<function, ve
     if (m >= 1u && m <= 3u) {
         let k0 = d.ind_mtx[2u * (m - 1u)];
         let k1 = d.ind_mtx[2u * (m - 1u) + 1u];
-        off = vec2<f32>((k0.x * v.x + k0.z * v.y + k1.x * v.z) * k1.z, (k0.y * v.x + k0.w * v.y + k1.y * v.z) * k1.z);
+        off = vec2<f32>(((rnd(k0.x * v.x) + rnd(k0.z * v.y)) + rnd(k1.x * v.z)) * k1.z, ((rnd(k0.y * v.x) + rnd(k0.w * v.y)) + rnd(k1.y * v.z)) * k1.z);
     } else if (m >= 5u && m <= 7u) {
         let e = d.ind_mtx[2u * (m - 5u) + 1u].z;
         off = vec2<f32>((direct.x / 256.0 * v.x) * e, (direct.y / 256.0 * v.x) * e);
@@ -569,12 +585,12 @@ fn ind_coord(s: u32, direct: vec2<f32>, texel: vec4<i32>, prev: ptr<function, ve
 fn uv(base: u32, c: u32, fx: f32, fy: f32) -> vec2<f32> {
     let iw = ev(base, 1u, fx, fy);
     var ww = 0.0;
-    if (iw != 0.0) { ww = 1.0 / iw; }
+    if (iw != 0.0) { ww = dv(1.0, iw); }
     let s = ev(base, 10u + 3u * c, fx, fy) * ww;
     let t = ev(base, 11u + 3u * c, fx, fy) * ww;
     var q = ev(base, 12u + 3u * c, fx, fy) * ww;
     if (q == 0.0) { q = 1.0; }
-    return vec2<f32>(s / q * d.tex_scale[c].x, t / q * d.tex_scale[c].y);
+    return vec2<f32>(dv(s, q) * d.tex_scale[c].x, dv(t, q) * d.tex_scale[c].y);
 }
 
 @fragment
@@ -589,11 +605,11 @@ fn fs(v: Varyings) -> Out {
     }
     let inv_w = ev(base, 1u, fx, fy);
     var w = 0.0;
-    if (inv_w != 0.0) { w = 1.0 / inv_w; }
+    if (inv_w != 0.0) { w = dv(1.0, inv_w); }
     var c0 = vec4<f32>(ev(base, 2u, fx, fy), ev(base, 3u, fx, fy), ev(base, 4u, fx, fy), ev(base, 5u, fx, fy));
     var c1 = vec4<f32>(ev(base, 6u, fx, fy), ev(base, 7u, fx, fy), ev(base, 8u, fx, fy), ev(base, 9u, fx, fy));
-    let ras0 = vec4<i32>(clamp(c0 * w + 0.5, vec4<f32>(0.0), vec4<f32>(255.0)));
-    let ras1 = vec4<i32>(clamp(c1 * w + 0.5, vec4<f32>(0.0), vec4<f32>(255.0)));
+    let ras0 = vec4<i32>(clamp(rnd4(c0 * w) + 0.5, vec4<f32>(0.0), vec4<f32>(255.0)));
+    let ras1 = vec4<i32>(clamp(rnd4(c1 * w) + 0.5, vec4<f32>(0.0), vec4<f32>(255.0)));
 
     var r = d.regs;
     var last = vec4<i32>(0);
@@ -626,7 +642,9 @@ fn fs(v: Varyings) -> Out {
             let step = 1.0 / sc;
             let px = uv(base, c, fx + step, fy) + off;
             let py = uv(base, c, fx, fy + step) + off;
-            let rho = sqrt(max(dot(px - p, px - p), dot(py - p, py - p)));
+            let ex = px - p;
+            let ey = py - p;
+            let rho = sqrt(max(rnd(ex.x * ex.x) + rnd(ex.y * ex.y), rnd(ey.x * ey.x) + rnd(ey.y * ey.y)));
             var lod = -16.0;
             if (rho > 0.0) { lod = log2(rho); }
             t_raw = sample(m, p.x, p.y, lod);

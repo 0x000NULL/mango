@@ -1205,6 +1205,7 @@ impl GpuRenderer {
         for (i, k) in samples.iter().enumerate() {
             w[128 + i] = k.to_bits();
         }
+        // The last word stays zero: uber.wgsl's `rnd` XORs with it to keep products unfused.
         w[140..144].copy_from_slice(&[(EFB_WIDTH as f32).to_bits(), (EFB_HEIGHT as f32).to_bits(), (self.scale as f32).to_bits(), 0]);
         for m in 0..8 {
             let t = TexMap::new(state, m);

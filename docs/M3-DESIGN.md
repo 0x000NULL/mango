@@ -335,7 +335,8 @@ Each step lands green with its tests. The PSNR numbers go to PROGRESS as they ar
 - Start-up explained and handled: time to first frame, cold and warm, on the development PC and the Mac, with
   no pipeline compile stalling play (step 9; the development PC done, the Mac owed).
 - The float paths that move with the shader's text found, and moved to fixed point where cheap
-  (2026-10-17), with a report either way.
+  (2026-10-17), with a report either way (done: fused products and division;
+  exact f32 instead of fixed point).
 - The texture hash memo made safe against CPU writes: per-page write stamps in Bus, under the 1%
   bar, with a homebrew cell that fails without them (done: per-page write marks, gxtest5).
 
