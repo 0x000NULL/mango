@@ -14,7 +14,7 @@
 pub mod pending;
 pub mod vertex;
 
-use vertex::{Cursor, Format, Vertex, load_vertex_traced, vertex_size};
+use vertex::{Cursor, Format, Vertex, load_vertex, load_vertex_traced, vertex_size};
 
 pub const CP_BASE: u32 = 0x0C00_0000;
 pub const CP_SIZE: u32 = 0x80;
@@ -512,15 +512,16 @@ impl Gx {
         };
         let vat = (op & 7) as usize;
         let n = u16::from_be_bytes([cmd[1], cmd[2]]) as usize;
-        let load = |gx: &Gx, ram: &[u8], reads: Option<&std::cell::RefCell<Vec<(u32, u32)>>>| -> Vec<Vertex> {
+        let load = |gx: &Gx, ram: &[u8]| -> Vec<Vertex> {
             let mut cur = Cursor { data: &cmd[3..], at: 0 };
-            (0..n).map(|_| load_vertex_traced(&gx.state.cp, vat, &mut cur, ram, reads)).collect()
+            (0..n).map(|_| load_vertex(&gx.state.cp, vat, &mut cur, ram)).collect()
         };
         let traced = if self.copies_pending.any() {
             // Indexed attributes read RAM: if any read reaches a pending copy, land it and read
             // again.
             let reads = std::cell::RefCell::new(Vec::new());
-            let v = load(self, ram, Some(&reads));
+            let mut cur = Cursor { data: &cmd[3..], at: 0 };
+            let v = (0..n).map(|_| load_vertex_traced(&self.state.cp, vat, &mut cur, ram, &reads)).collect();
             let hits: Vec<(u32, u32)> = reads.into_inner().into_iter().filter(|&(a, l)| self.copies_pending.hit(a, l)).collect();
             if hits.is_empty() {
                 Some(v)
@@ -533,7 +534,7 @@ impl Gx {
         } else {
             None
         };
-        let vertices = traced.unwrap_or_else(|| load(self, ram, None));
+        let vertices = traced.unwrap_or_else(|| load(self, ram));
         self.primitives += 1;
         self.vertices += n as u64;
         self.renderer.draw(&self.state, ram, prim, &vertices);

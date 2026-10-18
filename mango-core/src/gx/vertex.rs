@@ -227,12 +227,16 @@ pub fn vertex_size(cp: &CpState, vat: usize) -> usize {
 
 /// Decode one vertex at the cursor (direct data from the command stream, indexed data from RAM).
 pub fn load_vertex(cp: &CpState, vat: usize, cur: &mut Cursor, ram: &[u8]) -> Vertex {
-    load_vertex_traced(cp, vat, cur, ram, None)
+    load_vertex_with::<false>(cp, vat, cur, ram, None)
 }
 
 /// `load_vertex`, recording each RAM read (address, length) in `reads`: Gx checks them against
 /// copies still pending on a GPU.
-pub fn load_vertex_traced(
+pub fn load_vertex_traced(cp: &CpState, vat: usize, cur: &mut Cursor, ram: &[u8], reads: &std::cell::RefCell<Vec<(u32, u32)>>) -> Vertex {
+    load_vertex_with::<true>(cp, vat, cur, ram, Some(reads))
+}
+
+fn load_vertex_with<const TRACE: bool>(
     cp: &CpState,
     vat: usize,
     cur: &mut Cursor,
@@ -267,7 +271,7 @@ pub fn load_vertex_traced(
         Some((cp.array_base[array] & 0x03FF_FFFF) as usize + i * cp.array_stride[array] as usize)
     };
     let read = |src: &[u8], at: usize, n: usize| -> Vec<u8> {
-        if let Some(r) = reads {
+        if TRACE && let Some(r) = reads {
             r.borrow_mut().push((at as u32, n as u32));
         }
         (0..n).map(|k| src.get(at + k).copied().unwrap_or(0)).collect()

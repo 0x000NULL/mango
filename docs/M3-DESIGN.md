@@ -226,9 +226,10 @@ is: before anything can observe RAM there.
   `map_async` is done writes its bytes into RAM and clears its pages.
 - **Forced landing.** Any access to a pending page first lands the copies covering it, waiting
   for the GPU if needed, then proceeds. That covers:
-  - the CPU: `Bus::read8..read64` and `write8..write64`, dcbz and the locked-cache DMA. The check
-    is `pending_pages != 0` and then the page byte, one predictable branch while nothing is
-    pending. The JIT (M6) must emit the same check in its RAM fast path; that goes in PROGRESS
+  - the CPU: `Bus::read8..read64` and `write8..write64`, dcbz and the locked-cache DMA. The fast
+    path's own bound is `Bus::ram_fast`: all of RAM, or 0 while anything is pending. So while
+    nothing is pending an access costs what it always did, and while something is, every access
+    takes the out-of-line path, which checks the page and lands (measured: PROGRESS). The JIT (M6) must emit the same check in its RAM fast path; that goes in PROGRESS
     as an M6 requirement.
   - DMA engines: DI (disc to RAM), EXI (memory card both ways), the DSP's ARAM DMA (both ways),
     audio DMA, the CP's FIFO and display-list reads, and VI scan-out of RAM.

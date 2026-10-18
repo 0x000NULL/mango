@@ -30,6 +30,10 @@ pub const LOCKED_SIZE: u32 = 0x4000;
 
 pub struct Bus {
     pub ram: Vec<u8>,
+    /// The RAM the sized accesses reach directly: all of it, or none while a GPU copy is
+    /// pending (gx::pending), so the fast path costs nothing extra and every access takes the
+    /// slow path, which lands what it touches. `sync_fast` keeps it in step.
+    ram_fast: usize,
     pub vi: Vi,
     pub pi: Pi,
     pub exi: Exi,
@@ -81,6 +85,7 @@ impl Bus {
     pub fn new() -> Self {
         Bus {
             ram: vec![0; RAM_SIZE],
+            ram_fast: RAM_SIZE,
             vi: Vi::new(),
             pi: Pi::new(),
             exi: Exi::new(),
@@ -147,23 +152,57 @@ impl Bus {
     /// (gx::pending). One branch while nothing is pending.
     #[inline(always)]
     fn before_ram(&mut self, pa: u32, len: u32) {
-        if self.gx.copies_pending.any() {
-            self.gx.land(&mut self.ram, pa, len);
+        if self.ram_fast == 0 {
+            self.land_cold(pa, len);
         }
+    }
+
+    /// After anything that can change what is pending (the command processor, a landing).
+    #[inline(always)]
+    fn sync_fast(&mut self) {
+        self.ram_fast = if self.gx.copies_pending.any() { 0 } else { RAM_SIZE };
+    }
+
+    /// Out of line, so the accesses stay small enough to inline.
+    #[cold]
+    #[inline(never)]
+    fn land_cold(&mut self, pa: u32, len: u32) {
+        self.gx.land(&mut self.ram, pa, len);
+        self.sync_fast();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn land_di_dma(&mut self) {
+        if let Some((a, n)) = self.di.dma_due(self.now) {
+            self.land_cold(a, n);
+        }
+    }
+
+    /// Land the GPU copies pending over `pa..pa + len` (the VI's scan-out of RAM, a harness).
+    pub fn land(&mut self, pa: u32, len: u32) {
+        self.before_ram(pa, len);
     }
 
     /// Land every pending GPU copy (save states, a harness comparing RAM).
     pub fn land_all(&mut self) {
         self.gx.land_all(&mut self.ram);
+        self.sync_fast();
+    }
+
+    /// A field ended: the renderer writes the copies that have arrived.
+    pub fn end_field(&mut self) {
+        if self.ram_fast == 0 {
+            self.gx.end_field(&mut self.ram);
+            self.sync_fast();
+        }
     }
 
     /// Advance the devices that keep time on their own to `now` (the CPU calls it each step).
     pub fn tick(&mut self) {
         self.dsp.tick(self.now);
-        if self.gx.copies_pending.any()
-            && let Some((a, n)) = self.di.dma_due(self.now)
-        {
-            self.gx.land(&mut self.ram, a, n);
+        if self.ram_fast == 0 {
+            self.land_di_dma();
         }
         self.di.tick(self.now, &mut self.ram);
         self.ai.tick(self.now);
@@ -235,9 +274,18 @@ impl Bus {
 
     // ---- sized accesses -------------------------------------------------------------------------
 
+    #[inline(always)]
     pub fn read8(&mut self, pa: u32) -> u8 {
+        if (pa as usize) < self.ram_fast {
+            return self.ram[pa as usize];
+        }
+        self.read8_slow(pa)
+    }
+
+    #[inline(never)]
+    fn read8_slow(&mut self, pa: u32) -> u8 {
         if (pa as usize) < RAM_SIZE {
-            self.before_ram(pa, 1);
+            self.land_cold(pa, 1);
             return self.ram[pa as usize];
         }
         if let Some(i) = Self::locked_index(pa) {
@@ -247,10 +295,20 @@ impl Bus {
         if pa & 1 == 0 { (h >> 8) as u8 } else { h as u8 }
     }
 
+    #[inline(always)]
     pub fn read16(&mut self, pa: u32) -> u16 {
         let a = pa as usize;
+        if a + 1 < self.ram_fast {
+            return u16::from_be_bytes([self.ram[a], self.ram[a + 1]]);
+        }
+        self.read16_slow(pa)
+    }
+
+    #[inline(never)]
+    fn read16_slow(&mut self, pa: u32) -> u16 {
+        let a = pa as usize;
         if a + 1 < RAM_SIZE {
-            self.before_ram(pa, 2);
+            self.land_cold(pa, 2);
             return u16::from_be_bytes([self.ram[a], self.ram[a + 1]]);
         }
         if (IO_BASE..IO_BASE + IO_SIZE).contains(&pa) {
@@ -264,10 +322,20 @@ impl Bus {
         0
     }
 
+    #[inline(always)]
     pub fn read32(&mut self, pa: u32) -> u32 {
         let a = pa as usize;
+        if a + 3 < self.ram_fast {
+            return u32::from_be_bytes(self.ram[a..a + 4].try_into().unwrap());
+        }
+        self.read32_slow(pa)
+    }
+
+    #[inline(never)]
+    fn read32_slow(&mut self, pa: u32) -> u32 {
+        let a = pa as usize;
         if a + 3 < RAM_SIZE {
-            self.before_ram(pa, 4);
+            self.land_cold(pa, 4);
             return u32::from_be_bytes(self.ram[a..a + 4].try_into().unwrap());
         }
         if let Some(v) = self.io32_read(pa) {
@@ -281,9 +349,19 @@ impl Bus {
         ((self.read32(pa) as u64) << 32) | self.read32(pa.wrapping_add(4)) as u64
     }
 
+    #[inline(always)]
     pub fn write8(&mut self, pa: u32, v: u8) {
+        if (pa as usize) < self.ram_fast {
+            self.ram[pa as usize] = v;
+            return;
+        }
+        self.write8_slow(pa, v)
+    }
+
+    #[inline(never)]
+    fn write8_slow(&mut self, pa: u32, v: u8) {
         if (pa as usize) < RAM_SIZE {
-            self.before_ram(pa, 1);
+            self.land_cold(pa, 1);
             self.ram[pa as usize] = v;
         } else if let Some(i) = Self::locked_index(pa) {
             self.locked[i] = v;
@@ -297,10 +375,21 @@ impl Bus {
         }
     }
 
+    #[inline(always)]
     pub fn write16(&mut self, pa: u32, v: u16) {
         let a = pa as usize;
+        if a + 1 < self.ram_fast {
+            self.ram[a..a + 2].copy_from_slice(&v.to_be_bytes());
+            return;
+        }
+        self.write16_slow(pa, v)
+    }
+
+    #[inline(never)]
+    fn write16_slow(&mut self, pa: u32, v: u16) {
+        let a = pa as usize;
         if a + 1 < RAM_SIZE {
-            self.before_ram(pa, 2);
+            self.land_cold(pa, 2);
             self.ram[a..a + 2].copy_from_slice(&v.to_be_bytes());
         } else if Self::locked_index(pa).is_some() {
             self.write8(pa, (v >> 8) as u8);
@@ -322,10 +411,21 @@ impl Bus {
         }
     }
 
+    #[inline(always)]
     pub fn write32(&mut self, pa: u32, v: u32) {
         let a = pa as usize;
+        if a + 3 < self.ram_fast {
+            self.ram[a..a + 4].copy_from_slice(&v.to_be_bytes());
+            return;
+        }
+        self.write32_slow(pa, v)
+    }
+
+    #[inline(never)]
+    fn write32_slow(&mut self, pa: u32, v: u32) {
+        let a = pa as usize;
         if a + 3 < RAM_SIZE {
-            self.before_ram(pa, 4);
+            self.land_cold(pa, 4);
             self.ram[a..a + 4].copy_from_slice(&v.to_be_bytes());
         } else if pa & !7 == GX_FIFO {
             self.gather(&v.to_be_bytes());
@@ -360,6 +460,7 @@ impl Bus {
         }
         self.pi.set_fifo_wp(wp);
         self.gx.pi_wrote(wp, &mut self.ram);
+        self.sync_fast();
     }
 
     // ---- 32-bit register blocks (EXI, SI) ----------------------------------------------------------
@@ -404,10 +505,10 @@ impl Bus {
     fn io32_write(&mut self, pa: u32, v: u32) -> bool {
         if (EXI_BASE..EXI_BASE + EXI_SIZE).contains(&pa) {
             let seconds = self.seconds();
-            if self.gx.copies_pending.any()
+            if self.ram_fast == 0
                 && let Some((a, n)) = self.exi.dma_range(pa - EXI_BASE, v)
             {
-                self.gx.land(&mut self.ram, a, n);
+                self.land_cold(a, n);
             }
             self.exi.write32(pa - EXI_BASE, v, &mut self.ram, seconds);
             return true;
@@ -467,15 +568,17 @@ impl Bus {
         }
         if (DSP_BASE..DSP_BASE + DSP_SIZE).contains(&pa) {
             let now = self.now;
-            if self.gx.copies_pending.any()
+            if self.ram_fast == 0
                 && let Some((a, n)) = self.dsp.dma_range(pa - DSP_BASE, v)
             {
-                self.gx.land(&mut self.ram, a, n);
+                self.land_cold(a, n);
             }
             return self.dsp.write16(pa - DSP_BASE, v, &mut self.ram, now);
         }
         if (CP_BASE..CP_BASE + CP_SIZE).contains(&pa) {
-            return self.gx.cp_write16(pa - CP_BASE, v, &mut self.ram);
+            let r = self.gx.cp_write16(pa - CP_BASE, v, &mut self.ram);
+            self.sync_fast();
+            return r;
         }
         if (PE_BASE..PE_BASE + PE_SIZE).contains(&pa) {
             return self.gx.pe_write16(pa - PE_BASE, v);
