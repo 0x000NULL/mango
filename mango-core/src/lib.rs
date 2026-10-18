@@ -60,6 +60,7 @@ impl Gamecube {
             self.bus.vi.start_line(line);
             if line == 0 || line == self.bus.vi.field_lines(false) {
                 self.fields += 1;
+                self.bus.gx.end_field(&mut self.bus.ram);
                 self.bus.si.vblank();
                 return Ok(());
             }
@@ -74,6 +75,12 @@ impl Gamecube {
     /// The picture on screen from the renderer when it holds the XFB (the GPU), else as `frame`.
     pub fn renderer_frame(&mut self) -> (u32, u32, Vec<u8>) {
         let layout = self.bus.vi.layout();
+        if self.bus.gx.copies_pending.any() && layout.height > 0 {
+            // The VI scans these lines of RAM (both fields' first and last lines bound them).
+            let ends = [0, 1, layout.height.saturating_sub(2), layout.height - 1].map(|y| layout.line_address(y.min(layout.height - 1)));
+            let (lo, hi) = (ends.iter().copied().min().unwrap(), ends.iter().copied().max().unwrap() + layout.width * 2);
+            self.bus.gx.land(&mut self.bus.ram, lo, hi - lo);
+        }
         match self.bus.gx.renderer.frame(&layout, &self.bus.ram) {
             Some(f) => f,
             None => self.frame(),

@@ -97,9 +97,10 @@ fn texture_copies_write_mango_sws_bytes() {
         for _ in 0..30 {
             run_field(&mut gc, &[]).unwrap();
         }
-        let c = *check.lock().unwrap();
+        let c = check.lock().unwrap().clone();
         println!("{name}: {} texture copies checked", c.checked);
         assert_eq!(c.mismatch, None, "{name}: a texture copy's bytes differ from mango-sw's");
+        assert_eq!(c.expanded_mismatch, None, "{name}: a texture copy's texture differs from its bytes decoded");
         if name == "gxtest2.iso" {
             assert!(c.checked > 0, "gxtest2 makes a texture copy");
         }
@@ -129,10 +130,134 @@ fn title_texture_copies_write_mango_sws_bytes() {
         for _ in 0..fields {
             run_field(&mut gc, &presses).unwrap();
         }
-        let c = *check.lock().unwrap();
+        let c = check.lock().unwrap().clone();
         println!("{name}: {} texture copies checked", c.checked);
         assert_eq!(c.mismatch, None, "{name}: a texture copy's bytes differ from mango-sw's");
+        assert_eq!(c.expanded_mismatch, None, "{name}: a texture copy's texture differs from its bytes decoded");
     }
+}
+
+/// What the tee cannot see: pending copies and their forced landing. gxtest4 reads a copy
+/// straight back on the CPU, overwrites another before drawing with it, and makes two that
+/// overlap. With mango-gpu alone its text (the CPU's checksums) and the buffers' RAM must be
+/// mango-sw's byte for byte, and its picture must meet the gate.
+#[test]
+fn gpu_alone_cpu_sees_mango_sws_copies() {
+    if !gpu() {
+        return;
+    }
+    let path = repo_root().join("tests/roms/bin/gxtest4.iso");
+    let sw = mango_test::run(&path, 30).unwrap();
+    let mut gc = mango_test::boot(&path).unwrap();
+    gc.bus.gx.renderer = Box::new(mango_gpu::GpuRenderer::new().unwrap());
+    let mut last = None;
+    for _ in 0..30 {
+        run_field(&mut gc, &[]).unwrap();
+        last = Some(gpu_frame(&mut gc));
+    }
+    gc.bus.land_all();
+    let text = sw.tty();
+    assert_eq!(gc.tty(), text, "the CPU's view of the copies");
+    for (line, len) in text.lines().filter_map(|l| l.split_once(' ')).filter_map(|(k, r)| match k {
+        "a" | "b" => Some((r, 0x2000)),
+        "c" => Some((r, 0x3000)),
+        _ => None,
+    }) {
+        let at = u32::from_str_radix(line.split(' ').next().unwrap(), 16).unwrap() as usize;
+        assert!(gc.bus.ram[at..at + len] == sw.bus.ram[at..at + len], "RAM at {at:08x}");
+    }
+    let p = psnr(&frame(&sw), &last.unwrap()).unwrap();
+    println!("gxtest4 alone: {p}");
+    assert!(p.whole >= OURS.0 && p.worst_tile >= OURS.1, "gxtest4 alone: {p}");
+}
+
+/// A GX state for an RGBA8 EFB-to-texture copy of the 64x32 at (0, 0) to `dest`, then a clear
+/// of the EFB to `clear` (RGBA).
+fn copy_state(dest: u32, clear: [u8; 4]) -> mango_core::gx::GxState {
+    let mut st = mango_core::gx::GxState::default();
+    st.bp[0x49] = 0;
+    st.bp[0x4A] = 63 | 31 << 10;
+    st.bp[0x4B] = dest >> 5;
+    // RGBA8: 64 / 4 tiles a row, 64 bytes each.
+    st.bp[0x4D] = 16 * 64 / 32;
+    st.bp[0x4F] = (clear[3] as u32) << 8 | clear[0] as u32;
+    st.bp[0x50] = (clear[1] as u32) << 8 | clear[2] as u32;
+    st.bp[0x51] = 0x00FF_FFFF;
+    // The vertical filter: the middle line only (two coefficients of 32).
+    st.bp[0x53] = 32 << 12 | 32 << 18;
+    // Copy format RGBA8 (6) in bits 4-6, clear (bit 11); BP 43h's pixel format RGBA6 keeps alpha.
+    st.bp[0x52] = 6 << 4 | 1 << 11;
+    st.bp[0x43] = 1;
+    st
+}
+
+/// Pending copies land in recording order: two overlapping copies (the second 2 KB further on,
+/// with different contents), then a forced landing of the overlap. RAM must hold the newer
+/// bytes there, and both copies' bytes must be mango-sw's.
+#[test]
+fn overlapping_pending_copies_land_in_order() {
+    if !gpu() {
+        return;
+    }
+    use mango_core::gx::Renderer;
+    let (a, b) = (0x10000u32, 0x10800u32);
+    let mut sw = mango_sw::SwRenderer::new();
+    let mut gpu = mango_gpu::GpuRenderer::new().unwrap();
+    let mut ram_sw = vec![0u8; 0x40000];
+    let mut ram_gpu = ram_sw.clone();
+    // The first copy reads the EFB as made (clears to red), the second the red.
+    for (dest, clear) in [(a, [255, 0, 0, 255]), (b, [0, 255, 0, 128])] {
+        let st = copy_state(dest, clear);
+        sw.efb_copy(&st, &mut ram_sw);
+        gpu.efb_copy(&st, &mut ram_gpu);
+    }
+    assert_eq!(gpu.pending().len(), 2, "both copies pending");
+    // The overlap: b..a + 8 KB (64 x 32 RGBA8 is 8 KB).
+    gpu.land(&mut ram_gpu, b, 0x100);
+    assert!(gpu.pending().is_empty(), "the overlap's newest copy and everything before it landed");
+    assert!(ram_gpu[b as usize..b as usize + 0x2000] == ram_sw[b as usize..b as usize + 0x2000], "the newer copy's bytes");
+    assert!(ram_gpu[..] == ram_sw[..], "RAM is mango-sw's");
+    assert!(
+        ram_gpu[b as usize..b as usize + 4] != ram_gpu[a as usize..a as usize + 4],
+        "the two copies differ: {:02x?} {:02x?}",
+        &ram_gpu[a as usize..a as usize + 8],
+        &ram_gpu[b as usize..b as usize + 8]
+    );
+}
+
+/// A device lost with a copy pending whose bytes never arrive (forced): landing it must neither
+/// hang nor panic, and the copy is dropped and logged, RAM keeping what it held.
+#[test]
+fn a_lost_device_settles_pending_copies() {
+    if !gpu() {
+        return;
+    }
+    use mango_core::gx::Renderer;
+    let mut sw = mango_sw::SwRenderer::new();
+    let mut gpu = mango_gpu::GpuRenderer::new().unwrap();
+    let device = gpu.device_loss();
+    let dropped = gpu.dropped.clone();
+    let mut ram_sw = vec![0u8; 0x40000];
+    let mut ram_gpu = ram_sw.clone();
+    // A first copy (landed) leaves the EFB cleared to a color, so the second copies texels that
+    // are not zero.
+    let st = copy_state(0x20000, [0x40, 0x80, 0xC0, 0xFF]);
+    sw.efb_copy(&st, &mut ram_sw);
+    gpu.efb_copy(&st, &mut ram_gpu);
+    gpu.land(&mut ram_gpu, 0x20000, 0x2000);
+    let st = copy_state(0x10000, [1, 2, 3, 4]);
+    sw.efb_copy(&st, &mut ram_sw);
+    gpu.hold_copy_bytes = true;
+    gpu.efb_copy(&st, &mut ram_gpu);
+    assert_eq!(gpu.pending().len(), 1);
+    assert!(ram_sw[0x10000..0x12000].iter().any(|&b| b != 0));
+    device.trigger();
+    gpu.land(&mut ram_gpu, 0x10000, 0x2000);
+    assert!(gpu.pending().is_empty(), "settled");
+    let d = dropped.lock().unwrap().clone();
+    assert_eq!(d, vec![(0x10000, 0x2000)], "dropped and logged");
+    assert!(ram_gpu[0x10000..0x12000].iter().all(|&b| b == 0), "a dropped copy leaves RAM as it was");
+    assert!(ram_gpu[0x20000..0x22000] == ram_sw[0x20000..0x22000], "the landed copy stays");
 }
 
 /// The device-lost path, forced: from the loss on, mango-sw draws, so the pictures are its

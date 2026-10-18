@@ -120,6 +120,11 @@ impl Di {
         }
     }
 
+    /// The RAM a command completing at `now` may write (its DMA buffer), for gx::pending.
+    pub fn dma_due(&self, now: u64) -> Option<(u32, u32)> {
+        self.pending.filter(|&at| now >= at).map(|_| (self.mar, self.len.max(0x20)))
+    }
+
     /// Complete the running command once its time has come.
     pub fn tick(&mut self, now: u64, ram: &mut [u8]) {
         if let Some(at) = self.pending {

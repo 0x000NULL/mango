@@ -262,7 +262,13 @@ pub struct Tee {
 }
 
 impl mango_core::gx::Renderer for Tee {
-    fn draw(&mut self, state: &mango_core::gx::GxState, ram: &[u8], prim: mango_core::gx::Primitive, v: &[mango_core::gx::vertex::Vertex]) {
+    fn draw(
+        &mut self,
+        state: &mango_core::gx::GxState,
+        ram: &mut [u8],
+        prim: mango_core::gx::Primitive,
+        v: &[mango_core::gx::vertex::Vertex],
+    ) {
         self.sw.draw(state, ram, prim, v);
         self.gpu.draw(state, ram, prim, v);
     }

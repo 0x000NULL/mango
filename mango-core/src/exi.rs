@@ -106,6 +106,12 @@ impl Exi {
         }
     }
 
+    /// The RAM a register write would DMA to or from (a TSTART with DMA set), for gx::pending.
+    pub fn dma_range(&self, off: u32, v: u32) -> Option<(u32, u32)> {
+        let (n, reg) = ((off / 0x14) as usize, off % 0x14);
+        (n <= 2 && reg & !3 == 0x0C && v & CR_TSTART != 0 && v & CR_DMA != 0).then(|| (self.ch[n].mar, self.ch[n].len))
+    }
+
     /// A register write; `ram` is main memory for DMA, `seconds` the emulated time since power-on.
     pub fn write32(&mut self, off: u32, v: u32, ram: &mut [u8], seconds: u32) {
         let (n, reg) = ((off / 0x14) as usize, off % 0x14);

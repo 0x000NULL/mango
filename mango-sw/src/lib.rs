@@ -732,7 +732,7 @@ fn store_texel(ram: &mut [u8], dest: usize, stride: usize, fmt: u32, x: u32, y: 
 }
 
 impl Renderer for SwRenderer {
-    fn draw(&mut self, state: &GxState, ram: &[u8], prim: Primitive, vertices: &[Vertex]) {
+    fn draw(&mut self, state: &GxState, ram: &mut [u8], prim: Primitive, vertices: &[Vertex]) {
         let ds = self.draw_state(state);
         for t in geom::triangles(state, prim, vertices) {
             self.raster(ram, &ds, t);

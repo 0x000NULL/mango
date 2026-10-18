@@ -203,6 +203,20 @@ impl Dsp {
         }
     }
 
+    /// The RAM a register write would touch, for gx::pending: an AR DMA (the count's low half
+    /// starts it), or the microcode a mail may make the HLE read.
+    pub fn dma_range(&self, off: u32, v: u16) -> Option<(u32, u32)> {
+        match off {
+            0x2A => {
+                let mm = ((self.ar(0x20) << 16) | self.ar(0x22)) & 0x03FF_FFE0;
+                let len = (((self.ar(0x28) & 0x7FFF) << 16) | v as u32) & 0x03FF_FFE0;
+                Some((mm, len))
+            }
+            0x02 => Some((self.task.iram_mmem & 0x01FF_FFFF, self.task.iram_len)),
+            _ => None,
+        }
+    }
+
     pub fn write16(&mut self, off: u32, v: u16, ram: &mut [u8], now: u64) {
         match off {
             0x00 => self.to_dsp = (self.to_dsp & 0xFFFF) | (v as u32) << 16,

@@ -162,6 +162,24 @@ struct TexEntry {
     view: wgpu::TextureView,
     /// The flush that last used it.
     used: u64,
+    /// Texels per texel of the texture as GX sees it: the render scale for an EFB copy made on
+    /// the GPU, 1 for everything decoded from RAM.
+    scale: u32,
+}
+
+/// An EFB-to-texture copy recorded on the GPU whose texels are not in RAM yet (M3-DESIGN,
+/// GPU-resident copies). Its texture is already in `textures` under `id`, and draws that read its
+/// destination as its texture format use it at once.
+struct PendingCopy {
+    copy: mango_sw::TexCopy,
+    id: u32,
+    /// The 1x texels on their way back, and whether the map has completed.
+    back: wgpu::Buffer,
+    done: Arc<AtomicBool>,
+}
+
+fn overlaps((a, n): (u32, u32), (b, m): (u32, u32)) -> bool {
+    n > 0 && m > 0 && a < b.saturating_add(m) && b < a.saturating_add(n)
 }
 
 /// One EFB-to-XFB copy held on the GPU.
@@ -229,7 +247,6 @@ pub struct GpuRenderer {
     /// texture at scale.
     tex_copy_layout: wgpu::BindGroupLayout,
     stage_pipeline: wgpu::ComputePipeline,
-    #[allow(dead_code)]
     expand_pipeline: wgpu::ComputePipeline,
     /// Checks EFB-to-texture copies against mango-sw (tests; slow). Shared, so a test keeps a
     /// handle after installing the renderer.
@@ -274,6 +291,33 @@ pub struct GpuRenderer {
     pub copies: u64,
     /// Shared, so a caller keeps a handle after installing the renderer.
     pub times: Arc<Mutex<Times>>,
+    /// EFB-to-texture copies whose bytes are not in RAM yet, in recording order.
+    pending: std::collections::VecDeque<PendingCopy>,
+    /// Ranges of pending copies dropped at a device loss (diagnostics, tests).
+    pub dropped: Arc<Mutex<Vec<(u32, u32)>>>,
+    /// Tests of the device-lost path: the texels of copies recorded from now on never come
+    /// back, as when the device is lost mid-copy.
+    pub hold_copy_bytes: bool,
+}
+
+/// Whether a texture of the copy's size in its texture format reads the copy's tiles as the copy
+/// laid them out (the same row of tiles stride).
+fn texture_reads_copy(copy: &mango_sw::TexCopy) -> bool {
+    let (tw, _, tb) = copy.tile();
+    copy.stride == copy.width.div_ceil(tw) * tb
+}
+
+/// The texture format whose tiles hold an EFB copy format's bytes the same way (copy_tex.wgsl's
+/// `expand_texel` decodes as this): R4 as I4; R8, A8, R8, G8, B8 as I8; RA4 as IA4; RA8, RG8,
+/// GB8 as IA8; RGB565, RGB5A3, RGBA8 as themselves.
+fn copy_texture_format(copy_fmt: u32) -> u32 {
+    match copy_fmt {
+        0 => 0,
+        1 | 7..=10 => 1,
+        2 => 2,
+        3 | 11 | 12 => 3,
+        f => f,
+    }
 }
 
 fn align(n: u64, to: u64) -> u64 {
@@ -630,10 +674,13 @@ impl GpuRenderer {
             texture_uploads: 0,
             copies: 0,
             times: Arc::default(),
+            pending: std::collections::VecDeque::new(),
+            dropped: Arc::default(),
+            hold_copy_bytes: false,
         };
         // Id 0: what an unused map binds (never sampled).
         let white = r.upload(1, 1, &[vec![255; 4]]);
-        r.textures.insert(0, TexEntry { view: white, used: u64::MAX });
+        r.textures.insert(0, TexEntry { view: white, used: u64::MAX, scale: 1 });
         // mango-sw's initial EFB: color 0, z at the far end.
         let full = [0, 0, EFB_WIDTH as u32 - 1, EFB_HEIGHT as u32 - 1];
         r.push_clear([0.0; 4], Z_FAR, full);
@@ -703,16 +750,33 @@ impl GpuRenderer {
 
     /// The texture map `m` reads for this draw: from the cache, or decoded (mango-sw's texel
     /// decoding) and uploaded. Returns its id and the deepest level uploaded.
-    fn texture(&mut self, state: &GxState, ram: &[u8], m: usize) -> (u32, u32) {
+    fn texture(&mut self, state: &GxState, ram: &mut [u8], m: usize) -> (u32, u32, u32) {
         timed!(self.textures, self.texture_untimed(state, ram, m))
     }
 
-    fn texture_untimed(&mut self, state: &GxState, ram: &[u8], m: usize) -> (u32, u32) {
+    /// The map's id, its deepest level, and its scale (`TexEntry::scale`).
+    fn texture_untimed(&mut self, state: &GxState, ram: &mut [u8], m: usize) -> (u32, u32, u32) {
         let map = TexMap::new(state, m);
         let top = map.top_level();
         let len = map.bytes(top);
-        let mut hash = *self.hash_memo.entry((map.base, len)).or_insert_with(|| ram_hash(ram, map.base as u32, len as u32));
         let pal = map.palette_entries();
+        // The newest pending copy over these bytes stands in for them when the draw reads them
+        // as that copy's texture; anything else lands them (`hash_ram`).
+        if let Some(p) = self.pending.iter().rev().find(|p| overlaps(p.copy.span(), (map.base as u32, len as u32))) {
+            let c = &p.copy;
+            if c.dest as usize == map.base
+                && copy_texture_format(c.fmt) == map.fmt
+                && (c.width, c.height) == (map.width, map.height)
+                && top == 0
+                && texture_reads_copy(c)
+            {
+                let id = p.id;
+                let e = self.textures.get_mut(&id).unwrap();
+                e.used = self.flushes;
+                return (id, 0, e.scale);
+            }
+        }
+        let mut hash = self.hash_ram(ram, map.base, len);
         if pal > 0 {
             // The TLUT entries it can index (the TLUT memory wraps).
             let tl = &self.shadow.tlut;
@@ -722,11 +786,14 @@ impl GpuRenderer {
             }
             hash ^= h.rotate_left(17);
         }
-        let key = TexKey { base: map.base, fmt: map.fmt, width: map.width, height: map.height, top, tlut_fmt: map.tlut_fmt, hash };
+        // The TLUT format matters only to the palette formats.
+        let tlut_fmt = if pal > 0 { map.tlut_fmt } else { 0 };
+        let key = TexKey { base: map.base, fmt: map.fmt, width: map.width, height: map.height, top, tlut_fmt, hash };
         let flush = self.flushes;
         if let Some(&id) = self.tex_ids.get(&key) {
-            self.textures.get_mut(&id).unwrap().used = flush;
-            return (id, top);
+            let e = self.textures.get_mut(&id).unwrap();
+            e.used = flush;
+            return (id, top, e.scale);
         }
         let levels: Vec<Vec<u8>> = (0..=top).map(|l| map.decode_level(ram, &self.shadow.tlut, l)).collect();
         let view = self.upload(map.width, map.height, &levels);
@@ -734,8 +801,30 @@ impl GpuRenderer {
         self.next_tex += 1;
         self.texture_uploads += 1;
         self.tex_ids.insert(key, id);
-        self.textures.insert(id, TexEntry { view, used: flush });
-        (id, top)
+        self.textures.insert(id, TexEntry { view, used: flush, scale: 1 });
+        (id, top, 1)
+    }
+
+    /// An EFB-to-texture copy's texture, made on the GPU at scale, entered in the cache under the
+    /// key a draw reading those RAM bytes in the matching texture format will look up (after the
+    /// bytes are in RAM). A copy whose tile rows a texture cannot read the same way (another
+    /// stride) is left to the RAM path.
+    fn enter_copy(&mut self, ram: &[u8], copy: &mango_sw::TexCopy, id: u32) {
+        let fmt = copy_texture_format(copy.fmt);
+        if !texture_reads_copy(copy) {
+            self.textures.remove(&id);
+            return;
+        }
+        let len = mango_sw::tex::level_bytes(fmt, copy.width, copy.height) as usize;
+        // Not memoised: the CPU may write these bytes before the next flush clears the memo.
+        let hash = ram_hash(ram, copy.dest, len as u32);
+        let key = TexKey { base: copy.dest as usize, fmt, width: copy.width, height: copy.height, top: 0, tlut_fmt: 0, hash };
+        if let Some(old) = self.tex_ids.insert(key, id) {
+            if old != id {
+                self.textures.remove(&old);
+                self.tex_groups.retain(|ids, _| !ids.contains(&old));
+            }
+        }
     }
 
     /// Drop textures no draw has used for a while (and the bind groups that name them).
@@ -778,7 +867,7 @@ impl GpuRenderer {
     }
 
     /// The `Draw` block for this draw (uber.wgsl's layout).
-    fn draw_block(&self, state: &GxState, tops: &[u32; 8], pe: u32) -> Vec<u8> {
+    fn draw_block(&self, state: &GxState, tops: &[u32; 8], scales: &[u32; 8], pe: u32) -> Vec<u8> {
         let bp = &state.bp;
         let mut w = vec![0u32; (DRAW_BYTES / 4) as usize];
         let n = ((bp[0x00] >> 10) & 15) + 1;
@@ -821,7 +910,7 @@ impl GpuRenderer {
                 t.width,
                 t.height,
                 tops[m],
-                0,
+                scales[m].max(1),
             ]);
             w[208 + 4 * m..212 + 4 * m].copy_from_slice(&[t.lod_bias.to_bits(), t.min_lod.to_bits(), t.max_lod.to_bits(), 0]);
         }
@@ -1287,9 +1376,11 @@ impl GpuRenderer {
         k
     }
 
-    /// The copy's 1x texels (row-major, as they enter the format), computed on the GPU after
-    /// the draws before it, and read back. None when it has no texels.
-    fn stage_copy(&mut self, state: &GxState, copy: &mango_sw::TexCopy) -> Option<Vec<[u8; 4]>> {
+    /// Record the copy on the GPU after the draws before it, and submit: its 1x texels (row-major,
+    /// as they enter the format) on their way back into a mappable buffer (the flag says when
+    /// they have arrived), and its texture at the render scale, as a draw reads it. None when it
+    /// has no texels.
+    fn record_copy(&mut self, state: &GxState, copy: &mango_sw::TexCopy) -> Option<(wgpu::Buffer, Arc<AtomicBool>, wgpu::TextureView)> {
         let n = (copy.width * copy.height) as u64;
         if n == 0 {
             return None;
@@ -1315,18 +1406,18 @@ impl GpuRenderer {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // `stage` writes no texture; a 1x1 one fills the binding.
-        let dummy = dev.create_texture(&wgpu::TextureDescriptor {
-            label: Some("copy_tex unused"),
-            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        let s = self.scale;
+        let texture = dev.create_texture(&wgpu::TextureDescriptor {
+            label: Some("efb copy"),
+            size: wgpu::Extent3d { width: copy.width * s, height: copy.height * s, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: COLOR_FORMAT,
-            usage: wgpu::TextureUsages::STORAGE_BINDING,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let dummy_view = dummy.create_view(&Default::default());
+        let out_view = texture.create_view(&Default::default());
         let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("copy_tex"),
             layout: &self.tex_copy_layout,
@@ -1335,26 +1426,102 @@ impl GpuRenderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.efb_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.depth_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: staged.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&dummy_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&out_view) },
             ],
         });
         let (gx, gy) = (copy.width.div_ceil(8), copy.height.div_ceil(8));
         self.flush(Some(&|r: &GpuRenderer, enc: &mut wgpu::CommandEncoder| {
             {
                 let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&r.stage_pipeline);
                 pass.set_bind_group(0, &bg, &[]);
+                pass.set_pipeline(&r.stage_pipeline);
                 pass.dispatch_workgroups(gx, gy, 1);
+                pass.set_pipeline(&r.expand_pipeline);
+                pass.dispatch_workgroups((copy.width * s).div_ceil(8), (copy.height * s).div_ceil(8), 1);
             }
             enc.copy_buffer_to_buffer(&staged, 0, &back, 0, n * 4);
         }));
-        back.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        let _ = dev.poll(wgpu::PollType::wait_indefinitely());
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        if !self.hold_copy_bytes {
+            back.slice(..).map_async(wgpu::MapMode::Read, move |r| flag.store(r.is_ok(), Ordering::Release));
+        }
+        Some((back, done, out_view))
+    }
+
+    /// A recorded copy's texels, waiting for them if `wait` (never once the device is lost).
+    /// None if they have not arrived (or never will).
+    fn copy_texels(&self, back: &wgpu::Buffer, done: &AtomicBool, wait: bool) -> Option<Vec<[u8; 4]>> {
+        if !done.load(Ordering::Acquire) && wait && self.lost().is_none() {
+            let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        if !done.load(Ordering::Acquire) {
+            return None;
+        }
         let mapped = back.slice(..).get_mapped_range().ok()?;
         let texels = mapped.chunks_exact(4).map(|b| [b[0], b[1], b[2], b[3]]).collect();
         drop(mapped);
         back.unmap();
         Some(texels)
+    }
+
+    /// Write the oldest pending copy into RAM (waiting for it if `wait`), and keep its texture in
+    /// the cache under the bytes it wrote. One whose texels cannot come (the device is lost) is
+    /// dropped and logged; RAM keeps what it held. Returns false if it was not ready and not
+    /// waited for.
+    fn land_front(&mut self, ram: &mut [u8], wait: bool) -> bool {
+        let t = std::time::Instant::now();
+        let r = self.land_front_untimed(ram, wait);
+        let mut times = self.times.lock().unwrap();
+        times.landing += t.elapsed();
+        if r && wait {
+            times.copies_forced += 1;
+        }
+        r
+    }
+
+    fn land_front_untimed(&mut self, ram: &mut [u8], wait: bool) -> bool {
+        let Some(front) = self.pending.front() else { return true };
+        let texels = self.copy_texels(&front.back, &front.done, wait);
+        if texels.is_none() && !wait && self.lost().is_none() {
+            return false;
+        }
+        let p = self.pending.pop_front().unwrap();
+        self.times.lock().unwrap().copies_landed += 1;
+        match texels {
+            Some(t) => {
+                p.copy.store(ram, &t);
+                // Hashes taken before these bytes are stale.
+                self.hash_memo.clear();
+                self.enter_copy(ram, &p.copy, p.id);
+            }
+            None => {
+                let (a, n) = p.copy.span();
+                eprintln!("mango-gpu: device lost, the EFB copy to {a:08x} ({n} bytes) is dropped");
+                self.dropped.lock().unwrap().push((a, n));
+                self.textures.remove(&p.id);
+            }
+        }
+        true
+    }
+
+    /// Land every pending copy up to the newest one overlapping `range` (oldest first, so an
+    /// older copy never lands over a newer one), waiting as needed.
+    fn land_range(&mut self, ram: &mut [u8], range: (u32, u32)) {
+        if let Some(last) = self.pending.iter().rposition(|p| overlaps(p.copy.span(), range)) {
+            for _ in 0..=last {
+                self.land_front(ram, true);
+            }
+        }
+    }
+
+    /// RAM the renderer is about to read itself, hashed: pending copies there land first, so no
+    /// read of RAM in mango-gpu can see it before they do.
+    fn hash_ram(&mut self, ram: &mut [u8], from: usize, len: usize) -> u64 {
+        if !self.pending.is_empty() {
+            self.land_range(ram, (from as u32, len as u32));
+        }
+        *self.hash_memo.entry((from, len)).or_insert_with(|| ram_hash(ram, from as u32, len as u32))
     }
 
     /// `copy_check`: mango-sw's copy of the same EFB (read back) into a scratch RAM, against
@@ -1376,7 +1543,79 @@ impl GpuRenderer {
         }
     }
 
+    /// `copy_check`, at 1x: the copy's texture against mango-sw's decode of the bytes it stored.
+    fn check_expanded(&mut self, ram: &[u8], copy: &mango_sw::TexCopy, view: &wgpu::TextureView) {
+        if self.scale != 1 || !texture_reads_copy(copy) {
+            return;
+        }
+        let map = TexMap {
+            fmt: copy_texture_format(copy.fmt),
+            width: copy.width,
+            height: copy.height,
+            base: copy.dest as usize,
+            wrap_s: 0,
+            wrap_t: 0,
+            mag_linear: false,
+            min_filter: 0,
+            lod_bias: 0.0,
+            min_lod: 0.0,
+            max_lod: 0.0,
+            tlut_fmt: 0,
+            tlut_at: 0,
+        };
+        let want = map.decode_level(ram, &self.shadow.tlut, 0);
+        let got = self.read_texture(view.texture(), wgpu::TextureAspect::All, copy.width, copy.height, 4);
+        if let Some(i) = (0..want.len() / 4).find(|&i| want[4 * i..4 * i + 4] != got[4 * i..4 * i + 4]) {
+            let mut c = self.copy_check.lock().unwrap();
+            if c.expanded_mismatch.is_none() {
+                c.expanded_mismatch = Some(format!(
+                    "copy to {:08x} fmt {} {}x{} mip {} y {}: texel {} is {:?}, the decode {:?}",
+                    copy.dest,
+                    copy.fmt,
+                    copy.width,
+                    copy.height,
+                    copy.mip,
+                    copy.to_y,
+                    i,
+                    &got[4 * i..4 * i + 4],
+                    &want[4 * i..4 * i + 4]
+                ));
+            }
+        }
+    }
+
     /// A texture's level 0 read back (synchronously), `bpp` bytes a texel, rows packed.
+    fn read_texture(&self, texture: &wgpu::Texture, aspect: wgpu::TextureAspect, w: u32, h: u32, bpp: u32) -> Vec<u8> {
+        let row = align((w * bpp) as u64, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64);
+        let dev = &self.gpu.device;
+        let buf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: row * h as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = dev.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: Some(h) },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        self.gpu.queue.submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = dev.poll(wgpu::PollType::wait_indefinitely());
+        let Ok(mapped) = buf.slice(..).get_mapped_range() else { return vec![0; (w * h * bpp) as usize] };
+        let mut px = Vec::with_capacity((w * h * bpp) as usize);
+        for y in 0..h as usize {
+            px.extend_from_slice(&mapped[y * row as usize..y * row as usize + (w * bpp) as usize]);
+        }
+        drop(mapped);
+        buf.unmap();
+        px
+    }
+
     /// Rows `y0..y1` (at the render scale) of the EFB's color and, when asked, all of its depth
     /// (wgpu copies a depth texture only whole), read back in one submission: tightly packed, 4
     /// bytes a pixel.
@@ -1578,7 +1817,7 @@ impl GpuRenderer {
 }
 
 impl GpuRenderer {
-    fn gpu_draw(&mut self, state: &GxState, ram: &[u8], prim: Primitive, vertices: &[Vertex]) {
+    fn gpu_draw(&mut self, state: &GxState, ram: &mut [u8], prim: Primitive, vertices: &[Vertex]) {
         let tris = geom::triangles(state, prim, vertices);
         if tris.is_empty() {
             return;
@@ -1611,19 +1850,20 @@ impl GpuRenderer {
         }
         let mut textures = [0u32; 8];
         let mut tops = [0u32; 8];
+        let mut scales = [1u32; 8];
         let stages = (((state.bp[0x00] >> 10) & 15) + 1) as usize;
         for s in 0..stages {
             let tref = state.bp[0x28 + s / 2] >> (12 * (s & 1));
             let m = (tref & 7) as usize;
             if tref & 0x40 != 0 && textures[m] == 0 {
-                (textures[m], tops[m]) = self.texture(state, ram, m);
+                (textures[m], tops[m], scales[m]) = self.texture(state, ram, m);
             }
         }
         let ind_stages = ((state.bp[0x00] >> 16) & 7) as usize;
         for i in 0..ind_stages.min(4) {
             let m = ((state.bp[0x27] >> (6 * i)) & 7) as usize;
             if textures[m] == 0 {
-                (textures[m], tops[m]) = self.texture(state, ram, m);
+                (textures[m], tops[m], scales[m]) = self.texture(state, ram, m);
             }
         }
         let (key, blend_constant) = Self::pipe_key(state);
@@ -1635,7 +1875,7 @@ impl GpuRenderer {
         if split {
             // The depth pass: z as the draw asks, no alpha compare, no color. Then the color
             // pass where z now equals the pixel's (it passed and was written), z untouched.
-            let block = self.draw_block(state, &tops, PE_SKIP_ALPHA_TEST);
+            let block = self.draw_block(state, &tops, &scales, PE_SKIP_ALPHA_TEST);
             let uniform = self.push_uniform(&block);
             let depth_key = PipeKey { blend: None, write_mask: 0, ..key };
             self.segment = None;
@@ -1643,7 +1883,7 @@ impl GpuRenderer {
             color_key = PipeKey { depth_compare: Some(2), depth_write: false, ..key };
         }
         if !programmable {
-            let block = self.draw_block(state, &tops, 0);
+            let block = self.draw_block(state, &tops, &scales, 0);
             let uniform = self.push_uniform(&block);
             self.segment = None;
             self.cmds.push(Cmd::Draw { key: color_key, first, count, uniform, scissor, blend_constant, textures });
@@ -1652,7 +1892,7 @@ impl GpuRenderer {
         // The programmable path: each triangle must see the ones before it in its destination.
         // Triangles whose pixels do not overlap share one snapshot (taken before the first, over
         // all of their boxes) and one draw call; an overlap starts a new run.
-        let block = self.draw_block(state, &tops, PE_PROGRAMMABLE);
+        let block = self.draw_block(state, &tops, &scales, PE_PROGRAMMABLE);
         let uniform = self.push_uniform(&block);
         let prog_key = PipeKey { blend: None, write_mask: 0b1111, ..color_key };
         for (i, t) in tris.iter().enumerate() {
@@ -1697,16 +1937,34 @@ impl GpuRenderer {
         let cmd = state.bp[0x52];
         if cmd & (1 << 14) != 0 {
             self.xfb_copy(state, ram);
-        } else if self.writes_ram {
+        } else {
             // An EFB-to-texture copy: its 1x texels from copy_tex.wgsl, written into RAM by
-            // mango-sw's TexCopy, where the texture cache finds them like any texture (its clear
-            // is done here, below).
+            // mango-sw's TexCopy, and its texture at scale entered in the cache for draws that
+            // read those bytes (its clear is done here, below). In the tee mango-sw has already
+            // written RAM, and the cache entry is keyed by its bytes.
             let copy = mango_sw::TexCopy::new(state);
-            if let Some(texels) = self.stage_copy(state, &copy) {
-                if self.copy_check.lock().unwrap().enabled {
-                    self.check_copy(state, ram, &copy, &texels);
+            if let Some((back, done, view)) = self.record_copy(state, &copy) {
+                let id = self.next_tex;
+                self.next_tex += 1;
+                self.textures.insert(id, TexEntry { view, used: self.flushes, scale: self.scale });
+                let checking = self.copy_check.lock().unwrap().enabled;
+                if !self.writes_ram {
+                    // The tee: mango-sw's bytes are in RAM already.
+                    self.enter_copy(ram, &copy, id);
+                } else if checking {
+                    // Synchronous, against mango-sw's copy of the same EFB.
+                    if let Some(texels) = self.copy_texels(&back, &done, true) {
+                        self.check_copy(state, ram, &copy, &texels);
+                        copy.store(ram, &texels);
+                        let view = self.textures[&id].view.clone();
+                        self.check_expanded(ram, &copy, &view);
+                        self.hash_memo.clear();
+                        self.enter_copy(ram, &copy, id);
+                    }
+                } else {
+                    self.pending.push_back(PendingCopy { copy, id, back, done });
+                    self.times.lock().unwrap().copies_recorded += 1;
                 }
-                copy.store(ram, &texels);
             }
         }
         if cmd & (1 << 11) != 0 {
@@ -1723,6 +1981,12 @@ impl GpuRenderer {
     }
 
     fn gpu_bp_written(&mut self, state: &GxState, ram: &mut [u8], reg: u8) {
+        if reg == 0x65 && !self.pending.is_empty() {
+            // TX_LOADTLUT reads (BP 64h) from RAM: what is pending there lands first.
+            let src = ((state.bp[0x64] & 0x1F_FFFF) << 5) & 0x01FF_FFFF;
+            let n = ((state.bp[0x65] >> 10) & 0x7FF) * 32;
+            self.land_range(ram, (src, n));
+        }
         self.shadow.bp_written(state, ram, reg);
     }
 
@@ -1781,12 +2045,14 @@ impl GpuRenderer {
 
 /// When enabled, every EFB-to-texture copy is also run through mango-sw's copy of the same EFB
 /// (read back), and RAM must come out byte-identical.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct CopyCheck {
     pub enabled: bool,
     pub checked: u64,
     /// The first copy that differed: (destination, copy format).
     pub mismatch: Option<(u32, u32)>,
+    /// The first copy whose texture (at 1x) differs from mango-sw's decode of its bytes.
+    pub expanded_mismatch: Option<String>,
 }
 
 /// The emulation thread's time in each part, since the renderer was made (diagnostics:
@@ -1810,11 +2076,49 @@ pub struct Times {
     pub setup: std::time::Duration,
     pub pipelines: std::time::Duration,
     pub pipeline_count: u64,
+    /// EFB-to-texture copies: recorded, landed (in all), landed by force (waiting for the GPU),
+    /// and the time spent landing.
+    pub copies_recorded: u64,
+    pub copies_landed: u64,
+    pub copies_forced: u64,
+    pub landing: std::time::Duration,
 }
 
 
+impl GpuRenderer {
+    /// After a device loss: land what arrived, drop (and log) the rest, so nothing waits on a
+    /// GPU that is gone.
+    fn settle(&mut self, ram: &mut [u8]) {
+        while !self.pending.is_empty() {
+            self.land_front(ram, false);
+        }
+    }
+}
+
 impl Renderer for GpuRenderer {
-    fn draw(&mut self, state: &GxState, ram: &[u8], prim: Primitive, vertices: &[Vertex]) {
+    fn pending(&self) -> Vec<(u32, u32)> {
+        self.pending.iter().map(|p| p.copy.span()).collect()
+    }
+
+    fn land(&mut self, ram: &mut [u8], from: u32, len: u32) {
+        if self.lost().is_some() {
+            return self.settle(ram);
+        }
+        self.land_range(ram, (from, len));
+    }
+
+    fn end_field(&mut self, ram: &mut [u8]) {
+        if self.lost().is_some() {
+            return self.settle(ram);
+        }
+        let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+        while !self.pending.is_empty() && self.land_front(ram, false) {}
+    }
+
+    fn draw(&mut self, state: &GxState, ram: &mut [u8], prim: Primitive, vertices: &[Vertex]) {
+        if self.lost().is_some() && !self.pending.is_empty() {
+            self.settle(ram);
+        }
         if let Some(sw) = self.fallen_back() {
             return sw.draw(state, ram, prim, vertices);
         }
@@ -1822,6 +2126,9 @@ impl Renderer for GpuRenderer {
     }
 
     fn efb_copy(&mut self, state: &GxState, ram: &mut [u8]) {
+        if self.lost().is_some() && !self.pending.is_empty() {
+            self.settle(ram);
+        }
         if let Some(sw) = self.fallen_back() {
             return sw.efb_copy(state, ram);
         }
@@ -1833,6 +2140,9 @@ impl Renderer for GpuRenderer {
     }
 
     fn bp_written(&mut self, state: &GxState, ram: &mut [u8], reg: u8) {
+        if self.lost().is_some() && !self.pending.is_empty() {
+            self.settle(ram);
+        }
         if let Some(sw) = self.fallen_back() {
             return sw.bp_written(state, ram, reg);
         }

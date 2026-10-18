@@ -57,6 +57,13 @@ fn main() -> anyhow::Result<()> {
             );
             let n = |a: u64, b: u64| (a - b) as f64 / measured as f64;
             println!(
+                "          a field: {:.1} texture copies recorded, {:.1} landed, {:.1} by force; landing {:.2} ms",
+                n(t.copies_recorded, before.copies_recorded),
+                n(t.copies_landed, before.copies_landed),
+                n(t.copies_forced, before.copies_forced),
+                per(t.landing - before.landing)
+            );
+            println!(
                 "          a field: submit {:.2} ms, {:.0} passes, {:.0} draw calls, {:.0} snapshots",
                 per(t.submit - before.submit),
                 n(t.passes, before.passes),

@@ -31,7 +31,8 @@ struct Draw {
     // x, y: the EFB size in pixels (at 1x); z: the render scale.
     screen: vec4<f32>,
     // Per texture map, two vectors: (wrap s, wrap t, mag linear, min filter) and (width,
-    // height, the deepest level uploaded, unused).
+    // height, the deepest level uploaded, texels per texel: the render scale for an EFB copy
+    // made on the GPU, else 1).
     maps: array<vec4<u32>, 16>,
     // Per map: LOD bias, min LOD, max LOD.
     map_lod: array<vec4<f32>, 8>,
@@ -330,6 +331,23 @@ fn load(m: u32, at: vec2<u32>, l: u32) -> vec4<f32> {
     }
 }
 
+// `wrap` for a texture with k texels per texel: the texel's wrap, then the position inside it
+// (reversed where mirror repeat reverses the texel).
+fn wrap_scaled(x: i32, size: u32, mode: u32, k: i32) -> u32 {
+    if (mode == 0u) {
+        return u32(clamp(x, 0, i32(size) * k - 1));
+    }
+    let t = i32(floor(f32(x) / f32(k)));
+    var sub = x - t * k;
+    let s = i32(size);
+    if (mode == 2u) {
+        var p = t % (2 * s);
+        if (p < 0) { p = p + 2 * s; }
+        if (p >= s) { sub = k - 1 - sub; }
+    }
+    return wrap(t, size, mode) * u32(k) + u32(sub);
+}
+
 // TexMap::fetch: the level-l texel at signed (x, y), wrapped, as 0-255.
 fn fetch(m: u32, l: u32, x: i32, y: i32) -> vec4<f32> {
     let mode = d.maps[2u * m];
@@ -337,6 +355,39 @@ fn fetch(m: u32, l: u32, x: i32, y: i32) -> vec4<f32> {
     let w = max(size.x >> l, 1u);
     let h = max(size.y >> l, 1u);
     return round(load(m, vec2<u32>(wrap(x, w, mode.x), wrap(y, h, mode.y)), l) * 255.0);
+}
+
+// `fetch` for a texture at scale (an EFB copy made on the GPU: one level, k texels per texel).
+fn fetch_scaled(m: u32, x: i32, y: i32) -> vec4<f32> {
+    let mode = d.maps[2u * m];
+    let size = d.maps[2u * m + 1u];
+    let k = i32(size.w);
+    return round(load(m, vec2<u32>(wrap_scaled(x, size.x, mode.x, k), wrap_scaled(y, size.y, mode.y, k)), 0u) * 255.0);
+}
+
+// `sample_level` at level 0 for a texture at scale: the same filter on its own, finer texels.
+fn sample_scaled(m: u32, u_in: f32, v_in: f32, linear: bool) -> vec4<f32> {
+    let k = f32(d.maps[2u * m + 1u].w);
+    var u = u_in * k;
+    var v = v_in * k;
+    if (!linear) {
+        return fetch_scaled(m, i32(floor(u)), i32(floor(v)));
+    }
+    u = u - 0.5;
+    v = v - 0.5;
+    let x0 = floor(u);
+    let y0 = floor(v);
+    let fx = u - x0;
+    let fy = v - y0;
+    let xi = i32(x0);
+    let yi = i32(y0);
+    let t00 = fetch_scaled(m, xi, yi);
+    let t10 = fetch_scaled(m, xi + 1, yi);
+    let t01 = fetch_scaled(m, xi, yi + 1);
+    let t11 = fetch_scaled(m, xi + 1, yi + 1);
+    let top = t00 * (1.0 - fx) + t10 * fx;
+    let bot = t01 * (1.0 - fx) + t11 * fx;
+    return top * (1.0 - fy) + bot * fy;
 }
 
 // TexMap::sample_level.
@@ -371,7 +422,12 @@ fn sample(m: u32, u: f32, v: f32, lod_in: f32) -> vec4<i32> {
     let lk = d.map_lod[m];
     let lod = clamp(lod_in + lk.x, lk.y, lk.z);
     var c: vec4<f32>;
-    if (lod <= 0.0) {
+    if (d.maps[2u * m + 1u].w > 1u) {
+        // An EFB copy at scale has one level: magnification's filter, or the min filter's.
+        var linear = mode.z != 0u;
+        if (lod > 0.0) { linear = mode.w >= 4u; }
+        c = sample_scaled(m, u, v, linear);
+    } else if (lod <= 0.0) {
         c = sample_level(m, 0u, u, v, mode.z != 0u);
     } else {
         let linear = mode.w >= 4u;

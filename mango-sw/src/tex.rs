@@ -32,7 +32,7 @@ fn tile(fmt: u32) -> (u32, u32, u32) {
 }
 
 /// The bytes of one mip level.
-fn level_bytes(fmt: u32, w: u32, h: u32) -> u32 {
+pub fn level_bytes(fmt: u32, w: u32, h: u32) -> u32 {
     let (tw, th, tb) = tile(fmt);
     w.div_ceil(tw) * h.div_ceil(th) * tb
 }

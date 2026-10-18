@@ -11,9 +11,10 @@
 //! The renderers (mango-sw, mango-gpu) see the stream through `Renderer`: primitives with their
 //! decoded vertices, EFB copies and the register state.
 
+pub mod pending;
 pub mod vertex;
 
-use vertex::{Cursor, Format, Vertex, load_vertex, vertex_size};
+use vertex::{Cursor, Format, Vertex, load_vertex_traced, vertex_size};
 
 pub const CP_BASE: u32 = 0x0C00_0000;
 pub const CP_SIZE: u32 = 0x80;
@@ -111,8 +112,9 @@ impl GxState {
 /// What the renderers implement. Every method has a default that does nothing, so a headless
 /// run without a renderer (the null renderer) still executes the whole stream.
 pub trait Renderer: Send {
-    /// A primitive's vertices, in submission order.
-    fn draw(&mut self, _state: &GxState, _ram: &[u8], _prim: Primitive, _vertices: &[Vertex]) {}
+    /// A primitive's vertices, in submission order. `ram` is mutable so that a renderer can land
+    /// its own pending copies before it reads textures.
+    fn draw(&mut self, _state: &GxState, _ram: &mut [u8], _prim: Primitive, _vertices: &[Vertex]) {}
     /// BP 52h: copy the EFB to the XFB or to a texture in RAM (and clear it if asked).
     fn efb_copy(&mut self, _state: &GxState, _ram: &mut [u8]) {}
     /// A BP register was written (after the state update).
@@ -122,6 +124,16 @@ pub trait Renderer: Send {
     fn frame(&mut self, _layout: &crate::vi::ScanLayout, _ram: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         None
     }
+    /// RAM ranges (start, length) that copies recorded on a GPU have not written yet. Gx marks
+    /// their pages, and anything that touches one calls `land` first (`pending`).
+    fn pending(&self) -> Vec<(u32, u32)> {
+        Vec::new()
+    }
+    /// Write into RAM every pending copy that overlaps `from..from + len`, and every copy
+    /// recorded before the newest of those, oldest first, waiting for the GPU if it must.
+    fn land(&mut self, _ram: &mut [u8], _from: u32, _len: u32) {}
+    /// A field ended: write the pending copies whose bytes have arrived, without waiting.
+    fn end_field(&mut self, _ram: &mut [u8]) {}
 }
 
 /// The renderer that draws nothing.
@@ -182,6 +194,8 @@ pub struct Gx {
     pub vertices: u64,
     /// An opcode the parser did not know, with the stream's offset (diagnostics).
     pub bad_opcode: Option<u8>,
+    /// The pages the renderer's pending copies cover (`Renderer::pending`).
+    pub copies_pending: pending::PendingPages,
 }
 
 impl Default for Gx {
@@ -207,6 +221,42 @@ impl Gx {
             primitives: 0,
             vertices: 0,
             bad_opcode: None,
+            copies_pending: pending::PendingPages::new(crate::bus::RAM_SIZE),
+        }
+    }
+
+    // ---- copies pending on a GPU (gx::pending) -----------------------------------------------------
+
+    fn refresh_pending(&mut self) {
+        let ranges = self.renderer.pending();
+        if !ranges.is_empty() || self.copies_pending.any() {
+            self.copies_pending.set(&ranges);
+        }
+    }
+
+    /// Before anything reads or writes `from..from + len`: land the renderer's copies pending
+    /// there.
+    #[inline]
+    pub fn land(&mut self, ram: &mut [u8], from: u32, len: u32) {
+        if self.copies_pending.hit(from, len) {
+            self.renderer.land(ram, from, len);
+            self.refresh_pending();
+        }
+    }
+
+    /// Land every pending copy (a save state, a harness comparing RAM).
+    pub fn land_all(&mut self, ram: &mut [u8]) {
+        if self.copies_pending.any() {
+            self.renderer.land(ram, 0, ram.len() as u32);
+            self.refresh_pending();
+        }
+    }
+
+    /// The end of a field: the renderer writes the copies that have arrived.
+    pub fn end_field(&mut self, ram: &mut [u8]) {
+        if self.copies_pending.any() {
+            self.renderer.end_field(ram);
+            self.refresh_pending();
         }
     }
 
@@ -320,6 +370,7 @@ impl Gx {
             if s >= e {
                 break;
             }
+            self.land(ram, s as u32, (e - s) as u32);
             let chunk = ram[s..e].to_vec();
             guard += chunk.len();
             self.fifo.rp = if limit == end && wp <= rp { base } else { limit };
@@ -419,6 +470,7 @@ impl Gx {
                     let (n, addr) = ((w >> 12) as usize + 1, (w & 0xFFF) as usize);
                     let base = (self.state.cp.array_base[12 + unit] & 0x03FF_FFFF) as usize
                         + index * self.state.cp.array_stride[12 + unit] as usize;
+                    self.land(ram, base as u32, 4 * n as u32);
                     for i in 0..n {
                         let m = base + 4 * i;
                         if m + 4 <= ram.len() && addr + i < XF_WORDS {
@@ -430,6 +482,7 @@ impl Gx {
                     let addr = (be32(cmd, 1) & 0x03FF_FFFF) as usize;
                     let size = be32(cmd, 5) as usize;
                     if depth < 8 && addr + size <= ram.len() {
+                        self.land(ram, addr as u32, size as u32);
                         let list = ram[addr..addr + size].to_vec();
                         self.execute(&list, ram, depth + 1);
                     }
@@ -443,7 +496,7 @@ impl Gx {
         at
     }
 
-    fn draw(&mut self, op: u8, cmd: &[u8], ram: &[u8]) {
+    fn draw(&mut self, op: u8, cmd: &[u8], ram: &mut [u8]) {
         let prim = match op & 0xF8 {
             0x80 => Primitive::Quads,
             0x90 => Primitive::Triangles,
@@ -459,11 +512,35 @@ impl Gx {
         };
         let vat = (op & 7) as usize;
         let n = u16::from_be_bytes([cmd[1], cmd[2]]) as usize;
-        let mut cur = Cursor { data: &cmd[3..], at: 0 };
-        let vertices: Vec<Vertex> = (0..n).map(|_| load_vertex(&self.state.cp, vat, &mut cur, ram)).collect();
+        let load = |gx: &Gx, ram: &[u8], reads: Option<&std::cell::RefCell<Vec<(u32, u32)>>>| -> Vec<Vertex> {
+            let mut cur = Cursor { data: &cmd[3..], at: 0 };
+            (0..n).map(|_| load_vertex_traced(&gx.state.cp, vat, &mut cur, ram, reads)).collect()
+        };
+        let traced = if self.copies_pending.any() {
+            // Indexed attributes read RAM: if any read reaches a pending copy, land it and read
+            // again.
+            let reads = std::cell::RefCell::new(Vec::new());
+            let v = load(self, ram, Some(&reads));
+            let hits: Vec<(u32, u32)> = reads.into_inner().into_iter().filter(|&(a, l)| self.copies_pending.hit(a, l)).collect();
+            if hits.is_empty() {
+                Some(v)
+            } else {
+                for (a, l) in hits {
+                    self.land(ram, a, l);
+                }
+                None
+            }
+        } else {
+            None
+        };
+        let vertices = traced.unwrap_or_else(|| load(self, ram, None));
         self.primitives += 1;
         self.vertices += n as u64;
         self.renderer.draw(&self.state, ram, prim, &vertices);
+        // The renderer lands what its own texture reads reach.
+        if self.copies_pending.any() {
+            self.refresh_pending();
+        }
     }
 
     /// A BP register write (YAGCD 5.11.1), through SS_MASK, with the side effects of the
@@ -485,10 +562,16 @@ impl Gx {
                 self.pe_token = v as u16;
                 self.pe_isr |= pe_isr::TOKEN;
             }
-            0x52 => self.renderer.efb_copy(&self.state, ram),
+            0x52 => {
+                self.renderer.efb_copy(&self.state, ram);
+                self.refresh_pending();
+            }
             _ => {}
         }
         self.renderer.bp_written(&self.state, ram, reg);
+        if self.copies_pending.any() {
+            self.refresh_pending();
+        }
     }
 }
 
@@ -535,7 +618,7 @@ mod tests {
 
     struct Count(std::sync::Arc<std::sync::Mutex<Vec<(Primitive, Vec<[f32; 3]>)>>>);
     impl Renderer for Count {
-        fn draw(&mut self, _: &GxState, _: &[u8], prim: Primitive, v: &[Vertex]) {
+        fn draw(&mut self, _: &GxState, _: &mut [u8], prim: Primitive, v: &[Vertex]) {
             self.0.lock().unwrap().push((prim, v.iter().map(|v| v.pos).collect()));
         }
     }

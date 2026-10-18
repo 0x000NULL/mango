@@ -67,8 +67,16 @@ MANGO_ROMS); `mango-test --psnr-against-sw` measures one run.
 | gxtest, 30 fields | 94.35 dB, worst tile 70.22 dB | owed |
 | gxtest2, 30 fields | identical | owed |
 | gxtest3, 30 fields | identical | owed |
-| Wind Waker title, 1200 fields | 88.48 dB, worst tile 67.69 dB (49.67 / 43.25 before the programmable path) | owed |
-| Melee title, 1900 fields | 88.53 dB, worst tile 70.45 dB | owed |
+| Wind Waker title, 1200 fields | 82.78 dB, worst tile 67.69 dB (88.48 before the shader change below; 49.67 / 43.25 before the programmable path) | owed |
+| Melee title, 1900 fields | 79.76 dB, worst tile 68.38 dB (88.53 / 70.45 before the shader change below) | owed |
+| gxtest4, 30 fields (mango-gpu alone) | see `gpu_alone_cpu_sees_mango_sws_copies` | owed |
+
+**The numbers move with the shader's text.** Adding the scaled-copy sampler to uber.wgsl moved
+Melee from 88.53 to 79.76 dB, though the code it adds never runs there: Melee makes no texture
+copies, and its frame is 88.53 dB again with the old shader and the new Rust. The driver compiles
+the float arithmetic differently, so pixels move by one more often. None moves by more than 16.
+So a GPU number belongs to its build and its driver, and the thresholds' margin (35 / 25 dB)
+takes it.
 
 How it gets there (docs/M3-DESIGN.md): mango-gpu shares mango-sw's geometry (geom), and the GPU
 rasterizer only proposes pixels. Each triangle is drawn as its bounding box, and the shader
@@ -84,11 +92,24 @@ taken before each triangle so overlapping triangles see each other as in mango-s
 mango-sw's blend, masks and quantization. Early z that writes z under an alpha compare that can
 fail takes a depth pass (no alpha compare) and then a color pass that tests z for equality.
 gxtest3 covers all of them.
-EFB-to-texture copies go through RAM (read back, mango-sw's copy); GPU-resident copies come with
-the speed work.
+EFB-to-texture copies are GPU-resident (M3-DESIGN, approved). copy_tex.wgsl computes each copy's
+1x texels and its texture at the render scale in the command stream, without waiting. Draws
+sample the texture at once. The texels reach RAM through mango-sw's own TexCopy::store, at the
+field's end or before anything else can see that RAM: the CPU, a DMA, the command processor, or
+the renderer's own reads, all through mango-core's pending-page map.
+- They are byte-identical to mango-sw's copy of the same EFB, for every copy gxtest2 makes and for
+  all 806 that Wind Waker makes by field 1200. Each copy's texture at 1x also equals mango-sw's
+  decode of those bytes.
+- gxtest4 has the CPU read a copy back, overwrite one before drawing with it, and make two that
+  overlap. Its text and RAM match mango-sw's byte for byte.
+- **A device lost with copies in flight can drop their bytes.** The drop is logged, and RAM keeps
+  what it held before them.
+- **XFB copies still do not write RAM** (the XFB pool, M3-DESIGN). A title that reads its XFB on
+  the CPU would see stale bytes. None is known; such a title would put XFB copies on the same
+  pending path.
 
 Render scale 2x-4x (upscale contact sheets for Wind Waker and Melee approved
-2026-10-17, at 03784ad). **Known upscale limit:** EFB-to-texture copies are 1x at scale > 1,
+2026-10-17, at 03784ad). **Known upscale limit (until GPU-resident copies, now landed; the new sheet is owed):** EFB-to-texture copies were 1x at scale > 1,
 which softens bloom and other copy-sourced effects (Wind Waker's composite, gxtest2's copied
 dome). This goes away when GPU-resident scaled copies land. Texture-sourced detail (glyphs, art)
 stays at the texture's own resolution, as it should.
