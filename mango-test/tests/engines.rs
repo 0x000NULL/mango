@@ -70,6 +70,13 @@ fn gxtests_are_identical_under_run_fast() {
     }
 }
 
+/// The audio timing probe: AISCNT against the time base and AIDINTs per block, at both DSP rates
+/// (M5), so its reads land at the same cycles under both engines.
+#[test]
+fn audiotest_is_identical_under_run_fast() {
+    program("audiotest.iso", 200);
+}
+
 fn title(disc: &str, fields: u64, presses: &[&str]) {
     let Some(dir) = std::env::var_os("MANGO_ROMS") else {
         eprintln!("MANGO_ROMS is unset: skipping {disc}");
