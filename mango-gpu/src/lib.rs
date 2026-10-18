@@ -2469,6 +2469,24 @@ impl Renderer for GpuRenderer {
         }
     }
 
+    fn ram_written(&mut self, pages: &[u32]) {
+        // The hashes memoised over those pages are stale (the CPU or a DMA wrote them since).
+        if self.hash_memo.is_empty() {
+            return;
+        }
+        // Each page and the next (a write starting at a page's end runs into it).
+        let mut hit = [0u64; 128];
+        for &p in pages {
+            for q in [p, p + 1] {
+                hit[(q as usize >> 6) & 127] |= 1 << (q & 63);
+            }
+        }
+        self.hash_memo.retain(|&(from, len), _| {
+            let last = (from + len.max(1) - 1) >> 12;
+            !(from >> 12..=last).any(|p| hit[(p >> 6) & 127] & (1 << (p & 63)) != 0)
+        });
+    }
+
     fn bp_written(&mut self, state: &GxState, ram: &mut [u8], reg: u8) {
         if self.lost().is_some() && !self.pending.is_empty() {
             self.settle(ram);

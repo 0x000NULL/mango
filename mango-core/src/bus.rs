@@ -28,12 +28,21 @@ pub const GX_FIFO: u32 = 0x0C00_8000;
 pub const LOCKED_BASE: u32 = 0xE000_0000;
 pub const LOCKED_SIZE: u32 = 0x4000;
 
+const WRITTEN_PAGES: usize = 8192;
+
 pub struct Bus {
     pub ram: Vec<u8>,
     /// The RAM the sized accesses reach directly: all of it, or none while a GPU copy is
     /// pending (gx::pending), so the fast path costs nothing extra and every access takes the
     /// slow path, which lands what it touches. `sync_fast` keeps it in step.
     ram_fast: usize,
+    /// RAM pages (4 KB) written since the renderer was last told (`tell_written`), each once,
+    /// and a flag per page, sized for 32 MB so that a masked index needs no bounds check. The
+    /// renderer drops what it memoised from those pages (`Renderer::ram_written`). A sized
+    /// write marks the page it starts in only; one that runs into the next page is covered by
+    /// the renderer taking each page told as that page and the next.
+    written: Vec<u32>,
+    written_page: [bool; WRITTEN_PAGES],
     pub vi: Vi,
     pub pi: Pi,
     pub exi: Exi,
@@ -86,6 +95,8 @@ impl Bus {
         Bus {
             ram: vec![0; RAM_SIZE],
             ram_fast: RAM_SIZE,
+            written: Vec::new(),
+            written_page: [false; WRITTEN_PAGES],
             vi: Vi::new(),
             pi: Pi::new(),
             exi: Exi::new(),
@@ -157,6 +168,52 @@ impl Bus {
         }
     }
 
+    /// A write to RAM starting at `a`: its page joins `written` the first time. One load and a
+    /// branch.
+    #[inline(always)]
+    fn mark(&mut self, a: usize) {
+        let p = (a >> 12) & (WRITTEN_PAGES - 1);
+        if !self.written_page[p] {
+            self.mark_cold(p);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn mark_cold(&mut self, p: usize) {
+        self.written_page[p] = true;
+        self.written.push(p as u32);
+    }
+
+    /// Writes to `pa..pa + len` (DMA, the loader, a harness).
+    fn mark_range(&mut self, pa: u32, len: u32) {
+        if len == 0 {
+            return;
+        }
+        let (first, last) = (pa as usize >> 12, (pa as usize + len as usize - 1) >> 12);
+        for p in first..=last.min(first + WRITTEN_PAGES - 1) {
+            self.mark(p << 12);
+        }
+    }
+
+    /// Before the GP runs (the renderer reads RAM only then): tell it which pages were written.
+    #[inline(always)]
+    fn tell_written(&mut self) {
+        if !self.written.is_empty() {
+            self.tell_written_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn tell_written_cold(&mut self) {
+        self.gx.renderer.ram_written(&self.written);
+        for &p in &self.written {
+            self.written_page[p as usize] = false;
+        }
+        self.written.clear();
+    }
+
     /// After anything that can change what is pending (the command processor, a landing).
     #[inline(always)]
     fn sync_fast(&mut self) {
@@ -171,11 +228,16 @@ impl Bus {
         self.sync_fast();
     }
 
+    /// A DI command completing: land what is pending over its DMA buffer, run it, and mark
+    /// the buffer written.
     #[cold]
     #[inline(never)]
-    fn land_di_dma(&mut self) {
+    fn di_complete(&mut self) {
         if let Some((a, n)) = self.di.dma_due(self.now) {
-            self.land_cold(a, n);
+            self.before_ram(a, n);
+        }
+        if let Some((a, n)) = self.di.tick(self.now, &mut self.ram) {
+            self.mark_range(a, n);
         }
     }
 
@@ -201,10 +263,9 @@ impl Bus {
     /// Advance the devices that keep time on their own to `now` (the CPU calls it each step).
     pub fn tick(&mut self) {
         self.dsp.tick(self.now);
-        if self.ram_fast == 0 {
-            self.land_di_dma();
+        if self.di.due(self.now) {
+            self.di_complete();
         }
-        self.di.tick(self.now, &mut self.ram);
         self.ai.tick(self.now);
     }
 
@@ -224,6 +285,7 @@ impl Bus {
 
     pub fn ram_slice_mut(&mut self, pa: u32, len: usize) -> &mut [u8] {
         self.before_ram(pa, len as u32);
+        self.mark_range(pa, len as u32);
         let a = pa as usize;
         &mut self.ram[a..a + len]
     }
@@ -235,6 +297,7 @@ impl Bus {
 
     pub fn ram_write32(&mut self, pa: u32, v: u32) {
         self.before_ram(pa, 4);
+        self.mark_range(pa, 4);
         let a = pa as usize;
         self.ram[a..a + 4].copy_from_slice(&v.to_be_bytes());
     }
@@ -251,6 +314,7 @@ impl Bus {
             self.locked[i..i + 32].fill(0);
         } else if (pa as usize) + 32 <= RAM_SIZE {
             self.before_ram(pa, 32);
+            self.mark(pa as usize);
             self.ram[pa as usize..pa as usize + 32].fill(0);
         }
     }
@@ -352,6 +416,7 @@ impl Bus {
     #[inline(always)]
     pub fn write8(&mut self, pa: u32, v: u8) {
         if (pa as usize) < self.ram_fast {
+            self.mark(pa as usize);
             self.ram[pa as usize] = v;
             return;
         }
@@ -362,6 +427,7 @@ impl Bus {
     fn write8_slow(&mut self, pa: u32, v: u8) {
         if (pa as usize) < RAM_SIZE {
             self.land_cold(pa, 1);
+            self.mark(pa as usize);
             self.ram[pa as usize] = v;
         } else if let Some(i) = Self::locked_index(pa) {
             self.locked[i] = v;
@@ -379,6 +445,7 @@ impl Bus {
     pub fn write16(&mut self, pa: u32, v: u16) {
         let a = pa as usize;
         if a + 1 < self.ram_fast {
+            self.mark(a);
             self.ram[a..a + 2].copy_from_slice(&v.to_be_bytes());
             return;
         }
@@ -390,6 +457,7 @@ impl Bus {
         let a = pa as usize;
         if a + 1 < RAM_SIZE {
             self.land_cold(pa, 2);
+            self.mark(a);
             self.ram[a..a + 2].copy_from_slice(&v.to_be_bytes());
         } else if Self::locked_index(pa).is_some() {
             self.write8(pa, (v >> 8) as u8);
@@ -415,6 +483,7 @@ impl Bus {
     pub fn write32(&mut self, pa: u32, v: u32) {
         let a = pa as usize;
         if a + 3 < self.ram_fast {
+            self.mark(a);
             self.ram[a..a + 4].copy_from_slice(&v.to_be_bytes());
             return;
         }
@@ -426,6 +495,7 @@ impl Bus {
         let a = pa as usize;
         if a + 3 < RAM_SIZE {
             self.land_cold(pa, 4);
+            self.mark(a);
             self.ram[a..a + 4].copy_from_slice(&v.to_be_bytes());
         } else if pa & !7 == GX_FIFO {
             self.gather(&v.to_be_bytes());
@@ -451,6 +521,7 @@ impl Bus {
         for &b in bytes {
             if (wp as usize) < RAM_SIZE {
                 self.before_ram(wp, 1);
+                self.mark(wp as usize);
                 self.ram[wp as usize] = b;
             }
             wp += 1;
@@ -459,6 +530,7 @@ impl Bus {
             }
         }
         self.pi.set_fifo_wp(wp);
+        self.tell_written();
         self.gx.pi_wrote(wp, &mut self.ram);
         self.sync_fast();
     }
@@ -505,10 +577,9 @@ impl Bus {
     fn io32_write(&mut self, pa: u32, v: u32) -> bool {
         if (EXI_BASE..EXI_BASE + EXI_SIZE).contains(&pa) {
             let seconds = self.seconds();
-            if self.ram_fast == 0
-                && let Some((a, n)) = self.exi.dma_range(pa - EXI_BASE, v)
-            {
-                self.land_cold(a, n);
+            if let Some((a, n)) = self.exi.dma_range(pa - EXI_BASE, v) {
+                self.before_ram(a, n);
+                self.mark_range(a, n);
             }
             self.exi.write32(pa - EXI_BASE, v, &mut self.ram, seconds);
             return true;
@@ -568,14 +639,14 @@ impl Bus {
         }
         if (DSP_BASE..DSP_BASE + DSP_SIZE).contains(&pa) {
             let now = self.now;
-            if self.ram_fast == 0
-                && let Some((a, n)) = self.dsp.dma_range(pa - DSP_BASE, v)
-            {
-                self.land_cold(a, n);
+            if let Some((a, n)) = self.dsp.dma_range(pa - DSP_BASE, v) {
+                self.before_ram(a, n);
+                self.mark_range(a, n);
             }
             return self.dsp.write16(pa - DSP_BASE, v, &mut self.ram, now);
         }
         if (CP_BASE..CP_BASE + CP_SIZE).contains(&pa) {
+            self.tell_written();
             let r = self.gx.cp_write16(pa - CP_BASE, v, &mut self.ram);
             self.sync_fast();
             return r;
@@ -631,5 +702,37 @@ mod tests {
         assert_eq!(bus.gx.commands, 40);
         assert_eq!(bus.gx.state.bp[0xF2], 39);
         assert_eq!(bus.pi.fifo().2, base + 200 % 0x40);
+    }
+
+    /// RAM writes reach the renderer as pages, each once, before the GP next runs, and a
+    /// page is told again only after it is written again.
+    #[test]
+    fn written_pages_are_told_before_the_gp_runs() {
+        use std::sync::{Arc, Mutex};
+        struct Told(Arc<Mutex<Vec<Vec<u32>>>>);
+        impl crate::gx::Renderer for Told {
+            fn ram_written(&mut self, pages: &[u32]) {
+                let mut p = pages.to_vec();
+                p.sort();
+                self.0.lock().unwrap().push(p);
+            }
+        }
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let mut bus = Bus::new();
+        bus.gx.renderer = Box::new(Told(told.clone()));
+        bus.write32(0x5000, 1);
+        bus.write8(0x5FFF, 2);
+        bus.write16(0x7FFF, 3); // runs into page 8: told as 7 (the renderer covers the next)
+        bus.write32(0x9FFE, 4); // into A: told as 9
+        bus.locked_cache_zero(0x20000);
+        bus.ram_slice_mut(0x30000, 0x2000).fill(5);
+        assert!(told.lock().unwrap().is_empty(), "nothing is told until the GP runs");
+        // A CP register write: the GP may run.
+        bus.write16(0x0C00_0002, 0);
+        bus.write16(0x0C00_0002, 0);
+        bus.write32(0x5004, 6);
+        bus.write16(0x0C00_0002, 0);
+        let t = told.lock().unwrap();
+        assert_eq!(*t, vec![vec![5, 7, 9, 0x20, 0x30, 0x31], vec![5]]);
     }
 }

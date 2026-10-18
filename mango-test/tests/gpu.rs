@@ -172,6 +172,32 @@ fn gpu_alone_cpu_sees_mango_sws_copies() {
     assert!(p.whole >= OURS.0 && p.worst_tile >= OURS.1, "gxtest4 alone: {p}");
 }
 
+/// A texture the CPU rewrites between two draws in one flush window (gxtest5): mango-gpu alone
+/// must draw the second quad from the new bytes, as mango-sw does (its texture hash memo is
+/// dropped for the pages Bus says were written).
+#[test]
+fn gpu_alone_sees_a_texture_the_cpu_rewrote() {
+    if !gpu() {
+        return;
+    }
+    let path = repo_root().join("tests/roms/bin/gxtest5.iso");
+    let sw = mango_test::run(&path, 30).unwrap();
+    let mut gc = mango_test::boot(&path).unwrap();
+    gc.bus.gx.renderer = Box::new(mango_gpu::GpuRenderer::new().unwrap());
+    let mut last = None;
+    for _ in 0..30 {
+        run_field(&mut gc, &[]).unwrap();
+        last = Some(gpu_frame(&mut gc));
+    }
+    let last = last.unwrap();
+    let o = ((80 * last.width + 224) * 4) as usize;
+    let green = [last.rgba[o], last.rgba[o + 1], last.rgba[o + 2]];
+    assert!(green[1] > 200 && green[0] < 60 && green[2] < 60, "the second quad: {green:?}");
+    let p = psnr(&frame(&sw), &last).unwrap();
+    println!("gxtest5 alone: {p}");
+    assert!(p.whole >= OURS.0 && p.worst_tile >= OURS.1, "gxtest5 alone: {p}");
+}
+
 /// The pipeline cache only changes timing: gxtest3 (seven pipelines) with no cache file, with
 /// the file it saved, and with that file replaced by garbage, gives the same picture each time,
 /// and the garbage is rewritten as a cache file. On backends without a cache (no file), the

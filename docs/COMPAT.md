@@ -15,6 +15,7 @@ pinned only after a contact sheet is reviewed.
 | gxtest2 | gxtest2.iso, gxtest2.dol | PASS: a lit dome (register material and ambient, one clamped diffuse light), RGBA8 and I4 textures, IA8 blended over RGB5A3, an EFB-to-RGB565-texture copy with the 2:1 box filter drawn back with linear filtering, linear fog over six depths, a checker warped by an indirect IA8 map | `mango-test/tests/gxtest2.rs` (M2): hand-derived pixels, and the golden `dc9b75207061b34c` after 30 fields (approved 2026-10-17) |
 | gxtest3 | gxtest3.iso, gxtest3.dol | PASS: logic ops (XOR, OR, AND, NOT d; clear, copy, no-op), a source-alpha blend into RGBA6 and RGB565 (quantized after it), constant alpha (PE_CMODE1) under a source-alpha blend shown through a destination-alpha blend, early z writing z under a failing alpha compare, the subtract blend | `mango-test/tests/gxtest3.rs` (M3): hand-derived pixels, and the golden `f600839b196f2b92` after 30 fields (approved 2026-10-17); in the GPU gate |
 | gxtest4 | gxtest4.iso, gxtest4.dol | PASS: EFB-to-texture copies the CPU sees: one read straight back (its checksum printed), one overwritten in part by the CPU before it is drawn, two RGBA8 copies that overlap (the newer wins) | `mango-test/tests/gxtest4.rs` (M3): hand-checked pixels, and the golden `2e1c2c9ffa57961e` after 30 fields (approved 2026-10-17); in the GPU gate, and with mango-gpu alone its text and RAM must be mango-sw's |
+| gxtest5 | gxtest5.iso, gxtest5.dol | PASS: a texture the CPU rewrites between two draws with no EFB copy between (red, then green) | `mango-test/tests/gxtest5.rs` (M3): hand-checked pixels (no golden pinned); with mango-gpu alone the second quad must be green and the frame mango-sw's (`tests/gpu.rs`) |
 
 The hello picture (paper, seven visible bars, since bar 1 is paper on paper; an ink rule; a seed-red
 square walking across) is pinned: `084b6ac0f305d218` after 30 fields (`tests/boot.rs`, approved
@@ -71,6 +72,7 @@ MANGO_ROMS); `mango-test --psnr-against-sw` measures one run.
 | Wind Waker title, 1200 fields | 82.78 dB, worst tile 67.69 dB (88.48 before the shader change below; 49.67 / 43.25 before the programmable path) | owed |
 | Melee title, 1900 fields | 79.76 dB, worst tile 68.38 dB (88.53 / 70.45 before the shader change below) | owed |
 | gxtest4, 30 fields | in the tee gate (golden 2e1c2c9ffa57961e); mango-gpu alone 78.79 dB, worst tile 60.17 dB, RAM and text byte-identical | owed |
+| gxtest5, 30 fields | mango-gpu alone identical (before Bus told it which pages were written, its second quad was red) | owed |
 
 **The numbers move with the shader's text.** Adding the scaled-copy sampler to uber.wgsl moved
 Melee from 88.53 to 79.76 dB, though the code it adds never runs there: Melee makes no texture
@@ -103,6 +105,8 @@ the renderer's own reads, all through mango-core's pending-page map.
   decode of those bytes.
 - gxtest4 has the CPU read a copy back, overwrite one before drawing with it, and make two that
   overlap. Its text and RAM match mango-sw's byte for byte.
+- mango-gpu memoises texture hashes within a flush. Bus tells it which RAM pages the CPU or a
+  DMA wrote before the GP next runs, and it drops the hashes over them (gxtest5).
 - **A device lost with copies in flight can drop their bytes.** The drop is logged, and RAM keeps
   what it held before them.
 - **XFB copies still do not write RAM** (the XFB pool, M3-DESIGN). A title that reads its XFB on

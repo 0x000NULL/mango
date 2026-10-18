@@ -337,7 +337,7 @@ Each step lands green with its tests. The PSNR numbers go to PROGRESS as they ar
 - The float paths that move with the shader's text found, and moved to fixed point where cheap
   (2026-10-17), with a report either way.
 - The texture hash memo made safe against CPU writes: per-page write stamps in Bus, under the 1%
-  bar, with a homebrew cell that fails without them.
+  bar, with a homebrew cell that fails without them (done: per-page write marks, gxtest5).
 
 ## Open questions
 

@@ -125,14 +125,19 @@ impl Di {
         self.pending.filter(|&at| now >= at).map(|_| (self.mar, self.len.max(0x20)))
     }
 
-    /// Complete the running command once its time has come.
-    pub fn tick(&mut self, now: u64, ram: &mut [u8]) {
-        if let Some(at) = self.pending {
-            if now >= at {
-                self.pending = None;
-                self.execute(ram);
-            }
-        }
+    /// Whether the running command's time has come (the one check a step makes).
+    #[inline(always)]
+    pub fn due(&self, now: u64) -> bool {
+        matches!(self.pending, Some(at) if now >= at)
+    }
+
+    /// Complete the running command once its time has come, giving the RAM it may have written
+    /// (`dma_due`'s range).
+    pub fn tick(&mut self, now: u64, ram: &mut [u8]) -> Option<(u32, u32)> {
+        let range = self.dma_due(now)?;
+        self.pending = None;
+        self.execute(ram);
+        Some(range)
     }
 
     fn execute(&mut self, ram: &mut [u8]) {

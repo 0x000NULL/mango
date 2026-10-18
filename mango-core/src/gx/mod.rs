@@ -134,6 +134,10 @@ pub trait Renderer: Send {
     fn land(&mut self, _ram: &mut [u8], _from: u32, _len: u32) {}
     /// A field ended: write the pending copies whose bytes have arrived, without waiting.
     fn end_field(&mut self, _ram: &mut [u8]) {}
+    /// RAM pages (4 KB, by number) written by the CPU or a DMA since the last call, told before
+    /// the GP next runs: anything the renderer memoised from them, or from the page after each
+    /// (a write that starts at a page's end runs into the next), is stale.
+    fn ram_written(&mut self, _pages: &[u32]) {}
 }
 
 /// The renderer that draws nothing.
