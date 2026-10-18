@@ -15,7 +15,7 @@ pinned only after a contact sheet is reviewed.
 | gxtest2 | gxtest2.iso, gxtest2.dol | PASS: a lit dome (register material and ambient, one clamped diffuse light), RGBA8 and I4 textures, IA8 blended over RGB5A3, an EFB-to-RGB565-texture copy with the 2:1 box filter drawn back with linear filtering, linear fog over six depths, a checker warped by an indirect IA8 map | `mango-test/tests/gxtest2.rs` (M2): hand-derived pixels, and the golden `dc9b75207061b34c` after 30 fields (approved 2026-10-17) |
 | gxtest3 | gxtest3.iso, gxtest3.dol | PASS: logic ops (XOR, OR, AND, NOT d; clear, copy, no-op), a source-alpha blend into RGBA6 and RGB565 (quantized after it), constant alpha (PE_CMODE1) under a source-alpha blend shown through a destination-alpha blend, early z writing z under a failing alpha compare, the subtract blend | `mango-test/tests/gxtest3.rs` (M3): hand-derived pixels, and the golden `f600839b196f2b92` after 30 fields (approved 2026-10-17); in the GPU gate |
 | gxtest4 | gxtest4.iso, gxtest4.dol | PASS: EFB-to-texture copies the CPU sees: one read straight back (its checksum printed), one overwritten in part by the CPU before it is drawn, two RGBA8 copies that overlap (the newer wins) | `mango-test/tests/gxtest4.rs` (M3): hand-checked pixels, and the golden `2e1c2c9ffa57961e` after 30 fields (approved 2026-10-17); in the GPU gate, and with mango-gpu alone its text and RAM must be mango-sw's |
-| gxtest6 | gxtest6.iso, gxtest6.dol | PASS: fog modes 4-7 over depth 0-1, and a perspective floor whose trilinear LOD runs through all seven levels | `mango-test/tests/gxtest6.rs` (M3): hand-checked pixels (golden in review); for the operations mango-gpu still approximates |
+| gxtest6 | gxtest6.iso, gxtest6.dol | PASS: fog modes 4-7 over depth 0-1, and a perspective floor whose trilinear LOD runs through all seven levels | `mango-test/tests/gxtest6.rs` (M3): hand-checked pixels, and the golden `7168ef7f0fab8b0d` after 30 fields (approved 2026-10-18); in the GPU gate; for the operations mango-gpu still approximates |
 | gxtest5 | gxtest5.iso, gxtest5.dol | PASS: a texture the CPU rewrites between two draws with no EFB copy between (red, then green) | `mango-test/tests/gxtest5.rs` (M3): hand-checked pixels, and the golden `75ae8d44c67cf3bf` after 30 fields (approved 2026-10-18); in the GPU gate, and with mango-gpu alone the second quad must be green and the frame mango-sw's (`tests/gpu.rs`) |
 
 The hello picture (paper, seven visible bars, since bar 1 is paper on paper; an ink rule; a seed-red
@@ -73,7 +73,7 @@ MANGO_ROMS); `mango-test --psnr-against-sw` measures one run.
 | Wind Waker title, 1200 fields | identical (82.78 / 67.69 dB before the exact arithmetic, 88.48 with the shader text before that; 49.67 / 43.25 before the programmable path) | owed |
 | Melee title, 1900 fields | identical (79.76 / 68.38 dB before the exact arithmetic; 88.53 / 70.45 with the earlier shader text) | owed |
 | gxtest4, 30 fields | in the tee gate (golden 2e1c2c9ffa57961e); mango-gpu alone identical (78.79 dB before the exact arithmetic), RAM and text byte-identical | owed |
-| gxtest6, 30 fields | identical (fog exp2, LOD log2/sqrt) | owed |
+| gxtest6, 30 fields | in the tee gate (golden 7168ef7f0fab8b0d); identical (fog exp2, LOD log2/sqrt) | owed |
 | gxtest5, 30 fields | in the tee gate (golden 75ae8d44c67cf3bf); mango-gpu alone identical (before Bus told it which pages were written, its second quad was red) | owed |
 
 **Exact on the development PC since the exact arithmetic (2026-10-18).** The numbers used to move with the
@@ -88,7 +88,9 @@ Every checkpoint above is now identical to mango-sw on the development PC, and t
 (byte-identical frames, every checkpoint; the adapter and driver are printed). The PSNR
 thresholds stay the gate on other machines (the Mac's Metal, phones). Still the GPU's own
 approximations, where a driver could move a pixel; gxtest6 exercises all of them:
-- `log2` and `sqrt` in the LOD (the trilinear fraction, the level chosen);
+- `log2` and `sqrt` in the LOD (the trilinear fraction, the level chosen). The LOD is log2 of
+  the larger axis's footprint: the longer of the texel steps one pixel across and one pixel
+  down, as mango-sw computes it, so a foreshortened floor reaches the next level early;
 - `exp2` in fog modes 4-7.
 
 How it gets there (docs/M3-DESIGN.md): mango-gpu shares mango-sw's geometry (geom), and the GPU

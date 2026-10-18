@@ -86,6 +86,7 @@ fn our_programs_meet_the_threshold() {
     check(&bin.join("gxtest3.iso"), 30, &[], "f600839b196f2b92", OURS);
     check(&bin.join("gxtest4.iso"), 30, &[], "2e1c2c9ffa57961e", OURS);
     check(&bin.join("gxtest5.iso"), 30, &[], "75ae8d44c67cf3bf", OURS);
+    check(&bin.join("gxtest6.iso"), 30, &[], "7168ef7f0fab8b0d", OURS);
 }
 
 /// mango-gpu alone, as the frontend runs it: its own EFB-to-texture copies into RAM, and frames

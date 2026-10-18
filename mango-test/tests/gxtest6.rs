@@ -7,6 +7,13 @@
 use mango_core::tty;
 use mango_test::{frame, repo_root, run};
 
+/// The golden, approved from gxtest6's contact sheet (2026-10-18).
+#[test]
+fn gxtest6_golden() {
+    let gc = run(&repo_root().join("tests/roms/bin/gxtest6.iso"), 30).unwrap();
+    assert_eq!(format!("{:016x}", mango_test::frame_hash(&frame(&gc))), "7168ef7f0fab8b0d");
+}
+
 #[test]
 fn gxtest6_draws_its_scene() {
     let gc = run(&repo_root().join("tests/roms/bin/gxtest6.iso"), 30).unwrap();
