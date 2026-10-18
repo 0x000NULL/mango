@@ -229,6 +229,51 @@ fn gpu_alone_sees_a_texture_the_cpu_rewrote() {
     gate("gxtest5 alone", &frame(&sw), &last, OURS);
 }
 
+/// Save states under mango-gpu (M4): one taken at field 20 and loaded again gives the same
+/// frames over the next 10, and a mango-sw state loaded under mango-gpu reaches mango-sw's own
+/// frame at field 30 (the gate). Frames are synchronous here, so timing cannot move them.
+#[test]
+fn save_states_round_trip_under_mango_gpu() {
+    if !gpu() {
+        return;
+    }
+    let bin = repo_root().join("tests/roms/bin");
+    let gpu_machine = |path: &Path| {
+        let mut gc = mango_test::boot(path).unwrap();
+        let mut r = mango_gpu::GpuRenderer::new().unwrap();
+        r.sync_frames = true;
+        r.sync_pipelines = true;
+        gc.bus.gx.renderer = Box::new(r);
+        gc
+    };
+    let fields = |gc: &mut mango_core::Gamecube, n: u32| -> Vec<u64> {
+        (0..n)
+            .map(|_| {
+                run_field(gc, &[]).unwrap();
+                frame_hash(&gpu_frame(gc))
+            })
+            .collect()
+    };
+    for name in ["gxtest2.iso", "gxtest3.iso", "gxtest4.iso", "gxtest6.iso"] {
+        let path = bin.join(name);
+        let sw_30 = frame(&mango_test::run(&path, 30).unwrap());
+        // Round trip under mango-gpu.
+        let mut gc = gpu_machine(&path);
+        fields(&mut gc, 20);
+        let state = gc.save_state();
+        let first = fields(&mut gc, 10);
+        gc.load_state(&state).unwrap();
+        assert_eq!(fields(&mut gc, 10), first, "{name}: mango-gpu's fields after loading its own state");
+        // mango-sw's state under mango-gpu.
+        let mut sw20 = mango_test::run(&path, 20).unwrap();
+        let sw_state = sw20.save_state();
+        let mut g = gpu_machine(&path);
+        g.load_state(&sw_state).unwrap();
+        fields(&mut g, 10);
+        gate(&format!("{name}: mango-sw's state under mango-gpu"), &sw_30, &gpu_frame(&mut g), OURS);
+    }
+}
+
 /// The pipeline cache only changes timing: gxtest3 (seven pipelines) with no cache file, with
 /// the file it saved, and with that file replaced by garbage, gives the same picture each time,
 /// and the garbage is rewritten as a cache file. On backends without a cache (no file), the

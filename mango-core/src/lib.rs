@@ -147,10 +147,10 @@ impl Gamecube {
         r.section(b"CPU ", |r| self.cpu.get(r))?;
         self.bus.load_state(&mut r)?;
         r.section(b"MISC", |r| self.fields.get(r))?;
-        let renderer = &mut self.bus.gx.renderer;
+        let (renderer, ram) = (&mut self.bus.gx.renderer, &self.bus.ram);
         r.section(b"RNDR", |r| {
             let n = r.remaining();
-            renderer.load_state(r.take(n)?).map_err(|_| StateError::Section(*b"RNDR"))
+            renderer.load_state(r.take(n)?, ram).map_err(|_| StateError::Section(*b"RNDR"))
         })?;
         if !r.done() {
             return Err(StateError::Short);

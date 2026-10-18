@@ -284,6 +284,14 @@ impl mango_core::gx::Renderer for Tee {
         self.sw.ram_written(pages);
         self.gpu.ram_written(pages);
     }
+    fn save_state(&mut self) -> Vec<u8> {
+        // mango-sw's: it holds what mango-gpu does (the tee's XFB is in RAM).
+        self.sw.save_state()
+    }
+    fn load_state(&mut self, data: &[u8], ram: &[u8]) -> Result<(), String> {
+        self.sw.load_state(data, ram)?;
+        self.gpu.load_state(data, ram)
+    }
     fn frame(&mut self, layout: &mango_core::vi::ScanLayout, ram: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         // A measurement of mango-sw against its own fallback would pass and mean nothing.
         if let Some(why) = self.gpu.lost() {

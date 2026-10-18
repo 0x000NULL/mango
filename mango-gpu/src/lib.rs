@@ -493,6 +493,8 @@ pub struct GpuRenderer {
     tris: Vec<[geom::ScreenVertex; 3]>,
     /// Where the last block pushed to `uniforms` starts.
     last_uniform: u32,
+    /// The pass that puts a save state's EFB back (restore.wgsl), built on first use.
+    restore: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
     block_memo: BlockMemo,
     uniforms: Vec<u8>,
     cmds: Vec<Cmd>,
@@ -913,6 +915,7 @@ impl GpuRenderer {
             planes: Vec::new(),
             tris: Vec::new(),
             last_uniform: 0,
+            restore: None,
             block_memo: BlockMemo::default(),
             uniforms: Vec::new(),
             cmds: Vec::new(),
@@ -2063,7 +2066,12 @@ impl GpuRenderer {
     fn read_efb(&self, state: &GxState) -> (Vec<[u8; 4]>, Vec<u32>) {
         let (sy, h) = ((state.bp[0x49] >> 10) & 0x3FF, ((state.bp[0x4A] >> 10) & 0x3FF) + 1);
         let (ly0, ly1) = (sy.saturating_sub(2).min(EFB_HEIGHT as u32 - 1), (sy + h + 2).min(EFB_HEIGHT as u32));
-        let with_depth = state.bp[0x43] & 7 == 3;
+        self.efb_at_1x(ly0, ly1, state.bp[0x43] & 7 == 3)
+    }
+
+    /// EFB lines `ly0..ly1` (at 1x) as mango-sw holds them, the rest zero, depth when asked
+    /// (`read_efb`'s averaging at a render scale).
+    fn efb_at_1x(&self, ly0: u32, ly1: u32, with_depth: bool) -> (Vec<[u8; 4]>, Vec<u32>) {
         let s = self.scale as usize;
         let w = EFB_WIDTH * s;
         let (c, z) = self.read_efb_rows(ly0 * s as u32, ly1 * s as u32, with_depth);
@@ -2101,6 +2109,225 @@ impl GpuRenderer {
 }
 
 impl GpuRenderer {
+    /// The renderer's part of a save state (mango-core gx::rstate): the EFB at 1x, the side
+    /// state, and the XFB pool's pictures at the render scale. Everything recorded is submitted
+    /// and read back first.
+    fn gpu_save_state(&mut self) -> Vec<u8> {
+        use mango_core::gx::rstate::{RendererState, XfbImage};
+        self.flush(None);
+        let (color, depth) = self.efb_at_1x(0, EFB_HEIGHT as u32, true);
+        let s = self.scale;
+        let xfb = self
+            .xfb
+            .iter()
+            .map(|e| XfbImage {
+                dest: e.dest,
+                stride: e.stride,
+                width: e.width,
+                height: e.height,
+                scale: s,
+                rgba: self.read_texture(&e.texture, wgpu::TextureAspect::All, e.width * s, e.height * s, 4),
+            })
+            .collect();
+        RendererState {
+            width: EFB_WIDTH as u32,
+            height: EFB_HEIGHT as u32,
+            color,
+            depth,
+            tlut: self.shadow.tlut.clone(),
+            tev_regs: self.shadow.tev_regs,
+            konst: self.shadow.konst,
+            xfb,
+        }
+        .to_bytes()
+    }
+
+    /// `gpu_save_state`'s bytes back: the EFB drawn from them at the render scale, the side
+    /// state, and the XFB pool rebuilt from the pictures (resampled to this scale), each entry
+    /// checked against the loaded RAM as a copy is. Nothing recorded before survives.
+    fn gpu_load_state(&mut self, data: &[u8], ram: &[u8]) -> Result<(), String> {
+        use mango_core::gx::rstate::RendererState;
+        let st = if data.is_empty() {
+            RendererState {
+                width: EFB_WIDTH as u32,
+                height: EFB_HEIGHT as u32,
+                color: vec![[0; 4]; EFB_WIDTH * EFB_HEIGHT],
+                depth: vec![0x00FF_FFFF; EFB_WIDTH * EFB_HEIGHT],
+                tlut: Shadow::default().tlut,
+                ..Default::default()
+            }
+        } else {
+            RendererState::from_bytes(data, EFB_WIDTH as u32, EFB_HEIGHT as u32).map_err(|e| e.to_string())?
+        };
+        if st.tlut.len() != Shadow::default().tlut.len() {
+            return Err("the TLUT is the wrong size".into());
+        }
+        // What was recorded belongs to the machine before the load.
+        self.flush(None);
+        self.pending.clear();
+        self.jobs.clear();
+        self.last_frame = None;
+        self.hash_memo.clear();
+        self.shadow = Shadow { tlut: st.tlut, tev_regs: st.tev_regs, konst: st.konst };
+        self.restore_efb(&st.color, &st.depth);
+        let s = self.scale;
+        self.xfb.clear();
+        for x in &st.xfb {
+            let (w, h) = (x.width * s, x.height * s);
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for i in 0..w {
+                    let (sx, sy) = (i * x.scale / s, y * x.scale / s);
+                    let from = ((sy * x.width * x.scale + sx) * 4) as usize;
+                    let to = ((y * w + i) * 4) as usize;
+                    px[to..to + 4].copy_from_slice(&x.rgba[from..from + 4]);
+                }
+            }
+            let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("xfb"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: COLOR_FORMAT,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            self.write_rgba(&texture, w, h, &px);
+            let ram_hash = ram_hash(ram, x.dest, x.height * x.stride);
+            self.xfb.push(XfbEntry { dest: x.dest, stride: x.stride, width: x.width, height: x.height, texture, back: Arc::default(), ram_hash });
+        }
+        Ok(())
+    }
+
+    /// Four bytes a texel into `texture`, whole.
+    fn write_rgba(&self, texture: &wgpu::Texture, w: u32, h: u32, px: &[u8]) {
+        self.gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            px,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+    }
+
+    /// The EFB from 1x color and depth: a pass over the whole EFB (restore.wgsl), since depth
+    /// cannot be copied into a depth texture. Its pipeline is built on first use.
+    fn restore_efb(&mut self, color: &[[u8; 4]], depth: &[u32]) {
+        let dev = self.gpu.device.clone();
+        if self.restore.is_none() {
+            let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("restore"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("restore.wgsl").into()),
+            });
+            let tex = |binding: u32, sample_type: wgpu::TextureSampleType| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                count: None,
+            };
+            let layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("restore"),
+                entries: &[
+                    tex(0, wgpu::TextureSampleType::Float { filterable: false }),
+                    tex(1, wgpu::TextureSampleType::Uint),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                ],
+            });
+            let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("restore"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            let pipeline = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("restore"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_restore"), compilation_options: Default::default(), buffers: &[] },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_restore"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+            self.restore = Some((pipeline, layout));
+        }
+        let (w, h) = (EFB_WIDTH as u32, EFB_HEIGHT as u32);
+        let make = |label, format| {
+            dev.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let (ct, dt) = (make("restore color", COLOR_FORMAT), make("restore depth", wgpu::TextureFormat::R32Uint));
+        let cbytes: Vec<u8> = color.iter().flatten().copied().collect();
+        self.write_rgba(&ct, w, h, &cbytes);
+        self.write_rgba(&dt, w, h, &words(depth));
+        let kbuf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("restore params"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.gpu.queue.write_buffer(&kbuf, 0, &words(&[self.scale, 0, 0, 0]));
+        let (pipeline, layout) = self.restore.as_ref().unwrap();
+        let (cv, dv) = (ct.create_view(&Default::default()), dt.create_view(&Default::default()));
+        let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("restore"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&cv) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&dv) },
+                wgpu::BindGroupEntry { binding: 2, resource: kbuf.as_entire_binding() },
+            ],
+        });
+        let mut enc = dev.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("restore"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.efb_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.gpu.queue.submit([enc.finish()]);
+    }
+
     fn gpu_draw(&mut self, state: &GxState, ram: &mut [u8], prim: Primitive, vertices: &[Vertex]) {
         let mut tris = std::mem::take(&mut self.tris);
         geom::triangles_into(state, prim, vertices, &mut tris);
@@ -2470,6 +2697,20 @@ impl Renderer for GpuRenderer {
         }
     }
 
+    fn save_state(&mut self) -> Vec<u8> {
+        if let Some(sw) = self.fallen_back() {
+            return sw.save_state();
+        }
+        self.gpu_save_state()
+    }
+
+    fn load_state(&mut self, data: &[u8], ram: &[u8]) -> Result<(), String> {
+        if let Some(sw) = self.fallen_back() {
+            return sw.load_state(data, ram);
+        }
+        self.gpu_load_state(data, ram)
+    }
+
     fn ram_written(&mut self, pages: &[u32]) {
         // The hashes memoised over those pages are stale (the CPU or a DMA wrote them since).
         if self.hash_memo.is_empty() {
@@ -2513,7 +2754,7 @@ mod tests {
     /// Every shader parses and validates with naga (no GPU needed: CI's Linux runner has none).
     #[test]
     fn shaders_validate() {
-        for (name, src) in [("uber", include_str!("uber.wgsl")), ("clear", include_str!("clear.wgsl")), ("copy", include_str!("copy.wgsl")), ("copy_tex", include_str!("copy_tex.wgsl"))]
+        for (name, src) in [("uber", include_str!("uber.wgsl")), ("clear", include_str!("clear.wgsl")), ("copy", include_str!("copy.wgsl")), ("copy_tex", include_str!("copy_tex.wgsl")), ("restore", include_str!("restore.wgsl"))]
         {
             let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}.wgsl: {}", e.emit_to_string(src)));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::default())

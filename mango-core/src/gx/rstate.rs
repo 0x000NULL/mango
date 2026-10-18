@@ -1,7 +1,9 @@
 //! The renderer's part of a save state, in one layout every renderer reads (M4-DESIGN): the EFB
 //! as RGBA8 (already at the EFB format's precision) and 24-bit depth, at 1x; the BP side state
 //! (the TLUT and the TEV's color registers and konst colors); and the XFB pictures a renderer
-//! holds itself (mango-gpu's pool: address, size, RGBA), none for one that writes the XFB to RAM.
+//! holds itself (mango-gpu's pool), none for one that writes the XFB to RAM. A renderer that
+//! scans the XFB from RAM ignores the pictures: until the title's next XFB copy it shows what
+//! RAM holds there (COMPAT: XFB copies on the GPU do not write RAM).
 
 use crate::state::{Field, Reader, StateError, Writer};
 
@@ -14,12 +16,25 @@ pub struct RendererState {
     pub tlut: Vec<u8>,
     pub tev_regs: [[i32; 4]; 4],
     pub konst: [[i32; 4]; 4],
-    /// (XFB address, width, height, RGBA).
-    pub xfb: Vec<(u32, u32, u32, Vec<u8>)>,
+    pub xfb: Vec<XfbImage>,
 }
 
+/// One XFB copy a renderer holds: where it sits in RAM, its size at 1x, and its pixels as RGBA
+/// at `scale` (width x scale by height x scale).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct XfbImage {
+    pub dest: u32,
+    pub stride: u32,
+    pub width: u32,
+    pub height: u32,
+    pub scale: u32,
+    pub rgba: Vec<u8>,
+}
+
+crate::fields!(XfbImage { dest, stride, width, height, scale, rgba });
+
 /// Bumped whenever the layout changes.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 impl RendererState {
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -34,13 +49,7 @@ impl RendererState {
         self.tlut.put(&mut w);
         self.tev_regs.put(&mut w);
         self.konst.put(&mut w);
-        self.xfb.len().put(&mut w);
-        for (a, wd, ht, rgba) in &self.xfb {
-            a.put(&mut w);
-            wd.put(&mut w);
-            ht.put(&mut w);
-            rgba.put(&mut w);
-        }
+        self.xfb.put(&mut w);
         w.buf
     }
 
@@ -69,17 +78,11 @@ impl RendererState {
         s.tlut.get(&mut r)?;
         s.tev_regs.get(&mut r)?;
         s.konst.get(&mut r)?;
-        let mut k = 0usize;
-        k.get(&mut r)?;
-        for _ in 0..k.min(64) {
-            let mut e = (0u32, 0u32, 0u32, Vec::<u8>::new());
-            e.0.get(&mut r)?;
-            e.1.get(&mut r)?;
-            e.2.get(&mut r)?;
-            e.3.get(&mut r)?;
-            s.xfb.push(e);
-        }
-        if k > 64 || !r.done() {
+        s.xfb.get(&mut r)?;
+        let whole = |x: &XfbImage| {
+            (1..=8).contains(&x.scale) && x.rgba.len() as u64 == 4 * (x.width as u64 * x.scale as u64) * (x.height as u64 * x.scale as u64)
+        };
+        if !r.done() || !s.xfb.iter().all(whole) {
             return Err(StateError::Section(*b"RNDR"));
         }
         Ok(s)

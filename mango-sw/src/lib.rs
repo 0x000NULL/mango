@@ -762,7 +762,7 @@ impl Renderer for SwRenderer {
         .to_bytes()
     }
 
-    fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
+    fn load_state(&mut self, data: &[u8], _ram: &[u8]) -> Result<(), String> {
         if data.is_empty() {
             *self = SwRenderer::new();
             return Ok(());

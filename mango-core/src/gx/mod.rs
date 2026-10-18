@@ -144,8 +144,9 @@ pub trait Renderer: Send {
     fn save_state(&mut self) -> Vec<u8> {
         Vec::new()
     }
-    /// Restore `save_state`'s bytes (an empty part: the renderer's own start).
-    fn load_state(&mut self, _data: &[u8]) -> Result<(), String> {
+    /// Restore `save_state`'s bytes (an empty part: the renderer's own start). `ram` is the
+    /// loaded state's RAM.
+    fn load_state(&mut self, _data: &[u8], _ram: &[u8]) -> Result<(), String> {
         Ok(())
     }
 }
