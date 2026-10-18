@@ -57,6 +57,11 @@ Exclusions, each a place where the Gekko differs from IEEE/TestFloat by its manu
 
 ## mango-gpu against mango-sw (M3's gate, `mango-test/tests/gpu.rs`)
 
+**Backends (2026-10-18):** Vulkan, DX12, Metal, and GL only as GLES 3.1 or later
+(mango-gpu's copies are compute shaders and its ubershader reads a storage buffer). A GLES
+3.0-only device draws with mango-sw and says why in the status line (to do before M7, with a
+GL-backend test).
+
 At 1x, at every pinned checkpoint, by PSNR over RGB (thresholds set
 2026-10-17): our programs at least **40 dB** over the whole frame and **30 dB** in the worst
 32x32 tile, the titles **35 dB** and **25 dB**. Per checkpoint, per machine. A miss is
