@@ -598,6 +598,8 @@ pub struct App {
     pic: Vec<u32>,
     /// Where memory card files go (`<data dir>/mango/cards`).
     cards_dir: PathBuf,
+    /// mango-gpu's pipeline cache folder.
+    shader_cache: Option<PathBuf>,
 }
 
 /// The folder name under the user's config, data and cache dirs.
@@ -668,6 +670,7 @@ impl App {
             fullscreen_request: false,
             pic: Vec::new(),
             cards_dir,
+            shader_cache: mango_gpu::cache_dir(),
         };
         app.library_screen.set_tab(app.settings.library_tab);
         if let Some(rom) = &cli.rom {
@@ -921,6 +924,8 @@ impl App {
                 padmap: &mut self.padmap,
                 hotkeys: &mut self.hotkeys,
                 audio_devices: &self.audio_devices,
+                cards_dir: &self.cards_dir,
+                shader_cache: self.shader_cache.as_deref(),
                 rebinding: false,
             };
             self.settings_screen.update(input, &mut ctx)
@@ -1388,6 +1393,8 @@ impl App {
                     padmap: &mut self.padmap,
                     hotkeys: &mut self.hotkeys,
                     audio_devices: &self.audio_devices,
+                cards_dir: &self.cards_dir,
+                shader_cache: self.shader_cache.as_deref(),
                     rebinding: false,
                 };
                 self.settings_screen.render(&mut self.canvas, &ctx);

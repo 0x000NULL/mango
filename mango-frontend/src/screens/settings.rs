@@ -39,6 +39,10 @@ pub struct SettingsCtx<'a> {
     pub hotkeys: &'a mut HotkeyMap,
     /// Output device names for the System spread (the app lists them with cpal).
     pub audio_devices: &'a [String],
+    /// Where the memory cards live (the Saves spread shows it).
+    pub cards_dir: &'a std::path::Path,
+    /// The GPU's shader cache folder (System › Shader cache), if there is one.
+    pub shader_cache: Option<&'a std::path::Path>,
     /// Out: true while the screen waits for a key (rebinding) or a typed path, so the app does
     /// not treat key presses as hotkeys.
     pub rebinding: bool,
@@ -1415,7 +1419,7 @@ impl SettingsScreen {
             1,
         );
         let (x, w) = Self::column(r, 1);
-        let dir = mango_gpu::cache_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|| "(no cache folder)".into());
+        let dir = ctx.shader_cache.map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|| "(no cache folder)".into());
         let (top, y1) = self.item_begin(
             cv,
             x,
@@ -1444,7 +1448,7 @@ impl SettingsScreen {
         y += page_title(cv, x, y, "Saves") - 4.0;
         let (_, y1) = self.item_begin(cv, x, y, w, 1, "Where things go", "Memory cards are files of their own, one per region. Save states (.s1.state … .s8.state) and the resume point (.s9.state) are written beside the disc.");
         let st = Style::data(f::DATA_BODY).color(pal.fg);
-        let saves = crate::app::App::cards_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|| "(no data folder)".into());
+        let saves = ctx.cards_dir.to_string_lossy().into_owned();
         widgets::label(cv, x + 34.0, y1 + 3.0, "Cards", pal);
         let shown = cv.fonts.ellipsize_middle(&st, &saves, w - 34.0 - 100.0);
         cv.text(x + 34.0 + 100.0, y1, &shown, &st);
@@ -1533,6 +1537,8 @@ mod tests {
                 padmap: &mut self.pm,
                 hotkeys: &mut self.hk,
                 audio_devices: &self.devices,
+                cards_dir: std::path::Path::new("C:\\Users\\player\\AppData\\Roaming\\mango\\cards"),
+                shader_cache: Some(std::path::Path::new("C:\\Users\\player\\AppData\\Local\\mango\\cache")),
                 rebinding: false,
             }
         }
@@ -1891,7 +1897,7 @@ mod tests {
     fn sample(fx: &mut Fix) {
         fx.s.picture = PictureSize::Fixed(4);
         fx.s.volume = 8;
-        fx.s.library_folders = vec![PathBuf::from("C:\\Users\\ethan\\roms\\ngc"), PathBuf::from("D:\\Emulation\\GameCube")];
+        fx.s.library_folders = vec![PathBuf::from("C:\\Users\\player\\Games\\GameCube"), PathBuf::from("D:\\Emulation\\GameCube")];
         fx.s.audio_device = Some("Speakers (Realtek Audio)".into());
         fx.devices = vec!["Speakers (Realtek Audio)".into(), "Headphones (USB)".into(), "Monitor (HDMI)".into()];
     }
@@ -1921,7 +1927,7 @@ mod tests {
             } else if spread == 0 {
                 scr.focus[0] = items.iter().position(|i| *i == Item::Fit).unwrap();
             }
-            scr.set_game_dir(Some(PathBuf::from("C:\\Users\\ethan\\roms\\ngc")));
+            scr.set_game_dir(Some(PathBuf::from("C:\\Users\\player\\Games\\GameCube")));
             scr.render(&mut cv, &fx.ctx());
             scr.render(&mut cv, &fx.ctx());
             assert!(!scr.hits.is_empty(), "{name} registers hit targets");

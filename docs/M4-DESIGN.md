@@ -70,11 +70,13 @@ The templates are Starfruit's and Kumquat's frontends on basket v0.6.0 (`basket-
    `<stem>.s<N>.state` and `.png`. **The extension (question 3)** is open.
 8. **The exit.**
    - A save state round-trips: the test in step 1, plus the slot file through `SlotFormat`
-     (magic `MNGO`, a 320x240 thumbnail of the frame, slot 9 as resume).
+     (magic `MNGO`, a 256x192 thumbnail of the frame as in every fruit, slot 9 as resume; the
+     256x192 approved over the 320x240 first planned, 2026-10-18).
    - A memory card save survives a restart: the homebrew test, then Melee's own save file
      created, the machine restarted, and Melee finding it (locally, headless with presses).
-   - Melee playable in the window on the GPU with a pad: a scripted headless run with presses
-     through the menus into a match, and a hand-play.
+   - Melee playable: a scripted headless run with presses through the menus into a match.
+     The hand-play moves to after M6's JIT (the interpreter runs the window at about a
+     sixth of full speed; 2026-10-18).
 
 ## Answers (2026-10-18)
 
