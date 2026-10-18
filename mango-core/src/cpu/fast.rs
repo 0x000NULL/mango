@@ -227,6 +227,8 @@ impl Cpu {
         }
         self.cycles += n;
         self.fast.skipped += n;
+        // As `step` leaves it: the cycle the last skipped instruction started on.
+        bus.now = self.cycles - 1;
         if !self.fast.idle_seen.contains(&head) {
             self.fast.idle_seen.push(head);
             if self.fast.idle_log {

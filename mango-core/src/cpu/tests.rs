@@ -612,30 +612,41 @@ fn run_fast_skips_an_idle_loop_exactly() {
         18 << 26,                                     // b .
     ];
     let handler = [addi(6, 0, 1), d_form(36, 6, 7, 0), (19 << 26) | (50 << 1)]; // li r6,1; stw r6,0(r7); rfi
-    let runs = [false, true].map(|fast| {
-        let mut m = machine(&program);
-        for (i, w) in handler.iter().enumerate() {
-            m.bus.ram_write32(0x900 + 4 * i as u32, *w);
+    // Bus::now too: it is state, and the devices read it.
+    let key = |m: &Machine| {
+        let c = &m.cpu;
+        (c.pc, c.cycles, c.gpr, c.cr, c.msr, c.srr0, c.srr1, c.decrementer(), c.exception_log.clone(), m.bus.now)
+    };
+    // From power-on to a stop inside the skipped stretch at each phase of the loop (so one of
+    // them ends a skip exactly on the stop), then to after the loop ends.
+    for until in [5_000, 5_001, 5_002, 30_000] {
+        let runs = [false, true].map(|fast| {
+            let mut m = machine(&program);
+            for (i, w) in handler.iter().enumerate() {
+                m.bus.ram_write32(0x900 + 4 * i as u32, *w);
+            }
+            m.cpu.msr |= msr::EE;
+            m.cpu.gpr[3] = 1000;
+            m.cpu.gpr[4] = 0x8020_0000;
+            m.cpu.gpr[7] = 0x0020_0000;
+            m.cpu.exception_log = Some(Vec::new());
+            m.cpu.fast.check = true;
+            if fast {
+                m.cpu.run_fast(&mut m.bus, until).unwrap();
+            } else {
+                m.cpu.run(&mut m.bus, until).unwrap();
+            }
+            m
+        });
+        let [a, b] = &runs;
+        assert_eq!(key(a), key(b), "stopped at {until}");
+        if until == 30_000 {
+            let (a, b) = (&a.cpu, &b.cpu);
+            assert_eq!(a.gpr[5], 1, "the loop ended");
+            assert_eq!(b.fast.idle_seen, vec![ORG + 4]);
+            assert!(b.fast.skipped > 10_000, "skipped {}", b.fast.skipped);
         }
-        m.cpu.msr |= msr::EE;
-        m.cpu.gpr[3] = 1000;
-        m.cpu.gpr[4] = 0x8020_0000;
-        m.cpu.gpr[7] = 0x0020_0000;
-        m.cpu.exception_log = Some(Vec::new());
-        m.cpu.fast.check = true;
-        if fast {
-            m.cpu.run_fast(&mut m.bus, 30_000).unwrap();
-        } else {
-            m.cpu.run(&mut m.bus, 30_000).unwrap();
-        }
-        m.cpu
-    });
-    let [a, b] = &runs;
-    let key = |c: &Cpu| (c.pc, c.cycles, c.gpr, c.cr, c.msr, c.srr0, c.srr1, c.decrementer(), c.exception_log.clone());
-    assert_eq!(key(a), key(b));
-    assert_eq!(a.gpr[5], 1, "the loop ended");
-    assert_eq!(b.fast.idle_seen, vec![ORG + 4]);
-    assert!(b.fast.skipped > 10_000, "skipped {}", b.fast.skipped);
+    }
 }
 
 /// A loop that chases a pointer (its load's base is what it loads) is not idle-shaped: each
