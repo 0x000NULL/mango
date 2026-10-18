@@ -64,17 +64,17 @@ investigated, never answered by lowering a threshold. Upscaled frames (2-4x) hav
 go on a contact sheet beside mango-sw's 1x frame. The test needs MANGO_GPU=1 (the titles also
 MANGO_ROMS); `mango-test --psnr-against-sw` measures one run.
 
-| Checkpoint | Development PC, RTX 5060 Ti, Vulkan (616.92) | Mac |
+| Checkpoint | Development PC, RTX 5060 Ti, Vulkan (616.92) | Mac, Apple A18 Pro, Metal (macOS 26.7.2; at 31d29a8) |
 |---|---|---|
-| hello, 30 fields | identical | owed |
-| gxtest, 30 fields | identical (94.35 dB before the exact arithmetic below) | owed |
-| gxtest2, 30 fields | identical | owed |
-| gxtest3, 30 fields | identical | owed |
+| hello, 30 fields | identical | identical |
+| gxtest, 30 fields | identical (94.35 dB before the exact arithmetic below) | 87.48 / 68.86 dB (worst tile at 64, 160: the Gouraud triangle) |
+| gxtest2, 30 fields | identical | identical |
+| gxtest3, 30 fields | identical | identical |
 | Wind Waker title, 1200 fields | identical (82.78 / 67.69 dB before the exact arithmetic, 88.48 with the shader text before that; 49.67 / 43.25 before the programmable path) | owed |
 | Melee title, 1900 fields | identical (79.76 / 68.38 dB before the exact arithmetic; 88.53 / 70.45 with the earlier shader text) | owed |
-| gxtest4, 30 fields | in the tee gate (golden 2e1c2c9ffa57961e); mango-gpu alone identical (78.79 dB before the exact arithmetic), RAM and text byte-identical | owed |
-| gxtest6, 30 fields | in the tee gate (golden 7168ef7f0fab8b0d); identical (fog exp2, LOD log2/sqrt) | owed |
-| gxtest5, 30 fields | in the tee gate (golden 75ae8d44c67cf3bf); mango-gpu alone identical (before Bus told it which pages were written, its second quad was red) | owed |
+| gxtest4, 30 fields | in the tee gate (golden 2e1c2c9ffa57961e); mango-gpu alone identical (78.79 dB before the exact arithmetic), RAM and text byte-identical | identical |
+| gxtest6, 30 fields | in the tee gate (golden 7168ef7f0fab8b0d); identical (fog exp2, LOD log2/sqrt) | 81.61 / 63.46 dB (worst tile at 416, 320: the trilinear floor) |
+| gxtest5, 30 fields | in the tee gate (golden 75ae8d44c67cf3bf); mango-gpu alone identical (before Bus told it which pages were written, its second quad was red) | identical |
 
 **Exact on the development PC since the exact arithmetic (2026-10-18).** The numbers used to move with the
 shader's text: adding the scaled-copy sampler moved Melee from 88.53 to 79.76 dB though that code
@@ -127,6 +127,18 @@ the renderer's own reads, all through mango-core's pending-page map.
   CPU, the VI's RAM scan-out and a save state all see mango-sw's bytes. With mango-gpu alone,
   every byte of RAM is mango-sw's after 30 fields of each program (`gpu_alone_leaves_mango_sws_ram`),
   and save states cross renderers either way with identical frames.
+- **On an adapter that is not exact, copies can carry the GPU's own pixels into RAM**
+  (2026-10-18, from the Mac's first readings: gxtest's RAM differed at 0001d3cdh,
+  inside its XFB). "RAM equals mango-sw's" holds only where the frames are byte-identical (the development PC).
+  Elsewhere an EFB copy's bytes in RAM, texture or XFB, may differ slightly from mango-sw's, as
+  its picture does within the PSNR gate, and a game that reads a copy back with the CPU can see
+  those bytes. The test therefore asserts byte equality on the exact adapter, and on every other
+  adapter that each differing byte lies inside a copy's destination (`CopyLog`), printing the
+  count: a difference anywhere else means the emulation itself diverged (the CPU acted on a
+  copy), which fails. No count bound: the copies' pixels are already bounded by the frame gate,
+  and a count would only restate it less precisely. Taking CPU-read copies from mango-sw instead
+  would mean running mango-sw's whole rasterizer beside the GPU (an EFB copy needs every draw
+  before it), which is the cost the GPU exists to avoid, so it is not done.
 
 Render scale 2x-4x (upscale contact sheets for Wind Waker and Melee approved
 2026-10-17, at 03784ad). EFB-to-texture copies are made at the render scale (GPU-resident
