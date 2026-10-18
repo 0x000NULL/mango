@@ -616,3 +616,9 @@ impl Cpu {
         self.execute(bus, pc, op)
     }
 }
+
+crate::fields!(Cpu {
+    pc, gpr, ps0, ps1, cr, xer, lr, ctr, msr, fpscr, srr0, srr1, dar, dsisr, sprg, sdr1, ear, sr, ibat, dbat, gqr,
+    hid0, hid1, hid2, wpar, dmau, dmal, l2cr, mmcr, pmc, sia, iabr, dabr, thrm, ictc, reservation, cycles, tb_offset,
+    dec_value, dec_cycle, dec_pending, exception_counts, dec_event, external_pending,
+});

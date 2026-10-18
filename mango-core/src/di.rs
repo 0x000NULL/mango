@@ -282,3 +282,6 @@ mod tests {
         assert_eq!(di.read32(0x20), ERR_INVALID_COMMAND);
     }
 }
+
+// The disc itself is not state: a state names its game, and loads only into a machine with it.
+crate::fields!(Di { sr, cvr, cmd, mar, len, cr, imm, error, pending, commands });

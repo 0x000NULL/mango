@@ -76,18 +76,24 @@ The templates are Starfruit's and Kumquat's frontends on basket v0.6.0 (`basket-
    - Melee playable in the window on the GPU with a pad: a scripted headless run with presses
      through the menus into a match, and a hand-play.
 
-## Open questions
+## Answers (2026-10-18)
 
-1. **The memory card unlock.** Cards need an unlock sequence before access, done with a small
-   DSP program the title uploads; YAGCD leaves it as "to do". Which sources may it be learned from?
-   Until then the cards answer as unlocked, if titles accept that (to be observed).
-2. **Analog triggers.** basket v0.6.0's `Gamepads::axes` has no triggers. Reading them from a
-   second gilrs handle in mango-frontend, as Starfruit's `PadWatch` reads gilrs, keeps basket
-   untouched. Is that acceptable, or should basket gain trigger axes in a later release?
-3. **The launcher extension.** LAUNCHER-CONTRACT gives a shared extension to the lower-numbered
-   fruit, and `.iso` is already Pomegranate's and Fig's. Mango's discs are `.iso`, `.gcm`,
-   `.ciso` and `.zip`. Should Mango claim only `.gcm` and `.ciso` (and GameCube `.iso` files
-   need a rename), or does the contract want a probe by disc magic (GameCube discs have
-   C2339F3Dh at offset 1Ch) in a later launcher release?
-4. **State compression.** A state is about 42 MB raw. Is a recorded-licence compressor
-   acceptable (lz4_flex, MIT, pure Rust; or zstd, BSD/MIT, C)? Its licence goes in DEPS.
+The order is approved.
+
+1. **The memory card unlock** needs its own decision: the DSP sources cover audio (and
+   ARAM), so it does not stretch to the card library. Interim: the cards answer as already
+   unlocked. Observe whether Melee (then Wind Waker, Pikmin, F-Zero GX) accept that, and record
+   it in COMPAT and CLEAN-ROOM. If an exit title rejects it, stop and record the
+   evidence (where it fails, what it expects). **The card library's unlock code and
+   its DSP program are not read until that is decided.**
+2. **Analog triggers:** approved, from a second gilrs handle in mango-frontend as Starfruit's
+   PadWatch reads gilrs; basket v0.6.0 untouched. The triggers come only from that handle (no
+   double counting with basket's digital bits), and hot-plug must work.
+3. **The extension:** Mango lists `.iso .gcm .ciso .zip`. In its own games folder that works.
+   For shared folders the launcher needs a disc-magic probe (C2339F3Dh at 1Ch for GameCube,
+   PS1/PS2 by their own markers) before it routes `.iso`/`.zip`: launcher work, and a **release
+   blocker for Mango**, scheduled with the launcher work.
+4. **State compression:** lz4_flex (MIT, pure Rust; it cross-compiles for iOS and Android),
+   recorded in DEPS and CLEAN-ROOM. The slot body's header names the compression, so a later
+   change stays readable. mango-core stays without dependencies: it gives the raw state, and
+   the frontend's slot glue compresses it.

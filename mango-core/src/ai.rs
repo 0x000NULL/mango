@@ -141,3 +141,5 @@ mod tests {
         assert_eq!(ai.counter(10_125 * 3), 3);
     }
 }
+
+crate::fields!(Ai { cr, vr, it, count, since, next_match });

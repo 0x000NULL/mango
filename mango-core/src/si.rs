@@ -262,3 +262,6 @@ mod tests {
         assert_ne!(si.read32(0x10) & 0xC000_0000, 0);
     }
 }
+
+crate::fields!(Pad { buttons, stick, c_stick, triggers });
+crate::fields!(Si { outbuf, inbuf, poll, comcsr, sisr, exilk, buffer, pads });

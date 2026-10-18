@@ -73,3 +73,5 @@ impl Pi {
         *slot = if off & 2 == 0 { (*slot & 0xFFFF) | (v as u32) << 16 } else { (*slot & 0xFFFF_0000) | v as u32 };
     }
 }
+
+crate::fields!(Pi { intmr, regs });

@@ -618,3 +618,10 @@ mod tests {
         assert_eq!(d.read16(0x36, 0), 0x8014);
     }
 }
+
+// The mail log is a probe's: not state.
+crate::fields!(Dsp {
+    to_dsp, to_cpu, outbox, csr, aram, ar_regs, ai_start, ai_len, ai_playing, ai_block_end, ai_block_start,
+    greeting_pending, boot_cmd, task, cmd_left, cmd_first, ax_header, ax_lists,
+});
+crate::fields!(Task { iram_mmem, iram_addr, iram_len, dram_mmem, init_vector, ucode_hash, started });

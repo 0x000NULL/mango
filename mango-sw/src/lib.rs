@@ -746,6 +746,36 @@ impl Renderer for SwRenderer {
     fn bp_written(&mut self, state: &GxState, ram: &mut [u8], reg: u8) {
         self.shadow.bp_written(state, ram, reg);
     }
+
+    fn save_state(&mut self) -> Vec<u8> {
+        mango_core::gx::rstate::RendererState {
+            width: EFB_WIDTH as u32,
+            height: EFB_HEIGHT as u32,
+            color: self.color.clone(),
+            depth: self.depth.clone(),
+            tlut: self.shadow.tlut.clone(),
+            tev_regs: self.shadow.tev_regs,
+            konst: self.shadow.konst,
+            // The XFB is in RAM.
+            xfb: Vec::new(),
+        }
+        .to_bytes()
+    }
+
+    fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
+        if data.is_empty() {
+            *self = SwRenderer::new();
+            return Ok(());
+        }
+        let s = mango_core::gx::rstate::RendererState::from_bytes(data, EFB_WIDTH as u32, EFB_HEIGHT as u32).map_err(|e| e.to_string())?;
+        if s.tlut.len() != TLUT_BYTES {
+            return Err("the TLUT is the wrong size".into());
+        }
+        self.color = s.color;
+        self.depth = s.depth;
+        self.shadow = Shadow { tlut: s.tlut, tev_regs: s.tev_regs, konst: s.konst };
+        Ok(())
+    }
 }
 
 #[cfg(test)]

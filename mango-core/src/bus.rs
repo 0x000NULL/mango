@@ -214,6 +214,64 @@ impl Bus {
         self.written.clear();
     }
 
+    /// The bus's sections of a save state (`Gamecube::save_state`): RAM, each device, the rest.
+    pub fn save_state(&mut self, w: &mut crate::state::Writer) {
+        use crate::state::Field;
+        w.section(b"RAM ", |w| w.bytes(&self.ram));
+        w.section(b"VI  ", |w| self.vi.put(w));
+        w.section(b"PI  ", |w| self.pi.put(w));
+        w.section(b"EXI ", |w| self.exi.put(w));
+        w.section(b"DSP ", |w| self.dsp.put(w));
+        w.section(b"SI  ", |w| self.si.put(w));
+        w.section(b"DI  ", |w| self.di.put(w));
+        w.section(b"GX  ", |w| self.gx.put(w));
+        w.section(b"AI  ", |w| self.ai.put(w));
+        w.section(b"BUS ", |w| {
+            self.io32_high.put(w);
+            self.locked.put(w);
+            self.io.put(w);
+            self.now.put(w);
+            self.unmodelled_io.put(w);
+            self.gx_fifo_bytes.put(w);
+        });
+    }
+
+    pub fn load_state(&mut self, r: &mut crate::state::Reader) -> Result<(), crate::state::StateError> {
+        use crate::state::{Field, StateError};
+        let ram = &mut self.ram;
+        r.section(b"RAM ", |r| {
+            if r.remaining() != ram.len() {
+                return Err(StateError::Short);
+            }
+            ram.copy_from_slice(r.take(RAM_SIZE)?);
+            Ok(())
+        })?;
+        r.section(b"VI  ", |r| self.vi.get(r))?;
+        r.section(b"PI  ", |r| self.pi.get(r))?;
+        r.section(b"EXI ", |r| self.exi.get(r))?;
+        r.section(b"DSP ", |r| self.dsp.get(r))?;
+        r.section(b"SI  ", |r| self.si.get(r))?;
+        r.section(b"DI  ", |r| self.di.get(r))?;
+        r.section(b"GX  ", |r| self.gx.get(r))?;
+        r.section(b"AI  ", |r| self.ai.get(r))?;
+        r.section(b"BUS ", |r| {
+            self.io32_high.get(r)?;
+            self.locked.get(r)?;
+            self.io.get(r)?;
+            self.now.get(r)?;
+            self.unmodelled_io.get(r)?;
+            self.gx_fifo_bytes.get(r)
+        })
+    }
+
+    /// After a state loads: no copy is pending, and every page counts as written, so nothing
+    /// the renderer memoised survives.
+    pub fn after_load(&mut self) {
+        self.gx.copies_pending.set(&[]);
+        self.sync_fast();
+        self.mark_range(0, RAM_SIZE as u32);
+    }
+
     /// After anything that can change what is pending (the command processor, a landing).
     #[inline(always)]
     fn sync_fast(&mut self) {

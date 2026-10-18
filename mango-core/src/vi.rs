@@ -236,3 +236,5 @@ mod tests {
         assert_eq!(Vi::fb_address(0x1000_0000 | (0x004E_EA80 >> 5)), 0x004E_EA80);
     }
 }
+
+crate::fields!(Vi { regs });

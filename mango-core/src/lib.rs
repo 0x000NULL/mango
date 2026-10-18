@@ -13,6 +13,7 @@ pub mod exi;
 pub mod gx;
 pub mod pi;
 pub mod si;
+pub mod state;
 pub mod tty;
 pub mod vi;
 
@@ -85,6 +86,77 @@ impl Gamecube {
             Some(f) => f,
             None => self.frame(),
         }
+    }
+
+    /// The game a state belongs to: the disc's six-byte ID, or zeros with no disc (a DOL).
+    pub fn game_id(&self) -> [u8; 6] {
+        match &self.bus.di.disc {
+            Some(d) => {
+                let h = &d.header;
+                [h.game_code[0], h.game_code[1], h.game_code[2], h.game_code[3], h.maker_code[0], h.maker_code[1]]
+            }
+            None => [0; 6],
+        }
+    }
+
+    /// The machine as a save state (`state`). Pending GPU copies land first, so RAM is whole.
+    pub fn save_state(&mut self) -> Vec<u8> {
+        use state::{Field, Writer};
+        self.bus.land_all();
+        let mut w = Writer::new();
+        w.bytes(state::MAGIC);
+        state::VERSION.put(&mut w);
+        self.game_id().put(&mut w);
+        w.section(b"CPU ", |w| self.cpu.put(w));
+        self.bus.save_state(&mut w);
+        w.section(b"MISC", |w| self.fields.put(w));
+        let renderer = self.bus.gx.renderer.save_state();
+        w.section(b"RNDR", |w| w.bytes(&renderer));
+        w.buf
+    }
+
+    /// Load a save state. One for another version or game, or that does not parse whole, is
+    /// refused and the machine left as it was.
+    pub fn load_state(&mut self, data: &[u8]) -> Result<(), state::StateError> {
+        let backup = self.save_state();
+        match self.load_unchecked(data) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.load_unchecked(&backup).expect("the machine's own state loads");
+                Err(e)
+            }
+        }
+    }
+
+    fn load_unchecked(&mut self, data: &[u8]) -> Result<(), state::StateError> {
+        use state::{Field, Reader, StateError};
+        let mut r = Reader::new(data);
+        if r.take(8).map_err(|_| StateError::NotAState)? != state::MAGIC {
+            return Err(StateError::NotAState);
+        }
+        let mut version = 0u32;
+        version.get(&mut r)?;
+        if version != state::VERSION {
+            return Err(StateError::Version(version));
+        }
+        let mut id = [0u8; 6];
+        id.get(&mut r)?;
+        if id != self.game_id() {
+            return Err(StateError::OtherGame(id));
+        }
+        r.section(b"CPU ", |r| self.cpu.get(r))?;
+        self.bus.load_state(&mut r)?;
+        r.section(b"MISC", |r| self.fields.get(r))?;
+        let renderer = &mut self.bus.gx.renderer;
+        r.section(b"RNDR", |r| {
+            let n = r.remaining();
+            renderer.load_state(r.take(n)?).map_err(|_| StateError::Section(*b"RNDR"))
+        })?;
+        if !r.done() {
+            return Err(StateError::Short);
+        }
+        self.bus.after_load();
+        Ok(())
     }
 
     /// The text our own test programs print (see `tty`).

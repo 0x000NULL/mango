@@ -1,0 +1,95 @@
+//! M4's save states (M4-DESIGN): a state taken at a field and loaded again gives the same
+//! machine, so the fields after it give the same frames and RAM, in the machine it was taken in
+//! and in a freshly booted one. A state that is not whole, or for another version, is refused
+//! with the machine untouched. Under mango-sw, our programs; the titles with MANGO_ROMS.
+
+use mango_core::Gamecube;
+use mango_core::state::StateError;
+use mango_test::{boot, frame, frame_hash, repo_root, roms_dir, run_field};
+use std::path::Path;
+
+fn ram_hash(gc: &Gamecube) -> u64 {
+    xxhash_rust::xxh3::xxh3_64(&gc.bus.ram)
+}
+
+/// Run `fields` more, giving the frame's and RAM's hashes after each.
+fn after(gc: &mut Gamecube, fields: u32) -> Vec<(u64, u64)> {
+    (0..fields)
+        .map(|_| {
+            run_field(gc, &[]).unwrap();
+            (frame_hash(&frame(gc)), ram_hash(gc))
+        })
+        .collect()
+}
+
+fn round_trip(path: &Path, at: u32, then: u32) {
+    let name = path.file_name().unwrap().to_string_lossy();
+    let mut gc = boot(path).unwrap();
+    for _ in 0..at {
+        run_field(&mut gc, &[]).unwrap();
+    }
+    let state = gc.save_state();
+    let first = after(&mut gc, then);
+    // The same machine, back to the state.
+    gc.load_state(&state).unwrap();
+    assert_eq!(after(&mut gc, then), first, "{name}: the fields after loading in the same machine");
+    // A fresh one.
+    let mut fresh = boot(path).unwrap();
+    fresh.load_state(&state).unwrap();
+    assert_eq!(after(&mut fresh, then), first, "{name}: the fields after loading in a fresh machine");
+    // Saving the loaded state again gives the same bytes.
+    let mut again = boot(path).unwrap();
+    again.load_state(&state).unwrap();
+    assert!(again.save_state() == state, "{name}: a loaded state saves as the same bytes");
+}
+
+#[test]
+fn our_programs_round_trip() {
+    let bin = repo_root().join("tests/roms/bin");
+    for name in ["hello.iso", "gxtest.iso", "gxtest2.iso", "gxtest3.iso", "gxtest4.iso", "gxtest5.iso", "gxtest6.iso", "cputest.iso"] {
+        round_trip(&bin.join(name), 20, 10);
+    }
+}
+
+#[test]
+fn bad_states_are_refused_and_change_nothing() {
+    let path = repo_root().join("tests/roms/bin/gxtest2.iso");
+    let mut gc = boot(&path).unwrap();
+    for _ in 0..10 {
+        run_field(&mut gc, &[]).unwrap();
+    }
+    let good = gc.save_state();
+    for _ in 0..5 {
+        run_field(&mut gc, &[]).unwrap();
+    }
+    let before = gc.save_state();
+    let mut other_version = good.clone();
+    other_version[8..12].copy_from_slice(&999u32.to_le_bytes());
+    let mut flipped_length = good.clone();
+    // The CPU section's length (after magic, version, game: 18 bytes, then the tag).
+    flipped_length[22] ^= 1;
+    for (what, bad, want) in [
+        ("garbage", b"not a state at all".to_vec(), Some(StateError::NotAState)),
+        ("another version", other_version, Some(StateError::Version(999))),
+        ("truncated", good[..good.len() - 100].to_vec(), None),
+        ("a section's length", flipped_length, None),
+    ] {
+        let e = gc.load_state(&bad).expect_err(what);
+        if let Some(want) = want {
+            assert_eq!(e, want, "{what}");
+        }
+        assert!(gc.save_state() == before, "{what}: the machine changed");
+    }
+}
+
+#[test]
+fn the_titles_round_trip() {
+    let Some(dir) = roms_dir() else {
+        eprintln!("MANGO_ROMS is unset: skipping the titles");
+        return;
+    };
+    let ww = "Legend of Zelda, The - The Wind Waker/Legend of Zelda, The - The Wind Waker.iso";
+    round_trip(&dir.join(ww), 1100, 100);
+    let melee = "Super Smash Bros. Melee (v1.00)/Super Smash Bros. Melee (v1.00).iso";
+    round_trip(&dir.join(melee), 600, 100);
+}

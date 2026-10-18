@@ -342,3 +342,7 @@ mod tests {
         assert_eq!(exi.read32(0x00) & csr::EXT, 0);
     }
 }
+
+crate::fields!(Channel { csr, mar, len, cr, data });
+crate::fields!(IplChip { command, pending, offset });
+crate::fields!(Exi { ch, ipl, sram, rtc_base, uart });

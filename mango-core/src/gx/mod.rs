@@ -12,6 +12,7 @@
 //! decoded vertices, EFB copies and the register state.
 
 pub mod pending;
+pub mod rstate;
 pub mod vertex;
 
 use vertex::{Cursor, Format, Vertex, load_vertex, load_vertex_traced, vertex_size};
@@ -138,6 +139,15 @@ pub trait Renderer: Send {
     /// the GP next runs: anything the renderer memoised from them, or from the page after each
     /// (a write that starts at a page's end runs into the next), is stale.
     fn ram_written(&mut self, _pages: &[u32]) {}
+    /// The renderer's part of a save state (its EFB, side state and pictures), in a layout every
+    /// renderer reads, so a state taken under one loads under another.
+    fn save_state(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+    /// Restore `save_state`'s bytes (an empty part: the renderer's own start).
+    fn load_state(&mut self, _data: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// The renderer that draws nothing.
@@ -663,3 +673,9 @@ mod tests {
         assert_eq!(gx.cp_read16(0x38) as usize, 0x1000 + s.len());
     }
 }
+
+crate::fields!(CpState { matidx_a, matidx_b, vcd_lo, vcd_hi, vat_a, vat_b, vat_c, array_base, array_stride });
+crate::fields!(GxState { bp, cp, xf, bp_mask });
+crate::fields!(Fifo { base, end, hi_wm, lo_wm, wp, rp, bp });
+// The renderer keeps its own section; the pending pages are empty in a state (copies land first).
+crate::fields!(Gx { state, cp_regs, cp_cr, cp_sr, fifo, pe_regs, pe_isr, pe_token, pending, commands, primitives, vertices, bad_opcode });
