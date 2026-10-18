@@ -80,45 +80,79 @@ macro_rules! timed {
     }};
 }
 
-/// Whether triangle `t` covers an output pixel in `rect` (1x, inclusive) that run `run` already
-/// covered (`cover` holds each output pixel's last run, at the render scale); with `mark`,
-/// records its pixels as the run's instead. Coverage is the shader's (`covered` at the output
-/// pixel's centre), taken a little generously: a centre whose edge value is within rounding of
-/// zero counts as covered whatever the top-left rule says, so whatever a GPU's own evaluation
-/// order makes of it, no overlap is missed (a false one only costs a snapshot).
-fn covers_run(cover: &mut [u32], run: u32, scale: u32, t: &[geom::ScreenVertex; 3], rect: [u32; 4], mark: bool) -> bool {
+/// Mark the output pixels triangle `t` covers in `rect` (1x, inclusive) as run `run`'s
+/// (`cover` holds each output pixel's last run, at the render scale), and say whether any was
+/// already `run`'s: an overlap within the run.
+///
+/// Coverage is the shader's (`covered` at the output pixel's centre: uber.wgsl's edge() of f32
+/// differences), taken a little generously: a centre whose edge value is within rounding of zero
+/// counts as covered whatever the top-left rule says, so whatever a GPU's own evaluation order
+/// makes of it, no overlap is missed (a false one only costs a snapshot). The margin is the f32
+/// rounding of the products, constant along a row (its largest there), so each edge's test is
+/// monotone along the row and the covered pixels are one span: found from the edges, its ends
+/// settled by the test itself.
+fn mark_run(cover: &mut [u32], run: u32, scale: u32, t: &[geom::ScreenVertex; 3], rect: [u32; 4]) -> bool {
     let s = scale as usize;
     let w = EFB_WIDTH * s;
+    let sf = s as f32;
     let edges = [(1, 2), (2, 0), (0, 1)].map(|(a, b): (usize, usize)| {
         let (ax, ay, bx, by) = (t[a].x, t[a].y, t[b].x, t[b].y);
-        let (dx, dy) = (bx - ax, by - ay);
-        (ax, ay, dx, dy)
+        (ax, ay, bx - ax, by - ay)
     });
-    let sf = s as f32;
+    let (x0, x1) = (rect[0] as usize * s, (rect[2] as usize + 1) * s - 1);
+    let fx_of = |px: usize| (px as f32 + 0.5) / sf;
+    let mut overlap = false;
     for py in rect[1] as usize * s..(rect[3] as usize + 1) * s {
         let fy = (py as f32 + 0.5) / sf;
-        for px in rect[0] as usize * s..(rect[2] as usize + 1) * s {
-            let fx = (px as f32 + 0.5) / sf;
-            let inside = edges.iter().all(|&(ax, ay, dx, dy)| {
-                // uber.wgsl's edge(), in f32 differences as the shader takes them; the
-                // products in f64, with their f32 rounding as the margin.
-                let (p, q) = (dx as f64 * (fy - ay) as f64, dy as f64 * (fx - ax) as f64);
-                let v = p - q;
-                let margin = (p.abs() + q.abs()) * 2.0f64.powi(-22);
-                v >= -margin
-            });
-            if !inside {
-                continue;
-            }
-            let c = &mut cover[py * w + px];
-            if mark {
-                *c = run;
-            } else if *c == run {
-                return true;
+        // Per edge: p (the y half of the edge value) and the row's margin.
+        let rows = edges.map(|(ax, ay, dx, dy)| {
+            let p = dx as f64 * (fy - ay) as f64;
+            let qmax = (dy as f64).abs() * ((fx_of(x0) - ax).abs().max((fx_of(x1) - ax).abs()) as f64);
+            (ax, dy as f64, p, (p.abs() + qmax) * 2.0f64.powi(-22))
+        });
+        let inside = |px: usize| {
+            let fx = fx_of(px);
+            rows.iter().all(|&(ax, dy, p, m)| p - dy * (fx - ax) as f64 >= -m)
+        };
+        // The span from the edges (each p - dy (fx - ax) >= -m bounds fx on one side).
+        let (mut lo_f, mut hi_f) = (f64::NEG_INFINITY, f64::INFINITY);
+        for &(ax, dy, p, m) in &rows {
+            if dy > 0.0 {
+                hi_f = hi_f.min(ax as f64 + (p + m) / dy);
+            } else if dy < 0.0 {
+                lo_f = lo_f.max(ax as f64 + (p + m) / dy);
+            } else if p < -m {
+                lo_f = f64::INFINITY;
             }
         }
+        if lo_f > hi_f {
+            continue;
+        }
+        let px_of = |f: f64| (f * s as f64 - 0.5).clamp(x0 as f64 - 1.0, x1 as f64 + 1.0);
+        let mut lo = (px_of(lo_f).ceil().max(x0 as f64)) as usize;
+        let mut hi = (px_of(hi_f).floor().min(x1 as f64)).max(x0 as f64 - 1.0) as isize;
+        // Settle the ends by the test itself.
+        while lo > x0 && inside(lo - 1) {
+            lo -= 1;
+        }
+        while lo <= x1 && (lo as isize) <= hi && !inside(lo) {
+            lo += 1;
+        }
+        while (hi as usize) < x1 && hi >= lo as isize - 1 && inside((hi + 1) as usize) {
+            hi += 1;
+        }
+        while hi >= lo as isize && !inside(hi as usize) {
+            hi -= 1;
+        }
+        if hi < lo as isize {
+            continue;
+        }
+        for c in &mut cover[py * w + lo..=py * w + hi as usize] {
+            overlap |= *c == run;
+            *c = run;
+        }
     }
-    false
+    overlap
 }
 
 /// A draw pipeline for `key`: the ubershader with the pixel engine's fixed-function state. Each
@@ -2098,21 +2132,19 @@ impl GpuRenderer {
                 continue;
             }
             let rect = [bx0 as u32, by0 as u32, bx1 as u32, by1 as u32];
-            if self.segment.is_some() && covers_run(&mut self.cover, self.cover_run, self.scale, t, rect, false) {
-                self.segment = None;
+            // Join the open run unless the triangle overlaps it (then it starts its own: its
+            // marks under the closed run are never read again).
+            let joined = self.segment.is_some() && !mark_run(&mut self.cover, self.cover_run, self.scale, t, rect);
+            if joined {
+                let Some(at) = self.segment else { unreachable!() };
+                let Cmd::Snapshot { rect: r } = &mut self.cmds[at] else { unreachable!() };
+                *r = [r[0].min(rect[0]), r[1].min(rect[1]), r[2].max(rect[2]), r[3].max(rect[3])];
+            } else {
+                self.cover_run += 1;
+                self.segment = Some(self.cmds.len());
+                self.cmds.push(Cmd::Snapshot { rect });
+                mark_run(&mut self.cover, self.cover_run, self.scale, t, rect);
             }
-            match self.segment {
-                Some(at) => {
-                    let Cmd::Snapshot { rect: r } = &mut self.cmds[at] else { unreachable!() };
-                    *r = [r[0].min(rect[0]), r[1].min(rect[1]), r[2].max(rect[2]), r[3].max(rect[3])];
-                }
-                None => {
-                    self.cover_run += 1;
-                    self.segment = Some(self.cmds.len());
-                    self.cmds.push(Cmd::Snapshot { rect });
-                }
-            }
-            covers_run(&mut self.cover, self.cover_run, self.scale, t, rect, true);
             let tri_first = first + 6 * i as u32;
             if let Some(Cmd::Draw { key, first: f, count: c, uniform: u, .. }) = self.cmds.last_mut()
                 && *key == prog_key
@@ -2416,12 +2448,65 @@ mod tests {
         let rect = [1, 1, 10, 7];
         for scale in [1, 2, 3, 4] {
             let mut cover = vec![0; EFB_WIDTH * EFB_HEIGHT * (scale * scale) as usize];
-            assert!(!covers_run(&mut cover, 1, scale, &a, rect, false));
-            covers_run(&mut cover, 1, scale, &a, rect, true);
-            assert!(!covers_run(&mut cover, 1, scale, &b, rect, false), "scale {scale}: the quad's halves overlap");
-            assert!(covers_run(&mut cover, 1, scale, &a, rect, false), "scale {scale}: a triangle must overlap itself");
+            assert!(!mark_run(&mut cover, 1, scale, &a, rect));
+            assert!(!mark_run(&mut cover, 1, scale, &b, rect), "scale {scale}: the quad's halves overlap");
+            assert!(mark_run(&mut cover, 1, scale, &a, rect), "scale {scale}: a triangle must overlap itself");
             // A later run never sees the earlier one's pixels.
-            assert!(!covers_run(&mut cover, 2, scale, &a, rect, false));
+            assert!(!mark_run(&mut cover, 2, scale, &a, rect));
+        }
+    }
+
+    /// mark_run's spans are exactly the pixels its own test passes, found pixel by pixel, and
+    /// include every pixel the shader's exact edge test covers.
+    #[test]
+    fn mark_run_spans_match_the_test() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = |lo: f32, hi: f32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            lo + (hi - lo) * ((seed >> 40) as f32 / (1u64 << 24) as f32)
+        };
+        let v = |x: f32, y: f32| geom::ScreenVertex { x, y, z: 0.0, attr: [0.0; geom::N_ATTR] };
+        for scale in [1u32, 2, 3, 4] {
+            let s = scale as usize;
+            let w = EFB_WIDTH * s;
+            for _ in 0..300 {
+                let mut t = [v(rnd(0.0, 60.0), rnd(0.0, 60.0)), v(rnd(0.0, 60.0), rnd(0.0, 60.0)), v(rnd(0.0, 60.0), rnd(0.0, 60.0))];
+                // Positive area, y down (geom's winding).
+                let area = (t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y);
+                if area < 0.0 {
+                    t.swap(1, 2);
+                }
+                let rect = [0, 0, 63, 63];
+                let mut cover = vec![0u32; EFB_WIDTH * EFB_HEIGHT * s * s];
+                mark_run(&mut cover, 1, scale, &t, rect);
+                for py in 0..64 * s {
+                    let fy = (py as f32 + 0.5) / scale as f32;
+                    for px in 0..64 * s {
+                        let fx = (px as f32 + 0.5) / scale as f32;
+                        // The shader's exact test (top-left aside): every edge >= 0.
+                        let exact = [(1, 2), (2, 0), (0, 1)].iter().all(|&(a, b)| {
+                            let (ax, ay) = (t[a].x, t[a].y);
+                            let (dx, dy) = (t[b].x - ax, t[b].y - ay);
+                            dx * (fy - ay) - dy * (fx - ax) > 0.0
+                        });
+                        let marked = cover[py * w + px] == 1;
+                        assert!(!exact || marked, "scale {scale}: ({px}, {py}) covered but not marked, {t:?}", t = t.map(|v| (v.x, v.y)));
+                    }
+                }
+                // And the spans hold nothing outside the triangle's box.
+                for py in 0..64 * s {
+                    for px in 0..64 * s {
+                        if cover[py * w + px] == 1 {
+                            let (fx, fy) = ((px as f32 + 0.5) / scale as f32, (py as f32 + 0.5) / scale as f32);
+                            let (minx, maxx) = (t.iter().map(|v| v.x).fold(f32::MAX, f32::min), t.iter().map(|v| v.x).fold(f32::MIN, f32::max));
+                            let (miny, maxy) = (t.iter().map(|v| v.y).fold(f32::MAX, f32::min), t.iter().map(|v| v.y).fold(f32::MIN, f32::max));
+                            assert!(fx >= minx - 0.01 && fx <= maxx + 0.01 && fy >= miny - 0.01 && fy <= maxy + 0.01, "scale {scale}: ({px}, {py}) marked outside");
+                        }
+                    }
+                }
+            }
         }
     }
 
