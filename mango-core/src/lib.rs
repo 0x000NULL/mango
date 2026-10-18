@@ -23,6 +23,26 @@ use bus::Bus;
 use cpu::{Cpu, Halt};
 use disc::Disc;
 
+/// The CPU engine (M6, docs/M6-DESIGN.md). Every engine runs the same machine: the same
+/// instructions, interrupts, cycles and RAM, so states and goldens do not depend on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    /// `Cpu::step` for every instruction: the reference.
+    Interp,
+    /// `Cpu::run_fast`: polling only where something can happen, idle loops skipped.
+    Fast,
+}
+
+impl Engine {
+    /// `MANGO_ENGINE=interp|fast` (the reference when unset).
+    pub fn from_env() -> Engine {
+        match std::env::var("MANGO_ENGINE").as_deref() {
+            Ok("fast") => Engine::Fast,
+            _ => Engine::Interp,
+        }
+    }
+}
+
 /// The console.
 pub struct Gamecube {
     pub cpu: Cpu,
@@ -30,6 +50,7 @@ pub struct Gamecube {
     pub boot: BootInfo,
     /// Fields run since boot.
     pub fields: u64,
+    pub engine: Engine,
 }
 
 impl Gamecube {
@@ -40,7 +61,7 @@ impl Gamecube {
         let boot = boot::boot_disc(&mut cpu, &mut bus, &mut disc)?;
         // The disc stays in the drive, for the game's own reads.
         bus.di.disc = Some(disc);
-        Ok(Gamecube { cpu, bus, boot, fields: 0 })
+        Ok(Gamecube::new(cpu, bus, boot))
     }
 
     /// Power on and start a bare DOL (homebrew), with no disc in the drive.
@@ -48,7 +69,12 @@ impl Gamecube {
         let mut cpu = Cpu::new();
         let mut bus = Bus::new();
         let boot = boot::boot_dol(&mut cpu, &mut bus, dol)?;
-        Ok(Gamecube { cpu, bus, boot, fields: 0 })
+        Ok(Gamecube::new(cpu, bus, boot))
+    }
+
+    fn new(mut cpu: Cpu, bus: Bus, boot: BootInfo) -> Self {
+        cpu.fast.idle_log = std::env::var("MANGO_IDLE_LOG").is_ok_and(|v| v == "1");
+        Gamecube { cpu, bus, boot, fields: 0, engine: Engine::from_env() }
     }
 
     /// Run to the start of the next video field (the VI's frame line 0 or the second field's first
@@ -57,7 +83,10 @@ impl Gamecube {
         loop {
             let cpl = self.bus.vi.cycles_per_line();
             let next = (self.cpu.cycles / cpl + 1) * cpl;
-            self.cpu.run(&mut self.bus, next)?;
+            match self.engine {
+                Engine::Interp => self.cpu.run(&mut self.bus, next)?,
+                Engine::Fast => self.cpu.run_fast(&mut self.bus, next)?,
+            }
             let line = self.bus.vi.frame_line(next);
             self.bus.vi.start_line(line);
             if line == 0 || line == self.bus.vi.field_lines(false) {
@@ -158,6 +187,7 @@ impl Gamecube {
             return Err(StateError::Short);
         }
         self.bus.after_load();
+        self.cpu.fast.clear();
         Ok(())
     }
 

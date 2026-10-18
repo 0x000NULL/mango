@@ -143,6 +143,11 @@ impl Dsp {
         }
     }
 
+    /// The cycle `tick` next acts at (`Bus::next_event`): the audio DMA block's end.
+    pub fn next_event(&self) -> u64 {
+        if self.ai_playing && self.ai_len != 0 { self.ai_block_end } else { u64::MAX }
+    }
+
     /// Advance the audio DMA to `now`.
     pub fn tick(&mut self, now: u64) {
         if self.ai_playing && self.ai_len != 0 && now >= self.ai_block_end {

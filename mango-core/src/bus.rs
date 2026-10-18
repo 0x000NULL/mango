@@ -60,6 +60,10 @@ pub struct Bus {
     /// The CPU's cycle count at the current access (for registers that read the beam position).
     pub now: u64,
     pub unmodelled_io: u64,
+    /// Set by every access that is not RAM (hardware registers, the gather pipe): such an access
+    /// can change a device's deadlines or the interrupt line, so the CPU's fast run loop polls
+    /// again after it (`Cpu::run_fast`). Never read by `Cpu::step`; not state.
+    pub events_dirty: bool,
     /// Accesses to unmodelled registers by physical address (reads, writes), for probes.
     pub unmodelled_log: std::collections::BTreeMap<u32, (u64, u64)>,
     /// Bytes written to the GX FIFO through the gather pipe.
@@ -110,6 +114,7 @@ impl Bus {
             io: vec![0; IO_SIZE as usize],
             now: 0,
             unmodelled_io: 0,
+            events_dirty: false,
             unmodelled_log: Default::default(),
             gx_fifo_bytes: 0,
             io_trace: None,
@@ -323,6 +328,19 @@ impl Bus {
             self.gx.end_field(&mut self.ram);
             self.sync_fast();
         }
+    }
+
+    /// The first cycle at which `tick` can do anything: the earliest device deadline. Every
+    /// device that keeps time on its own is here; the rest change only when the CPU accesses
+    /// them (which sets `events_dirty`), and the VI's display interrupts and SI's vblank come at
+    /// the line and field boundaries `Gamecube::run_frame` stops at.
+    pub fn next_event(&self) -> u64 {
+        self.dsp.next_event().min(self.di.next_event()).min(self.ai.next_event())
+    }
+
+    /// Whether a GPU copy is pending (an access to RAM may then land it, changing RAM).
+    pub fn copies_pending(&self) -> bool {
+        self.ram_fast == 0
     }
 
     /// Advance the devices that keep time on their own to `now` (the CPU calls it each step).
@@ -580,6 +598,7 @@ impl Bus {
     /// The write-gather pipe (YAGCD 5.4.1.1): bytes go to RAM at the PI FIFO's write pointer, which
     /// wraps from the end (exclusive) to the base; the CP follows when linked.
     fn gather(&mut self, bytes: &[u8]) {
+        self.events_dirty = true;
         self.gx_fifo_bytes += bytes.len() as u64;
         let (base, end, mut wp) = self.pi.fifo();
         let limit = crate::gx::fifo_limit(end);
@@ -610,6 +629,7 @@ impl Bus {
     }
 
     fn io32_read(&mut self, pa: u32) -> Option<u32> {
+        self.events_dirty = true;
         if (EXI_BASE..EXI_BASE + EXI_SIZE).contains(&pa) {
             return Some(self.exi.read32(pa - EXI_BASE));
         }
@@ -640,6 +660,7 @@ impl Bus {
     }
 
     fn io32_write(&mut self, pa: u32, v: u32) -> bool {
+        self.events_dirty = true;
         if (EXI_BASE..EXI_BASE + EXI_SIZE).contains(&pa) {
             let seconds = self.seconds();
             if let Some((a, n)) = self.exi.dma_range(pa - EXI_BASE, v) {
@@ -669,6 +690,7 @@ impl Bus {
     // ---- hardware registers -----------------------------------------------------------------------
 
     fn io_read16(&mut self, off: u32) -> u16 {
+        self.events_dirty = true;
         let pa = IO_BASE + off;
         if (VI_BASE..VI_BASE + 0x100).contains(&pa) {
             return self.vi.read16(pa - VI_BASE, self.now);
@@ -695,6 +717,7 @@ impl Bus {
     }
 
     fn io_write16(&mut self, off: u32, v: u16) {
+        self.events_dirty = true;
         let pa = IO_BASE + off;
         if (VI_BASE..VI_BASE + 0x100).contains(&pa) {
             return self.vi.write16(pa - VI_BASE, v);

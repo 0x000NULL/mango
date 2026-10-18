@@ -127,6 +127,11 @@ impl Di {
 
     /// Whether the running command's time has come (the one check a step makes).
     #[inline(always)]
+    /// The cycle the running command completes at (`Bus::next_event`).
+    pub fn next_event(&self) -> u64 {
+        self.pending.unwrap_or(u64::MAX)
+    }
+
     pub fn due(&self, now: u64) -> bool {
         matches!(self.pending, Some(at) if now >= at)
     }

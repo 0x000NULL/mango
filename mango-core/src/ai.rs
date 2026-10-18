@@ -70,6 +70,11 @@ impl Ai {
         };
     }
 
+    /// The cycle `tick` next acts at (`Bus::next_event`).
+    pub fn next_event(&self) -> u64 {
+        self.next_match
+    }
+
     /// Raise AIINT once the counter reaches AIIT.
     pub fn tick(&mut self, now: u64) {
         if now >= self.next_match {

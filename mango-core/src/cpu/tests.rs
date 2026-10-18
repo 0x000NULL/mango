@@ -597,3 +597,63 @@ fn reservations() {
     let c2 = run(&[x_form(5, 0, 3, 150, true)], |c| c.gpr[3] = 0x8030_0000);
     assert_eq!(c2.cr_field(0) & 2, 0);
 }
+
+/// M6's idle fast path (fast.rs): a loop spinning on a RAM flag, released by a decrementer
+/// handler that sets it. `run_fast` skips the spin and still takes the interrupt on the same
+/// cycle and instruction as `run`, leaving the same machine.
+#[test]
+fn run_fast_skips_an_idle_loop_exactly() {
+    let program = [
+        mtspr(22, 3),                                 // mtdec r3
+        d_form(32, 0, 4, 0),                          // head: lwz r0,0(r4)
+        d_form(10, 0, 0, 0),                          // cmplwi r0,0
+        (16 << 26) | (12 << 21) | (2 << 16) | 0xFFF8, // beq head
+        addi(5, 5, 1),                                // released
+        18 << 26,                                     // b .
+    ];
+    let handler = [addi(6, 0, 1), d_form(36, 6, 7, 0), (19 << 26) | (50 << 1)]; // li r6,1; stw r6,0(r7); rfi
+    let runs = [false, true].map(|fast| {
+        let mut m = machine(&program);
+        for (i, w) in handler.iter().enumerate() {
+            m.bus.ram_write32(0x900 + 4 * i as u32, *w);
+        }
+        m.cpu.msr |= msr::EE;
+        m.cpu.gpr[3] = 1000;
+        m.cpu.gpr[4] = 0x8020_0000;
+        m.cpu.gpr[7] = 0x0020_0000;
+        m.cpu.exception_log = Some(Vec::new());
+        m.cpu.fast.check = true;
+        if fast {
+            m.cpu.run_fast(&mut m.bus, 30_000).unwrap();
+        } else {
+            m.cpu.run(&mut m.bus, 30_000).unwrap();
+        }
+        m.cpu
+    });
+    let [a, b] = &runs;
+    let key = |c: &Cpu| (c.pc, c.cycles, c.gpr, c.cr, c.msr, c.srr0, c.srr1, c.decrementer(), c.exception_log.clone());
+    assert_eq!(key(a), key(b));
+    assert_eq!(a.gpr[5], 1, "the loop ended");
+    assert_eq!(b.fast.idle_seen, vec![ORG + 4]);
+    assert!(b.fast.skipped > 10_000, "skipped {}", b.fast.skipped);
+}
+
+/// A loop that chases a pointer (its load's base is what it loads) is not idle-shaped: each
+/// iteration differs, so it is never skipped.
+#[test]
+fn run_fast_does_not_skip_a_loop_that_changes() {
+    let program = [
+        d_form(32, 4, 4, 0),                         // head: lwz r4,0(r4)
+        d_form(11, 0, 4, 0),                         // cmpwi r4,0
+        (16 << 26) | (4 << 21) | (2 << 16) | 0xFFF8, // bne head
+        18 << 26,
+    ];
+    let mut m = machine(&program);
+    // A ring of two words pointing at each other: it never ends.
+    m.bus.ram_write32(0x0020_0000, 0x8020_0004);
+    m.bus.ram_write32(0x0020_0004, 0x8020_0000);
+    m.cpu.gpr[4] = 0x8020_0000;
+    m.cpu.run_fast(&mut m.bus, 5_000).unwrap();
+    assert!(m.cpu.fast.idle_seen.is_empty());
+    assert_eq!(m.cpu.cycles, 5_000);
+}

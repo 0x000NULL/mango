@@ -5,6 +5,7 @@
 //! time base and the decrementer (`interp`); the FPU with the paired singles and quantized loads and
 //! stores (`fpu` on `softfloat`), BAT and page-table translation.
 
+mod fast;
 mod fp;
 mod fpu;
 #[cfg(test)]
@@ -14,6 +15,7 @@ pub mod softfloat;
 #[cfg(test)]
 mod tests;
 
+pub use fast::Fast;
 pub use fp::{double_to_single, single_to_double};
 pub use fpu::fpscr;
 pub use interp::{HID0_DCE, HID0_ICE};
@@ -138,6 +140,11 @@ pub struct Cpu {
     dec_event: u64,
     /// The interrupt line from the PI (external interrupt), sampled before every instruction.
     pub external_pending: bool,
+    /// The fast run loop's caches (`run_fast`; not state).
+    pub fast: Fast,
+    /// When set, every exception taken as (cycle, vector, SRR0): the engines' equality test
+    /// compares them (not state).
+    pub exception_log: Option<Vec<(u64, u32, u32)>>,
 }
 
 /// The time base and decrementer tick at a quarter of the 162 MHz bus clock (Gekko manual 2.1.2.4:
@@ -236,6 +243,8 @@ impl Cpu {
             exception_counts: [0; 32],
             dec_event: u64::MAX,
             external_pending: false,
+            fast: Fast::default(),
+            exception_log: None,
         }
     }
 
@@ -333,6 +342,9 @@ impl Cpu {
     /// `srr1_bits` (the exception-specific bits 1-4 and 10-15).
     pub fn exception(&mut self, vec: u32, srr0: u32, srr1_bits: u32) {
         self.exception_counts[(vec >> 8) as usize & 0x1F] += 1;
+        if let Some(log) = &mut self.exception_log {
+            log.push((self.cycles, vec, srr0));
+        }
         self.srr0 = srr0;
         self.srr1 = (self.msr & SRR1_MSR_MASK) | srr1_bits;
         let le = if self.msr & msr::ILE != 0 { msr::LE } else { 0 };

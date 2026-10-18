@@ -268,7 +268,33 @@ Each step: rebase on origin/main, gates green (`cargo test --workspace` on the b
 the development PC under the lock, one at a time), commit, report with the commit and CI
 run, fast-forward main only after acceptance.
 
-## Open questions
+## Decisions (2026-10-18: the design is approved)
+
+1. The GX/CP cost is an M9-prep item after M4 exits (decode and the
+   renderer's CPU side on their own thread with a deterministic hand-off at the FIFO, or made
+   cheaper). M6 keeps reporting GX cost in its speed tables and does not design it.
+2. mango-jit alone moves to rust-version 1.96, with a CI job that builds it at 1.96. The rest of
+   the workspace stays at 1.89.
+3. Only cranelift-codegen, -frontend and -native; no cranelift-jit or -module. Recorded in
+   CLEAN-ROOM before use. The W^X, MAP_JIT and memfd paths come with tests where the host allows.
+4. The idle skip is detected by shape, with no COMPAT entry per title, on two conditions: an
+   equality test (the same program stepped and skipped gives identical states, DEC/TB and
+   interrupt timing included) on our programs and both titles, and a log line for each idle loop
+   detected (`MANGO_IDLE_LOG=1`).
+5. `Bus::next_event` must cover every deadline that can raise an interrupt or change what a spin
+   loop reads, with an assertion, on in the equality test, that no event fires inside a skipped
+   span. Audited for steps 1-2: the only state that changes with time alone is the
+   decrementer (the CPU's own horizon term), `Bus::tick`'s three devices (DSP audio block end,
+   DI completion, AI sample match: all in `next_event`), and the VI's display interrupts and SI's
+   vblank, which come at the line and field boundaries `run_frame` stops at. EXI (cards, RTC),
+   SI transfers, PE/CP and ARAM DMA complete inside the register access that starts them, and the
+   VI's beam registers are computed from `Bus::now` when read; any such access ends the unpolled
+   run. The assertion (`Fast::check`) runs the real `Bus::tick` before every unpolled
+   instruction and panics if the decrementer or a deadline has passed, a tick acted, or any
+   interrupt source changed. M5 adds any future DSP deadline to `Dsp::next_event` in
+   the same commit.
+
+## Open questions (answered above)
 
 1. The GX side (~8 ms a field with no renderer, ~23 ms with mango-gpu) is over M9's budget by
    itself. Who owns moving it off the emulation thread (or making it cheaper), and when?
