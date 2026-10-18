@@ -14,6 +14,7 @@ pinned only after a contact sheet is reviewed.
 | gxtest | gxtest.iso, gxtest.dol | PASS: drives the GP from YAGCD's registers (the FIFO through the gather pipe, CP/XF/BP state) and draws six cells: a Gouraud triangle, an RGB565 checker modulated by vertex color, three quads through the z test, alpha blending over ink, the alpha compare over a C8 texture through a TLUT, a CMPR texture and a konst color, then lines and points; one display copy to the XFB | `mango-test/tests/gxtest.rs` (M2): one pixel per feature, and the golden `bcb3f13e590fba3f` after 30 fields (approved 2026-10-16) |
 | gxtest2 | gxtest2.iso, gxtest2.dol | PASS: a lit dome (register material and ambient, one clamped diffuse light), RGBA8 and I4 textures, IA8 blended over RGB5A3, an EFB-to-RGB565-texture copy with the 2:1 box filter drawn back with linear filtering, linear fog over six depths, a checker warped by an indirect IA8 map | `mango-test/tests/gxtest2.rs` (M2): hand-derived pixels, and the golden `dc9b75207061b34c` after 30 fields (approved 2026-10-17) |
 | gxtest3 | gxtest3.iso, gxtest3.dol | PASS: logic ops (XOR, OR, AND, NOT d; clear, copy, no-op), a source-alpha blend into RGBA6 and RGB565 (quantized after it), constant alpha (PE_CMODE1) under a source-alpha blend shown through a destination-alpha blend, early z writing z under a failing alpha compare, the subtract blend | `mango-test/tests/gxtest3.rs` (M3): hand-derived pixels, and the golden `f600839b196f2b92` after 30 fields (approved 2026-10-17); in the GPU gate |
+| gxtest4 | gxtest4.iso, gxtest4.dol | PASS: EFB-to-texture copies the CPU sees: one read straight back (its checksum printed), one overwritten in part by the CPU before it is drawn, two RGBA8 copies that overlap (the newer wins) | `mango-test/tests/gxtest4.rs` (M3): hand-checked pixels, and the golden `2e1c2c9ffa57961e` after 30 fields (approved 2026-10-17); in the GPU gate, and with mango-gpu alone its text and RAM must be mango-sw's |
 
 The hello picture (paper, seven visible bars, since bar 1 is paper on paper; an ink rule; a seed-red
 square walking across) is pinned: `084b6ac0f305d218` after 30 fields (`tests/boot.rs`, approved
@@ -69,7 +70,7 @@ MANGO_ROMS); `mango-test --psnr-against-sw` measures one run.
 | gxtest3, 30 fields | identical | owed |
 | Wind Waker title, 1200 fields | 82.78 dB, worst tile 67.69 dB (88.48 before the shader change below; 49.67 / 43.25 before the programmable path) | owed |
 | Melee title, 1900 fields | 79.76 dB, worst tile 68.38 dB (88.53 / 70.45 before the shader change below) | owed |
-| gxtest4, 30 fields (mango-gpu alone) | see `gpu_alone_cpu_sees_mango_sws_copies` | owed |
+| gxtest4, 30 fields | in the tee gate (golden 2e1c2c9ffa57961e); mango-gpu alone 78.79 dB, worst tile 60.17 dB, RAM and text byte-identical | owed |
 
 **The numbers move with the shader's text.** Adding the scaled-copy sampler to uber.wgsl moved
 Melee from 88.53 to 79.76 dB, though the code it adds never runs there: Melee makes no texture
@@ -109,9 +110,9 @@ the renderer's own reads, all through mango-core's pending-page map.
   pending path.
 
 Render scale 2x-4x (upscale contact sheets for Wind Waker and Melee approved
-2026-10-17, at 03784ad). **Known upscale limit (until GPU-resident copies, now landed; the new sheet is owed):** EFB-to-texture copies were 1x at scale > 1,
-which softens bloom and other copy-sourced effects (Wind Waker's composite, gxtest2's copied
-dome). This goes away when GPU-resident scaled copies land. Texture-sourced detail (glyphs, art)
+2026-10-17, at 03784ad). EFB-to-texture copies are made at the render scale (GPU-resident
+copies), so copy-sourced effects such as Wind Waker's composite are as sharp as the rest; the 3x
+sheet against the old 1x copies was approved on 2026-10-17. Texture-sourced detail (glyphs, art)
 stays at the texture's own resolution, as it should.
 
 **The fallback** (`tests/gpu.rs`, forced): with no hardware adapter the frontend draws with

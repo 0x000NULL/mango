@@ -49,6 +49,7 @@ fn our_programs_meet_the_threshold() {
     // The pixel engine's corners (the programmable path). Before the constant-alpha ordering fix
     // in 23f0713 this measured 31.99 / 22.22 dB, so that regression fails here.
     check(&bin.join("gxtest3.iso"), 30, &[], "f600839b196f2b92", OURS);
+    check(&bin.join("gxtest4.iso"), 30, &[], "2e1c2c9ffa57961e", OURS);
 }
 
 /// mango-gpu alone, as the frontend runs it: its own EFB-to-texture copies into RAM, and frames
