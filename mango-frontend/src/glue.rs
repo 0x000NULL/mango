@@ -20,8 +20,8 @@
 //! tag naming the compression ([`BODY_LZ4`], or [`BODY_RAW`] for none), so a later change of
 //! compression still reads the slots written before it.
 //!
-//! Sound: the DSP arrives at M5. Until then a field's sound is silence exactly as long as the
-//! emulated time it covered, so the audio-clocked pacing already runs.
+//! Sound: the core's own output (`Gamecube::drain_audio`), 48 kHz stereo, as long as the emulated
+//! time it covered, so the audio-clocked pacing follows the machine.
 
 use crate::input::{Controllers, PORTS, PadIn};
 use crate::library::{Art, Platform, RomInfo};
@@ -56,9 +56,6 @@ pub const SYSTEM_GC: &str = "gc";
 pub const BODY_LZ4: [u8; 4] = *b"LZ4B";
 /// A slot body's first four bytes: the core's state as it is.
 pub const BODY_RAW: [u8; 4] = *b"RAW ";
-
-/// Gekko cycles a second (486 MHz): the emulated time a field covered, for its sound.
-pub const CPU_HZ: u64 = 486_000_000;
 
 /// The core's state as a slot body: [`BODY_LZ4`], then the compressed bytes.
 pub fn pack_state(raw: &[u8]) -> Vec<u8> {
@@ -144,10 +141,9 @@ pub struct Console {
     frame: Vec<u32>,
     frame_w: usize,
     frame_h: usize,
-    /// Silence for the time emulated so far, ready for `drain_audio`, and the output frames made
-    /// since the machine (re)started with the CPU's cycle count then.
+    /// The core's sound, ready for `drain_audio`, and the CPU's cycle count when the machine
+    /// (re)started.
     audio: Vec<[i16; 2]>,
-    sound_frames: u64,
     sound_from: u64,
 }
 
@@ -168,7 +164,6 @@ impl Console {
             frame_w: 0,
             frame_h: 0,
             audio: Vec::new(),
-            sound_frames: 0,
         };
         c.apply_ports();
         c.refresh_frame();
@@ -338,19 +333,15 @@ impl Console {
         out.append(&mut self.audio);
     }
 
-    /// The silence owed for the emulated time since the machine started.
+    /// The core's sound for the field just run (its rate is `config::AUDIO_RATE`).
     fn make_sound(&mut self) {
-        let cycles = self.gc.cpu.cycles.saturating_sub(self.sound_from);
-        let due = (cycles as u128 * crate::config::AUDIO_RATE as u128 / CPU_HZ as u128) as u64;
-        let n = due.saturating_sub(self.sound_frames);
-        self.audio.extend(std::iter::repeat_n([0i16; 2], n as usize));
-        self.sound_frames = due;
+        const _: () = assert!(crate::config::AUDIO_RATE == mango_core::audio::RATE);
+        self.gc.drain_audio(&mut self.audio);
     }
 
-    /// The sound starts over with the machine (a reset, a state load).
+    /// The sound starts over with the machine (a reset, a state load; the core restarts its own).
     fn restart_sound(&mut self) {
         self.audio.clear();
-        self.sound_frames = 0;
         self.sound_from = self.gc.cpu.cycles;
     }
 
@@ -805,9 +796,8 @@ pub mod tests {
             c.run_frame();
             c.drain_audio(&mut out);
         }
-        let want = (c.gc.cpu.cycles - c.sound_from) as f64 * crate::config::AUDIO_RATE as f64 / CPU_HZ as f64;
+        let want = (c.gc.cpu.cycles - c.sound_from) as f64 / mango_core::audio::CYCLES_PER_FRAME as f64;
         assert!((out.len() as f64 - want).abs() <= 1.0, "{} vs {want}", out.len());
-        assert!(out.iter().all(|s| *s == [0, 0]), "silence until M5");
         assert!((out.len() as f64 / 48_000.0 - 1.0).abs() < 0.02, "a second for 60 fields: {}", out.len());
     }
 

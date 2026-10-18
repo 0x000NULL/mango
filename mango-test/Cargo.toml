@@ -45,3 +45,8 @@ path = "perf/startup.rs"
 [[example]]
 name = "gpudiff"
 path = "perf/gpudiff.rs"
+
+[[example]]
+name = "audioprobe"
+path = "perf/audioprobe.rs"
+

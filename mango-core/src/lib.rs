@@ -99,6 +99,13 @@ impl Gamecube {
         }
     }
 
+    /// The sound made since the last call, 48 kHz stereo frames (`audio::RATE`), appended to
+    /// `out`: as long as the emulated time since then.
+    pub fn drain_audio(&mut self, out: &mut Vec<[i16; 2]>) {
+        self.bus.audio_pump();
+        out.append(&mut self.bus.audio.frames);
+    }
+
     /// The picture on screen as RGBA: (width, height, pixels), scanned out of RAM.
     pub fn frame(&self) -> (u32, u32, Vec<u8>) {
         self.bus.vi.scan_out(&self.bus.ram)

@@ -51,6 +51,8 @@ pub struct Bus {
     pub di: Di,
     pub gx: Gx,
     pub ai: Ai,
+    /// The sound output (not state: a load starts it over).
+    pub audio: crate::audio::Sink,
     /// The high half of a 16-bit write pair to a 32-bit register (EXI, SI), held for its low half.
     io32_high: Option<(u32, u16)>,
     /// The locked cache's 16 KB.
@@ -109,6 +111,7 @@ impl Bus {
             di: Di::new(None),
             gx: Gx::new(),
             ai: Ai::new(),
+            audio: Default::default(),
             io32_high: None,
             locked: vec![0; LOCKED_SIZE as usize],
             io: vec![0; IO_SIZE as usize],
@@ -272,6 +275,7 @@ impl Bus {
     /// After a state loads: no copy is pending, and every page counts as written, so nothing
     /// the renderer memoised survives.
     pub fn after_load(&mut self) {
+        self.audio.restart(self.now);
         self.gx.copies_pending.set(&[]);
         self.sync_fast();
         self.mark_range(0, RAM_SIZE as u32);
@@ -328,6 +332,17 @@ impl Bus {
             self.gx.end_field(&mut self.ram);
             self.sync_fast();
         }
+        self.audio_pump();
+    }
+
+    /// Play the audio DMA up to now into `audio` (landing GPU copies over the block first).
+    #[cold]
+    #[inline(never)]
+    pub fn audio_pump(&mut self) {
+        let (a, n) = self.dsp.audio_range();
+        self.before_ram(a, n);
+        let rate32 = self.ai.dsp_32k();
+        self.dsp.pump(self.now, &self.ram, &mut self.audio, rate32);
     }
 
     /// The first cycle at which `tick` can do anything: the earliest device deadline. Every
@@ -345,7 +360,9 @@ impl Bus {
 
     /// Advance the devices that keep time on their own to `now` (the CPU calls it each step).
     pub fn tick(&mut self) {
-        self.dsp.tick(self.now);
+        if self.dsp.audio_due(self.now) {
+            self.audio_pump();
+        }
         if self.di.due(self.now) {
             self.di_complete();
         }
@@ -681,6 +698,9 @@ impl Bus {
         }
         if (AI_BASE..AI_BASE + AI_SIZE).contains(&pa) {
             let now = self.now;
+            if pa == AI_BASE {
+                self.audio_pump();
+            }
             self.ai.write32(pa - AI_BASE, v, now);
             return true;
         }
@@ -727,11 +747,17 @@ impl Bus {
         }
         if (DSP_BASE..DSP_BASE + DSP_SIZE).contains(&pa) {
             let now = self.now;
+            // What has played so far is read before a mail (the HLE may write RAM) or a change
+            // to the audio DMA.
+            if matches!(pa - DSP_BASE, 0x02 | 0x30 | 0x32 | 0x36) {
+                self.audio_pump();
+            }
             if let Some((a, n)) = self.dsp.dma_range(pa - DSP_BASE, v) {
                 self.before_ram(a, n);
                 self.mark_range(a, n);
             }
-            return self.dsp.write16(pa - DSP_BASE, v, &mut self.ram, now);
+            let rate32 = self.ai.dsp_32k();
+            return self.dsp.write16(pa - DSP_BASE, v, &mut self.ram, now, rate32);
         }
         if (CP_BASE..CP_BASE + CP_SIZE).contains(&pa) {
             self.tell_written();

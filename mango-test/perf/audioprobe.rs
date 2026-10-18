@@ -1,0 +1,78 @@
+//! What a title asks of the audio hardware (M5-DESIGN step 1): `audioprobe <image> <fields>
+//! [presses...]` runs the image and prints, by field, each DSP task booted (its microcode hash
+//! and size), the mails to the DSP after it, the audio DMA set-ups (DSP 5030h-5036h), the AICR
+//! writes and any DVD audio-stream commands (DI E1h-E4h). It reads only the hardware register
+//! trace; the output about titles stays out of git.
+
+use mango_test::{Press, boot, run_field};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+fn main() -> anyhow::Result<()> {
+    let a: Vec<String> = std::env::args().collect();
+    let path = PathBuf::from(&a[1]);
+    let fields: u64 = a[2].parse()?;
+    let presses = a[3..].iter().map(|p| p.parse()).collect::<anyhow::Result<Vec<Press>>>()?;
+    let mut gc = boot(&path)?;
+    gc.bus.io_trace = Some(mango_core::bus::IoTrace { capacity: 1 << 20, log: Default::default() });
+    let mut started = 0;
+    let mut mails_seen = 0;
+    // Mails after the newest task: the first few verbatim, then counted by their high half.
+    let mut verbatim = 0;
+    let mut by_high: BTreeMap<u16, u64> = BTreeMap::new();
+    let (mut dma_hi, mut dma_lo) = (0u32, 0u32);
+    let mut dma_setups: BTreeMap<(u32, u32), u64> = BTreeMap::new();
+    let mut di_cmd0 = 0u32;
+    for _ in 0..fields {
+        run_field(&mut gc, &presses)?;
+        let f = gc.fields;
+        let t = &gc.bus.dsp.task;
+        if t.started != started {
+            started = t.started;
+            println!(
+                "field {f}: task {started} booted: ucode {:016x?}, IRAM {:08x}+{:x} at {:x}, DRAM {:08x}, init {:x}",
+                t.ucode_hash, t.iram_mmem, t.iram_len, t.iram_addr, t.dram_mmem, t.init_vector
+            );
+            verbatim = 0;
+        }
+        let log = &gc.bus.dsp.mail_log;
+        for &m in &log[mails_seen..] {
+            if started > 0 && verbatim < 40 {
+                println!("field {f}: mail {m:08x}");
+                verbatim += 1;
+            } else {
+                *by_high.entry((m >> 16) as u16).or_default() += 1;
+            }
+        }
+        mails_seen = log.len();
+        let trace = gc.bus.io_trace.as_mut().unwrap();
+        for acc in trace.log.drain(..) {
+            if !acc.write {
+                continue;
+            }
+            match acc.pa {
+                0x0C00_5030 if acc.size == 4 => (dma_hi, dma_lo) = (acc.value >> 16, acc.value & 0xFFFF),
+                0x0C00_5030 => dma_hi = acc.value,
+                0x0C00_5032 => dma_lo = acc.value,
+                0x0C00_5036 => {
+                    let start = (dma_hi & 0x3FF) << 16 | (dma_lo & 0xFFE0);
+                    let n = dma_setups.entry((start, (acc.value & 0x7FFF) * 32)).or_default();
+                    if *n == 0 {
+                        println!("field {f}: audio DMA {start:08x}+{:x} {}", (acc.value & 0x7FFF) * 32, if acc.value & 0x8000 != 0 { "play" } else { "stop" });
+                    }
+                    *n += 1;
+                }
+                0x0C00_6C00 => println!("field {f}: AICR <- {:08x}", acc.value),
+                0x0C00_6C04 => println!("field {f}: AIVR <- {:08x}", acc.value),
+                0x0C00_6008 => di_cmd0 = acc.value,
+                0x0C00_601C if acc.value & 1 != 0 && (0xE1..=0xE4).contains(&(di_cmd0 >> 24)) => {
+                    println!("field {f}: DI stream command {di_cmd0:08x}")
+                }
+                _ => {}
+            }
+        }
+    }
+    println!("after field {}: {} mails; later mails by high half: {by_high:x?}", gc.fields, mails_seen);
+    println!("audio DMA set-ups (start, length) -> count: {dma_setups:x?}");
+    Ok(())
+}

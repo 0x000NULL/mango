@@ -52,6 +52,51 @@ impl Upsampler {
     }
 }
 
+/// CPU cycles an output frame lasts (486 MHz / 48 kHz, exact).
+pub const CYCLES_PER_FRAME: u64 = 486_000_000 / RATE as u64;
+
+/// The output: frames made and not yet drained, and how many have been made since `restart`
+/// counted in emulated time, so silence fills exactly to the moment.
+#[derive(Clone, Debug, Default)]
+pub struct Sink {
+    pub frames: Vec<[i16; 2]>,
+    made: u64,
+    up: Upsampler,
+    rate32: bool,
+}
+
+impl Sink {
+    /// One audio DMA sample at 32 kHz (`rate32`) or 48 kHz.
+    pub fn push(&mut self, s: [i16; 2], rate32: bool) {
+        if rate32 != self.rate32 {
+            self.up.reset();
+            self.rate32 = rate32;
+        }
+        let before = self.frames.len();
+        if rate32 {
+            self.up.push(s, &mut self.frames);
+        } else {
+            self.frames.push(s);
+        }
+        self.made += (self.frames.len() - before) as u64;
+    }
+
+    /// Silence up to the cycle `now` (nothing plays).
+    pub fn silence_to(&mut self, now: u64) {
+        let due = now / CYCLES_PER_FRAME;
+        if due > self.made {
+            self.frames.resize(self.frames.len() + (due - self.made) as usize, [0; 2]);
+            self.made = due;
+        }
+        self.up.reset();
+    }
+
+    /// Start over at the cycle `now` (a state load): nothing made before it is owed.
+    pub fn restart(&mut self, now: u64) {
+        *self = Sink { made: now / CYCLES_PER_FRAME, ..Sink::default() };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

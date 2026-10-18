@@ -83,6 +83,11 @@ impl Ai {
         }
     }
 
+    /// AICR bit 6: the DSP's samples (the audio DMA) play at 32 kHz rather than 48 kHz.
+    pub fn dsp_32k(&self) -> bool {
+        self.cr & cr::DSP_32K != 0
+    }
+
     pub fn interrupt(&self) -> bool {
         self.cr & cr::AIINT != 0 && self.cr & cr::AIINTMSK != 0
     }

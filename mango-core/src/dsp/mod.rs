@@ -3,9 +3,10 @@
 //! arrives (M5) mail to the DSP is logged and answered by `hle`.
 //!
 //! Our choices (CLEAN-ROOM): a reset completes at once; an ARAM DMA completes inside the write that
-//! starts it and raises ARINT; an audio DMA block takes the time it plays for at 32 kHz stereo
-//! 16-bit (4 bytes a sample), then raises AIDINT and starts the block again from the latched
-//! address, as the AI keeps playing.
+//! starts it and raises ARINT; an audio DMA block takes the time it plays for at the DSP sample
+//! rate (AICR bit 6: 32 or 48 kHz) stereo 16-bit (4 bytes a sample), then raises AIDINT and starts
+//! the block again from the latched address, as the AI keeps playing. Its samples are read from
+//! RAM as they play (`pump`), into the machine's 48 kHz output (`audio.rs`).
 
 pub mod adpcm;
 
@@ -31,8 +32,14 @@ pub mod csr {
     pub const STATUS: u16 = AIDINT | ARINT | DSPINT;
 }
 
-/// CPU cycles per audio sample at 32 kHz (486 MHz / 32000).
-const CYCLES_PER_SAMPLE: u64 = 486_000_000 / 32_000;
+/// CPU cycles per two audio samples at 32 kHz (486 MHz / 16000), and per sample at 48 kHz.
+const CYCLES_PER_2_SAMPLES_32K: u64 = 486_000_000 / 16_000;
+const CYCLES_PER_SAMPLE_48K: u64 = 486_000_000 / 48_000;
+
+/// The cycle sample `i` of a block plays at, from the block's start.
+fn sample_cycles(i: u64, rate32: bool) -> u64 {
+    if rate32 { i * CYCLES_PER_2_SAMPLES_32K / 2 } else { i * CYCLES_PER_SAMPLE_48K }
+}
 
 #[derive(Clone, Debug)]
 pub struct Dsp {
@@ -51,6 +58,11 @@ pub struct Dsp {
     ai_playing: bool,
     ai_block_end: u64,
     ai_block_start: u64,
+    /// The block playing: where it reads from, its rate (AICR bit 6 when it started: 32 kHz)
+    /// and the samples of it already sent out.
+    ai_block_addr: u32,
+    ai_block_rate32: bool,
+    ai_block_sent: u32,
     /// Every mail the CPU has sent (for the HLE and for probes).
     pub mail_log: Vec<u32>,
     /// Reset, waiting to run.
@@ -133,6 +145,9 @@ impl Dsp {
             ai_playing: false,
             ai_block_end: 0,
             ai_block_start: 0,
+            ai_block_addr: 0,
+            ai_block_rate32: true,
+            ai_block_sent: 0,
             mail_log: Vec::new(),
             greeting_pending: false,
             boot_cmd: None,
@@ -145,25 +160,58 @@ impl Dsp {
         }
     }
 
-    /// The cycle `tick` next acts at (`Bus::next_event`): the audio DMA block's end.
+    /// The cycle `tick` next acts at (`Bus::next_event`): the audio DMA block's end, when `pump`
+    /// is due.
     pub fn next_event(&self) -> u64 {
         if self.ai_playing && self.ai_len != 0 { self.ai_block_end } else { u64::MAX }
     }
 
-    /// Advance the audio DMA to `now`.
-    pub fn tick(&mut self, now: u64) {
-        if self.ai_playing && self.ai_len != 0 && now >= self.ai_block_end {
+    /// Whether the block playing has ended by `now` (then `pump` is due).
+    #[inline(always)]
+    pub fn audio_due(&self, now: u64) -> bool {
+        self.ai_playing && self.ai_len != 0 && now >= self.ai_block_end
+    }
+
+    /// Play the audio DMA up to `now`: send the samples whose time has come from RAM to `out`,
+    /// raise AIDINT at each block's end and start the next from the latched address. While it is
+    /// stopped, `out` gets silence. `rate32` is AICR bit 6, taken as each block starts.
+    pub fn pump(&mut self, now: u64, ram: &[u8], out: &mut crate::audio::Sink, rate32: bool) {
+        loop {
+            if !self.ai_playing || self.ai_len == 0 {
+                out.silence_to(now);
+                return;
+            }
+            let n = self.ai_len / 4;
+            let until = now.min(self.ai_block_end);
+            while self.ai_block_sent < n
+                && self.ai_block_start + sample_cycles(self.ai_block_sent as u64, self.ai_block_rate32) < until
+            {
+                let at = (self.ai_block_addr + 4 * self.ai_block_sent) as usize;
+                let s = ram.get(at..at + 4).map_or([0; 2], |b| {
+                    [i16::from_be_bytes([b[0], b[1]]), i16::from_be_bytes([b[2], b[3]])]
+                });
+                out.push(s, self.ai_block_rate32);
+                self.ai_block_sent += 1;
+            }
+            if now < self.ai_block_end {
+                return;
+            }
             self.csr |= csr::AIDINT;
-            let block = self.block_cycles();
-            // Whole blocks elapsed since the last end (a long gap without accesses).
-            let late = (now - self.ai_block_end) / block;
-            self.ai_block_start = self.ai_block_end + late * block;
-            self.ai_block_end = self.ai_block_start + block;
+            self.start_block(self.ai_block_end, rate32);
         }
     }
 
-    fn block_cycles(&self) -> u64 {
-        (self.ai_len as u64 / 4).max(1) * CYCLES_PER_SAMPLE
+    /// The RAM the block playing reads (for landing GPU copies before `pump`).
+    pub fn audio_range(&self) -> (u32, u32) {
+        (self.ai_block_addr, self.ai_len)
+    }
+
+    fn start_block(&mut self, at: u64, rate32: bool) {
+        self.ai_block_start = at;
+        self.ai_block_rate32 = rate32;
+        self.ai_block_end = at + sample_cycles((self.ai_len as u64 / 4).max(1), rate32);
+        self.ai_block_addr = self.ai_start;
+        self.ai_block_sent = 0;
     }
 
     /// The DSP line into the PI.
@@ -199,7 +247,12 @@ impl Dsp {
                 if !self.ai_playing || self.ai_len == 0 {
                     return 0;
                 }
-                let done = (now.saturating_sub(self.ai_block_start) / CYCLES_PER_SAMPLE) * 4;
+                let elapsed = now.saturating_sub(self.ai_block_start);
+                let done = if self.ai_block_rate32 {
+                    elapsed * 2 / CYCLES_PER_2_SAMPLES_32K
+                } else {
+                    elapsed / CYCLES_PER_SAMPLE_48K
+                } * 4;
                 (self.ai_len.saturating_sub(done as u32) / 32) as u16
             }
             // AR_MODE: titles wait for bit 0 after ARAM init (Wind Waker); YAGCD gives no bits. Ours
@@ -224,7 +277,8 @@ impl Dsp {
         }
     }
 
-    pub fn write16(&mut self, off: u32, v: u16, ram: &mut [u8], now: u64) {
+    /// A register write. `rate32` is AICR bit 6 (the audio DMA's rate for a block it starts).
+    pub fn write16(&mut self, off: u32, v: u16, ram: &mut [u8], now: u64, rate32: bool) {
         match off {
             0x00 => self.to_dsp = (self.to_dsp & 0xFFFF) | (v as u32) << 16,
             0x02 => {
@@ -257,8 +311,7 @@ impl Dsp {
                 self.ai_len = (v as u32 & 0x7FFF) * 32;
                 let play = v & 0x8000 != 0;
                 if play && !self.ai_playing {
-                    self.ai_block_start = now;
-                    self.ai_block_end = now + self.block_cycles();
+                    self.start_block(now, rate32);
                 }
                 self.ai_playing = play;
             }
@@ -442,15 +495,15 @@ mod tests {
     fn reset_completes_and_mail_flows() {
         let mut d = Dsp::new();
         let mut ram = vec![0u8; 0x100];
-        d.write16(0x0A, csr::RES | csr::RESET2 | csr::HALT, &mut ram, 0);
+        d.write16(0x0A, csr::RES | csr::RESET2 | csr::HALT, &mut ram, 0, true);
         assert_eq!(d.read16(0x0A, 0) & (csr::RES | csr::HALT), csr::HALT);
         assert_eq!(d.read16(0x04, 0) & 0x8000, 0, "halted: no greeting yet");
-        d.write16(0x0A, 0, &mut ram, 0);
+        d.write16(0x0A, 0, &mut ram, 0, true);
         // The greeting once it runs.
         assert_eq!(d.read16(0x04, 0), 0x8000);
         assert_eq!(d.read16(0x06, 0), 0x0000);
-        d.write16(0x00, 0x80F3, &mut ram, 0);
-        d.write16(0x02, 0xA001, &mut ram, 0);
+        d.write16(0x00, 0x80F3, &mut ram, 0, true);
+        d.write16(0x02, 0xA001, &mut ram, 0, true);
         assert_eq!(d.mail_log, [0x80F3_A001]);
         assert_eq!(d.read16(0x00, 0) & 0x8000, 0, "taken");
         d.send(0x1234_5678);
@@ -476,7 +529,7 @@ mod tests {
             for (o, v) in
                 [(0x20, mm >> 16), (0x22, mm), (0x24, ar >> 16), (0x26, ar), (0x28, if to_ram { 0x8000 } else { 0 }), (0x2A, 0x20)]
             {
-                d.write16(o, v as u16, ram, 0);
+                d.write16(o, v as u16, ram, 0, true);
             }
         };
         // Whether a read-back of `ar` gives the probe pattern.
@@ -487,7 +540,7 @@ mod tests {
         };
         // Round 1, in size code 4: fill five addresses, probe pattern at 0, then the first
         // read-back to alias 0 names the internal size.
-        d.write16(0x12, 0x64, &mut ram, 0);
+        d.write16(0x12, 0x64, &mut ram, 0, true);
         for ar in [0, 2 * MB, 0x200, 16 * MB, 4 * MB] {
             dma(&mut d, &mut ram, false, 0, ar);
         }
@@ -503,7 +556,7 @@ mod tests {
         assert_eq!(internal, 16 * MB);
         // Round 2, in that size's code (3): the same above it; no probe pattern at its base
         // means no expansion.
-        d.write16(0x12, 0x63, &mut ram, 0);
+        d.write16(0x12, 0x63, &mut ram, 0, true);
         for ar in [16 * MB, 18 * MB, 32 * MB, 16 * MB + 0x200, 20 * MB] {
             dma(&mut d, &mut ram, false, 0, ar);
         }
@@ -519,7 +572,7 @@ mod tests {
         let mut d = Dsp::new();
         let mut ram = vec![0u8; 0x200];
         ram[0x40..0x60].fill(0xAB);
-        let w = |d: &mut Dsp, ram: &mut Vec<u8>, o, v| d.write16(o, v, ram, 0);
+        let w = |d: &mut Dsp, ram: &mut Vec<u8>, o, v| d.write16(o, v, ram, 0, true);
         w(&mut d, &mut ram, 0x22, 0x0040);
         w(&mut d, &mut ram, 0x26, 0x1000);
         w(&mut d, &mut ram, 0x28, 0);
@@ -538,8 +591,8 @@ mod tests {
         let mut ram = vec![0u8; 0x200];
         ram[0x100..0x110].fill(0x5A);
         let mail = |d: &mut Dsp, ram: &mut Vec<u8>, m: u32| {
-            d.write16(0x00, (m >> 16) as u16, ram, 0);
-            d.write16(0x02, m as u16, ram, 0);
+            d.write16(0x00, (m >> 16) as u16, ram, 0, true);
+            d.write16(0x02, m as u16, ram, 0, true);
         };
         for m in [0x80F3_A001, 0x8000_0100, 0x80F3_C002, 0, 0x80F3_A002, 0x10, 0x80F3_B002, 0] {
             mail(&mut d, &mut ram, m);
@@ -562,12 +615,12 @@ mod tests {
         d.task.ucode_hash = Some(READY_AFTER_INIT[0]);
         d.task.started = 1;
         for m in [5u32, 0x8100_0040, 0x806A_19E0, 0x8039_8F20, 0x8039_8EE0] {
-            d.write16(0x00, (m >> 16) as u16, &mut ram, 0);
-            d.write16(0x02, m as u16, &mut ram, 0);
+            d.write16(0x00, (m >> 16) as u16, &mut ram, 0, true);
+            d.write16(0x02, m as u16, &mut ram, 0, true);
         }
         assert_eq!(d.read16(0x04, 0) & 0x8000, 0, "no reply before the last word");
-        d.write16(0x00, 0x806A, &mut ram, 0);
-        d.write16(0x02, 0x79E0, &mut ram, 0);
+        d.write16(0x00, 0x806A, &mut ram, 0, true);
+        d.write16(0x02, 0x79E0, &mut ram, 0, true);
         assert_eq!((d.read16(0x04, 0), d.read16(0x06, 0)), (0xDCD1, 0x0004));
         assert_eq!((d.read16(0x04, 0), d.read16(0x06, 0)), (0xF355 | 0x8000, 0x8100));
         assert_ne!(d.csr & csr::DSPINT, 0);
@@ -580,8 +633,8 @@ mod tests {
         d.task.ucode_hash = Some(AX_UCODES[0]);
         d.task.started = 1;
         for m in [0xBABE_0180u32, 0x804A_9A00] {
-            d.write16(0x00, (m >> 16) as u16, &mut ram, 0);
-            d.write16(0x02, m as u16, &mut ram, 0);
+            d.write16(0x00, (m >> 16) as u16, &mut ram, 0, true);
+            d.write16(0x02, m as u16, &mut ram, 0, true);
         }
         assert_eq!(d.ax_lists, 1);
         assert_eq!((d.read16(0x04, 0), d.read16(0x06, 0)), (0xDCD1, 0x0001));
@@ -601,34 +654,75 @@ mod tests {
     fn ar_mode_reads_ready() {
         let mut d = Dsp::new();
         let mut ram = vec![0u8; 0x10];
-        d.write16(0x16, 0, &mut ram, 0);
+        d.write16(0x16, 0, &mut ram, 0, true);
         assert_eq!(d.read16(0x16, 0) & 1, 1);
     }
 
     #[test]
     fn audio_dma_raises_aidint_per_block() {
         let mut d = Dsp::new();
-        let mut ram = vec![0u8; 0x10];
-        // 32 * 4 = 128 bytes = 32 samples a block.
-        d.write16(0x36, 0x8000 | 4, &mut ram, 1000);
-        d.tick(1000 + 31 * CYCLES_PER_SAMPLE);
+        let mut ram = vec![0u8; 0x100];
+        let mut out = crate::audio::Sink::default();
+        // 32 * 4 = 128 bytes = 32 samples a block, at 32 kHz: 15187.5 cycles a sample.
+        d.write16(0x36, 0x8000 | 4, &mut ram, 1000, true);
+        d.pump(1000 + 31 * 30375 / 2, &ram, &mut out, true);
         assert_eq!(d.csr & csr::AIDINT, 0);
-        d.tick(1000 + 32 * CYCLES_PER_SAMPLE);
+        assert!(!d.audio_due(1000 + 32 * 30375 / 2 - 1));
+        assert!(d.audio_due(1000 + 32 * 30375 / 2));
+        d.pump(1000 + 32 * 30375 / 2, &ram, &mut out, true);
         assert_ne!(d.csr & csr::AIDINT, 0);
-        d.write16(0x0A, csr::AIDINT, &mut ram, 0);
+        d.write16(0x0A, csr::AIDINT, &mut ram, 0, true);
         assert_eq!(d.csr & csr::AIDINT, 0);
+        // At 48 kHz (AICR bit 6 clear) the next block takes 10125 cycles a sample.
+        let at = 1000 + 32 * 30375 / 2;
+        d.pump(at + 1, &ram, &mut out, false);
+        assert!(!d.audio_due(at + 32 * 30375 / 2 - 1));
+        d.write16(0x36, 4, &mut ram, at, true);
+        d.write16(0x36, 0x8000 | 4, &mut ram, at, false);
+        assert!(d.audio_due(at + 32 * 10125));
         // The control register reads back, so the play bit can be set by read-modify-write.
-        d.write16(0x36, 0x14, &mut ram, 0);
+        d.write16(0x36, 0x14, &mut ram, 0, true);
         assert_eq!(d.read16(0x36, 0), 0x14);
         let v = d.read16(0x36, 0);
-        d.write16(0x36, v | 0x8000, &mut ram, 0);
+        d.write16(0x36, v | 0x8000, &mut ram, 0, true);
         assert_eq!(d.read16(0x36, 0), 0x8014);
     }
+
+    /// The samples go out as they play, read from RAM at that moment, and the block restarts
+    /// from the address latched at its end.
+    #[test]
+    fn audio_dma_reads_ram_as_it_plays() {
+        let mut d = Dsp::new();
+        let mut ram = vec![0u8; 0x200];
+        for i in 0..0x100 {
+            ram[2 * i..2 * i + 2].copy_from_slice(&(i as i16).to_be_bytes());
+        }
+        let mut out = crate::audio::Sink::default();
+        d.write16(0x32, 0x0000, &mut ram, 0, false);
+        d.write16(0x36, 0x8000 | 2, &mut ram, 0, false); // 64 bytes = 16 samples
+        d.pump(3 * 10125 + 1, &ram, &mut out, false);
+        assert_eq!(out.frames, [[0, 1], [2, 3], [4, 5], [6, 7]]);
+        // A write ahead of the cursor is heard; the latch moves on for the next block.
+        ram[16..20].copy_from_slice(&[0x7F, 0xFF, 0x80, 0x00]);
+        d.write16(0x32, 0x0100, &mut ram, 0, false);
+        d.pump(16 * 10125 + 1, &ram, &mut out, false);
+        assert_eq!(out.frames.len(), 17);
+        assert_eq!(out.frames[4], [32767, -32768]);
+        assert_eq!(out.frames[15], [30, 31]);
+        assert_eq!(out.frames[16], [0x80, 0x81], "the next block, from 100h");
+        // Stopped, the output is silence up to the time.
+        d.write16(0x36, 2, &mut ram, 16 * 10125 + 1, false);
+        d.pump(20 * 10125, &ram, &mut out, false);
+        assert_eq!(out.frames.len(), 20);
+        assert_eq!(out.frames[19], [0, 0]);
+    }
+
 }
 
 // The mail log is a probe's: not state.
 crate::fields!(Dsp {
     to_dsp, to_cpu, outbox, csr, aram, ar_regs, ai_start, ai_len, ai_playing, ai_block_end, ai_block_start,
+    ai_block_addr, ai_block_rate32, ai_block_sent,
     greeting_pending, boot_cmd, task, cmd_left, cmd_first, ax_header, ax_lists,
 });
 crate::fields!(Task { iram_mmem, iram_addr, iram_len, dram_mmem, init_vector, ucode_hash, started });

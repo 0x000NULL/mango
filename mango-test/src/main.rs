@@ -47,6 +47,10 @@ struct Args {
     /// gate is at 1x); --gpu-png gets the upscaled picture.
     #[arg(long, default_value_t = 1)]
     gpu_scale: u32,
+    /// Write the sound of the fields run here, as a 48 kHz stereo 16-bit WAV, and print its
+    /// xxh3 (the audio golden's hash).
+    #[arg(long)]
+    wav: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -85,12 +89,19 @@ fn run() -> Result<bool> {
         }
     }
     let mut ok = true;
+    let mut sound = Vec::new();
+    gc.drain_audio(&mut Vec::new());
     for _ in 0..args.frames {
         if let Err(e) = run_field(&mut gc, &args.press) {
             eprintln!("{e}");
             ok = false;
             break;
         }
+        gc.drain_audio(&mut sound);
+    }
+    if let Some(p) = &args.wav {
+        mango_test::write_wav(&sound, p)?;
+        println!("sound {} frames, pcm {:016x}", sound.len(), mango_test::pcm_hash(&sound));
     }
     let f = frame(&gc);
     let hash = format!("{:016x}", frame_hash(&f));

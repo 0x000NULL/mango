@@ -271,6 +271,36 @@ pub fn frame_hash(f: &Frame) -> u64 {
     h.digest()
 }
 
+/// The audio golden's hash: xxh3 of the 48 kHz stereo frames, little-endian, left first.
+pub fn pcm_hash(sound: &[[i16; 2]]) -> u64 {
+    let bytes: Vec<u8> = sound.iter().flat_map(|f| f.iter().flat_map(|s| s.to_le_bytes())).collect();
+    xxhash_rust::xxh3::xxh3_64(&bytes)
+}
+
+/// The sound as a 48 kHz stereo 16-bit PCM WAV (for listening; FLACs are made from it).
+pub fn write_wav(sound: &[[i16; 2]], path: &Path) -> Result<()> {
+    let data = sound.len() as u32 * 4;
+    let mut w = Vec::with_capacity(44 + data as usize);
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    w.extend_from_slice(&2u16.to_le_bytes());
+    w.extend_from_slice(&mango_core::audio::RATE.to_le_bytes());
+    w.extend_from_slice(&(mango_core::audio::RATE * 4).to_le_bytes());
+    w.extend_from_slice(&4u16.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&data.to_le_bytes());
+    for f in sound {
+        for s in f {
+            w.extend_from_slice(&s.to_le_bytes());
+        }
+    }
+    std::fs::write(path, w).with_context(|| format!("writing {}", path.display()))
+}
+
 pub fn write_png(f: &Frame, path: &Path) -> Result<()> {
     let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut enc = png::Encoder::new(io::BufWriter::new(file), f.width, f.height);

@@ -4,6 +4,7 @@
 # compiler powerpc-linux-gnu-gcc (Debian 12.2.0-13) 12.2.0
 74dd1c0334fce11d72a9a8104bb64f1d1520a099 *tests/roms/apploader/apploader.c
 f2f262fafec651183a0cf0ffa76fa1a73579b3fe *tests/roms/apploader/apploader.ld
+e7c960dc6a980af4f5bf6b2843128e3d1fbefd27 *tests/roms/audiotest/audiotest.c
 4009c1dfeff783c47246b8858ece4f06b4417abd *tests/roms/common/crt0.S
 d7c773159c1f095618e98ad61208926ecb36de6c *tests/roms/common/gc.ld
 b17f56fa46923acb58c1d483b17cdb47efea5d64 *tests/roms/common/mrt.c
@@ -21,6 +22,8 @@ a51742a7f10a398ef53e3b88b72e9d5ba5065750 *tests/roms/gxtest5/gxtest5.c
 e1e6e86c16006e04f247d35e01fa36bdce1b9132 *mango-test/src/mkdisc.rs
 fa6bcaf71f81738e156ab225d4af33a4cb2de52b *scripts/rom-compile.sh
 a8e9ebd2720478f40a5f0c72f57a6817db2f819e *scripts/rom-toolchain-pin.txt
+0685fb5b9f25c4a396d8a8f7820039627c924898 *tests/roms/bin/audiotest.dol
+cc212bf71d960fcd5fb064d1374401248bebec15 *tests/roms/bin/audiotest.iso
 742c92d7d555be8e2685efadd2b59a1475a0e0c9 *tests/roms/bin/cputest.dol
 cfa102ec1977f6618bdf4ee2f560980f1e0960f6 *tests/roms/bin/cputest.iso
 fd6abe17e8b3e0e4be25eaa5007b2cbcb01870ed *tests/roms/bin/gxtest.dol
