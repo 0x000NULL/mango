@@ -199,7 +199,7 @@ The plan, in M3:
    changes timing.
 3. **The exit reading:** time to first frame, cold and warm, on the development PC and the Mac.
 
-## GPU-resident EFB-to-texture copies (proposal, 2026-10-17)
+## GPU-resident EFB-to-texture copies (approved 2026-10-17)
 
 Measured on Wind Waker: these copies cost 19.4 ms a field, all waiting for the GPU (flush and
 readback) plus mango-sw's copy on the CPU. They are also why copies are 1x at scale > 1.
@@ -260,9 +260,44 @@ An ARAM-to-RAM DMA into a pending range is a write, so it also lands it first.
 mango-gpu records its copy. So the GPU entry is keyed by their hash, nothing is pending, and the
 PSNR gate measures the GPU-resident path.
 
+**Conditions (2026-10-17):**
+- **Ordering.** Pending copies land in recording order, forced or not. A forced landing for a
+  range lands every pending copy recorded up to the newest one that covers it, oldest first. So
+  an older copy can never land over a newer one, even where their ranges overlap. Unit test: two
+  overlapping copies, then a forced read of the overlap, must give the newer bytes.
+- **Device loss with copies pending.** Their staging bytes may never come, and the EFB is gone.
+  On loss, each pending copy is settled explicitly:
+  - one whose bytes already arrived lands;
+  - every other one is dropped, its range logged ("mango-gpu: device lost, copy to 80xxxxxx
+    (n bytes) dropped") and its pages cleared, so nothing waits on it.
+
+  RAM keeps what it held before the dropped copy, and mango-sw takes over. COMPAT records
+  "device loss can drop in-flight copy bytes". Forced-loss test: a copy pending at the loss, then
+  a forced read of its range. It must neither hang nor panic, and the drop must be logged.
+- **The renderer's own reads** go through the same landing. A TLUT load, and the RAM hash at bind
+  when no pending copy matches the key, first land whatever is pending in that range. The hash
+  is taken in one function that lands first, so no caller can skip it.
+- **The GPU-alone test** covers what the tee cannot: pending and forced landing. A homebrew
+  scene (gxtest4, MIT) does three things:
+  - copies, then reads the copy back on the CPU, checksums it and prints the sum;
+  - copies, overwrites part of the destination on the CPU before the copy could land, then
+    samples it;
+  - copies twice, overlapping.
+
+  Run with mango-gpu alone, its RAM must match mango-sw's byte for byte at the end of each field
+  (and its picture must meet the gate).
+
 **Cost while nothing is pending:** one branch per CPU RAM access. It is measured on the
 interpreter before and after (hello and Wind Waker, fields a second, best of two). It must be
-under 1%, or the check moves to the slow path.
+under 1% (the bar), measured in release on the interpreter, Wind Waker fields
+1100-1200 and hello, best of two, under the lock. Otherwise the check moves to the slow path.
+
+**The pipeline cache file** (start-up step 2; its conditions):
+- It lives in the per-user cache directory, never beside discs or the executable.
+- It is named by its key: the wgpu version, the adapter and driver, the uber.wgsl hash.
+- A corrupt or mismatched file is ignored and rewritten, never fatal.
+- At most four keys are kept; the oldest go first.
+- A test runs with a garbage file in place: same frames, and the file is rewritten.
 
 ## Order of work
 
