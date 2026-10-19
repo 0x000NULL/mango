@@ -113,6 +113,135 @@ fn quiet(d: u64, fmt: Fmt) -> u64 {
     if fmt == Fmt::Single { q & !LOW29 } else { q }
 }
 
+// ---- the host fast path (M6 step 5, docs/M6-DESIGN.md) ------------------------------------------
+//
+// In round-to-nearest with NI off, on finite operands away from the format's edges, the host's
+// IEEE double arithmetic gives softfloat's result, and FI/FR follow from the exact error, which
+// TwoSum (Knuth) and TwoProduct (Dekker's split) give in plain double arithmetic (no fused
+// multiply-add: the hosts' libm fma is not trusted). Single-precision results round the double
+// result to single: exact for single operands of +, -, *, / (double rounding is innocuous when
+// 53 >= 2 * 24 + 2), and for a multiply-add whose product is exact, unless the double result sits
+// exactly on a single midpoint after rounding (then softfloat). Anything else (a NaN, infinity,
+// denormal or out-of-range operand, a result that overflows or underflows, a divisor of zero, an
+// inexact product inside a multiply-add) returns None and takes `arith_full`. Fuzzed against it in
+// fpu_tests.
+
+/// An operand the fast path takes: zero, or normal with an exponent within +-450 (so Dekker's
+/// split and product, low part included, can neither overflow nor underflow); for a single-precision operation, also exactly
+/// a single in its normal range.
+fn fast_operand(d: u64, fmt: Fmt) -> bool {
+    if d & !(1 << 63) == 0 {
+        return true;
+    }
+    let e = ((d >> 52) & 0x7FF) as i32 - 1023;
+    if !(-450..=450).contains(&e) {
+        return false;
+    }
+    match fmt {
+        Fmt::Double => true,
+        Fmt::Single => {
+            let x = f64::from_bits(d);
+            (-126..=127).contains(&e) && (x as f32) as f64 == x
+        }
+    }
+}
+
+/// a + b = s + e exactly (Knuth's TwoSum).
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let bv = s - a;
+    let av = s - bv;
+    (s, (a - av) + (b - bv))
+}
+
+/// a * b = p + e exactly (Dekker's TwoProduct), for operands within fast_operand's range.
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    fn split(x: f64) -> (f64, f64) {
+        let t = 134_217_729.0 * x; // 2^27 + 1
+        let hi = t - (t - x);
+        (hi, x - hi)
+    }
+    let p = a * b;
+    let ((ah, al), (bh, bl)) = (split(a), split(b));
+    (p, ((ah * bh - p) + ah * bl + al * bh) + al * bl)
+}
+
+/// The fast path: Some((result bits, FI, FR)), or None for `arith_full`.
+fn arith_fast(op: Ar, a: u64, b: u64, c: u64, fmt: Fmt) -> Option<(u64, bool, bool)> {
+    let used = match op {
+        Ar::Add | Ar::Sub | Ar::Div => [a, b, 0],
+        Ar::Mul => [a, c, 0],
+        Ar::Madd { .. } => [a, b, c],
+    };
+    if !used.iter().all(|&d| fast_operand(d, fmt)) {
+        return None;
+    }
+    let (x, y, z) = (f64::from_bits(a), f64::from_bits(b), f64::from_bits(c));
+    // r is the result rounded to double; e is the exact error's sign and whether it is zero (its
+    // magnitude is below half an ulp of r, or a stand-in that is).
+    let (r, e) = match op {
+        Ar::Add => two_sum(x, y),
+        Ar::Sub => two_sum(x, -y),
+        Ar::Mul => two_prod(x, z),
+        Ar::Div => {
+            if y == 0.0 {
+                return None;
+            }
+            let q = x / y;
+            // a - q * b exactly: q * b = ph + pl, and a - ph is exact (Sterbenz).
+            let (ph, pl) = two_prod(q, y);
+            let rem = (x - ph) - pl;
+            // The exact quotient is q + rem / b.
+            let e = if rem == 0.0 { 0.0 } else { f64::MIN_POSITIVE.copysign(rem * y) };
+            (q, e)
+        }
+        Ar::Madd { neg, sub } => {
+            let (p, pl) = two_prod(x, z);
+            if pl != 0.0 {
+                return None;
+            }
+            let (s, e) = two_sum(p, if sub { -y } else { y });
+            // The negative forms negate the rounded result (a NaN is impossible here).
+            if neg { (-s, -e) } else { (s, e) }
+        }
+    };
+    let exp = ((r.to_bits() >> 52) & 0x7FF) as i32 - 1023;
+    match fmt {
+        Fmt::Double => {
+            // A binade of margin above the smallest normal: tininess is detected before rounding,
+            // so an exact result just below it that rounds up to it still underflows.
+            if r != 0.0 && !(-1021..=1023).contains(&exp) {
+                return None;
+            }
+            if r == 0.0 && e != 0.0 {
+                return None;
+            }
+            let inexact = e != 0.0;
+            // Rounding incremented the magnitude when the error points back towards zero.
+            let incremented = inexact && (e < 0.0) != (r < 0.0);
+            Some((r.to_bits(), inexact, incremented))
+        }
+        Fmt::Single => {
+            if r == 0.0 {
+                return if e == 0.0 { Some((r.to_bits(), false, false)) } else { None };
+            }
+            // r must round to a normal single with a binade of margin at each end (tininess is
+            // detected before rounding, and the rounding must stay clear of overflow), and an
+            // inexact r on a single midpoint could round twice.
+            if !(-125..=126).contains(&exp) || (e != 0.0 && r.to_bits() & 0x1FFF_FFFF == 0x1000_0000) {
+                return None;
+            }
+            let f = (r as f32) as f64;
+            let d = f - r; // exact: f and r are within an ulp of single of each other
+            let inexact = e != 0.0 || d != 0.0;
+            // f - exact = d - e, and |e| < |d| whenever d is not zero.
+            let towards = if d != 0.0 { d } else { -e };
+            let incremented = inexact && (towards < 0.0) == (f < 0.0);
+            Some((f.to_bits(), inexact, incremented))
+        }
+    }
+}
+
 impl Cpu {
     fn env(&self) -> Env {
         Env { round: Round::from_rn(self.fpscr), oe: self.fpscr & OE != 0, ue: self.fpscr & UE != 0 }
@@ -194,8 +323,19 @@ impl Cpu {
         }
     }
 
-    /// One arithmetic operation on doubles, PowerPC NaN rules first.
+    /// One arithmetic operation on doubles: the host's fast path where it is exact (`arith_fast`),
+    /// else `arith_full`.
     fn arith(&self, op: Ar, a: u64, b: u64, c: u64, fmt: Fmt) -> Slot {
+        if self.fpscr & (NI | 3) == 0 {
+            if let Some((value, inexact, incremented)) = arith_fast(op, a, b, c, fmt) {
+                return Slot { value, flags: Flags { inexact, incremented, ..Flags::default() } };
+            }
+        }
+        self.arith_full(op, a, b, c, fmt)
+    }
+
+    /// One arithmetic operation on doubles, PowerPC NaN rules first.
+    fn arith_full(&self, op: Ar, a: u64, b: u64, c: u64, fmt: Fmt) -> Slot {
         let ni = self.fpscr & NI != 0;
         let (a, b, c) = if ni { (flush(a, fmt), flush(b, fmt), flush(c, fmt)) } else { (a, b, c) };
         let mut flags = Flags::default();
@@ -838,5 +978,101 @@ fn quantize(v: u64, scale: i32, lo: i64, hi: i64) -> i64 {
         lo
     } else {
         t as i64
+    }
+}
+
+#[cfg(test)]
+mod fast_tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    /// Operands that exercise the fast path's edges: random doubles and singles over a wide
+    /// range, few-bit significands (exact results and ties), near-equal pairs (cancellation),
+    /// the range limits, signed zeros, and specials the fast path must refuse.
+    fn operand(r: &mut Rng, single: bool) -> u64 {
+        let v = r.next();
+        let sign = v & (1 << 63);
+        let exp = |r: &mut Rng, lim: i64| ((r.next() % (2 * lim as u64 + 1)) as i64 - lim) as u64;
+        match v % 13 {
+            0 => v,                                                     // any bits
+            1 => sign | ((exp(r, 30) + 1023) << 52) | (r.next() >> 12), // a double near 1
+            2 | 3 => {
+                let m = (r.next() >> 41) << 29; // a single's 23 bits
+                sign | ((exp(r, 40) + 1023) << 52) | m
+            }
+            4 => {
+                let m = (r.next() & 0x7) << 49; // three bits: exact products and ties
+                sign | ((exp(r, 10) + 1023) << 52) | m
+            }
+            5 => sign | ((exp(r, 2) + 1023) << 52) | ((r.next() & 1) << 29) | (0x7FFFFu64 << 33), // all ones near a single's last bit
+            6 => sign,                                                                            // a zero
+            7 => sign | ((if single { 1023 - 126 } else { 1023 - 450 }) << 52) | ((r.next() >> 41) << 29), // the low edge
+            8 => sign | ((if single { 1023 + 126 } else { 1023 + 450 }) << 52) | ((r.next() >> 41) << 29), // the high edge
+            9 => {
+                [0x7FF0_0000_0000_0000, 0x7FF8_0000_0000_0001, 0x0000_0000_0000_0001, 0x7FF0_0000_0000_0001][(r.next() % 4) as usize] | sign
+            }
+            // The smallest normal single and its neighbours: with a tiny product or summand, the
+            // exact result lands just below or above it (tininess is detected before rounding).
+            10 => sign | ((1023 - 126) << 52) | ((r.next() % 3) << 29),
+            _ => sign | ((exp(r, 60) + 1023) << 52) | ((r.next() >> 41) << 29),
+        }
+    }
+
+    /// Every case the fast path takes gives `arith_full`'s value and flags, bit for bit.
+    #[test]
+    fn the_fast_path_matches_softfloat() {
+        let cpu = Cpu::new();
+        let ops = [
+            Ar::Add,
+            Ar::Sub,
+            Ar::Mul,
+            Ar::Div,
+            Ar::Madd { neg: false, sub: false },
+            Ar::Madd { neg: false, sub: true },
+            Ar::Madd { neg: true, sub: false },
+            Ar::Madd { neg: true, sub: true },
+        ];
+        let mut r = Rng(0x2545_F491_4F6C_DD1D);
+        let mut taken = [0u64; 2];
+        let n = if cfg!(debug_assertions) { 300_000 } else { 3_000_000 };
+        for i in 0..n {
+            let fmt = if i % 2 == 0 { Fmt::Double } else { Fmt::Single };
+            let single = fmt == Fmt::Single;
+            let (a, mut b, c) = (operand(&mut r, single), operand(&mut r, single), operand(&mut r, single));
+            if r.next() % 8 == 0 {
+                // b close to a (or to -a): cancellation in sums.
+                b = (a ^ ((r.next() & 1) << 63)).wrapping_add(r.next() % 4 << if single { 29 } else { 0 });
+            }
+            let op = ops[(r.next() % ops.len() as u64) as usize];
+            if let Some((v, inexact, incremented)) = arith_fast(op, a, b, c, fmt) {
+                taken[single as usize] += 1;
+                let full = cpu.arith_full(op, a, b, c, fmt);
+                let fast = Flags { inexact, incremented, ..Flags::default() };
+                assert!(
+                    v == full.value && fast == full.flags,
+                    "{:?} {fmt:?} a={a:016x} b={b:016x} c={c:016x}: fast {v:016x} {fast:?}, full {:016x} {:?}",
+                    match op {
+                        Ar::Add => "add",
+                        Ar::Sub => "sub",
+                        Ar::Mul => "mul",
+                        Ar::Div => "div",
+                        Ar::Madd { .. } => "madd",
+                    },
+                    full.value,
+                    full.flags
+                );
+            }
+        }
+        // The fast path must actually be taken for most ordinary operands.
+        assert!(taken[0] > n as u64 / 10 && taken[1] > n as u64 / 10, "taken {taken:?} of {n}");
     }
 }
