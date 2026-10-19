@@ -7,7 +7,9 @@
 //! - `52` and four address bytes and four dummy bytes, then data from that offset;
 //! - `F1` and two sector address bytes: erase that 8 KB sector (to FFh);
 //! - `F2` and four address bytes, then up to 128 bytes to write there;
-//! - `F4 00 00`: erase the whole card.
+//! - `F4 00 00`: erase the whole card;
+//! - `81 xx` (not in YAGCD; determined by testing, CLEAN-ROOM): bit 0 of xx enables the
+//!   card's interrupt, raised on the channel's EXI line when an erase or a write completes.
 //!
 //! Erases and writes take effect when the command ends (the card is deselected) and complete at
 //! once, so the status always reads ready. The address bytes are YAGCD's: `(a >> 17) & 7Fh`,
@@ -65,13 +67,15 @@ pub struct CardBus {
     status: u8,
     /// `52` commands ended while locked: the card is unlocked at UNLOCK_STEPS.
     unlock: u8,
+    /// `81`'s enable: an erase or write that completes raises the EXI interrupt.
+    irq: bool,
     /// Commands seen that the card ignores (a probe's log: first byte, count).
     pub unknown: Vec<(u8, u32)>,
     /// When set, every command as it ends: its first bytes sent and the bytes exchanged (probes).
     pub trace: Option<Vec<(Vec<u8>, u32)>>,
 }
 
-crate::fields!(CardBus { sent, at, status, unlock });
+crate::fields!(CardBus { sent, at, status, unlock, irq });
 
 fn address(b: &[u8]) -> usize {
     ((b[0] as usize & 0x7F) << 17) | ((b[1] as usize) << 9) | ((b[2] as usize & 3) << 7) | (b[3] as usize & 0x7F)
@@ -106,15 +110,17 @@ impl CardBus {
         }
     }
 
-    /// The card is deselected: the command ends, and an erase or write takes effect.
-    pub fn end(&mut self, image: &mut CardImage) {
+    /// The card is deselected: the command ends, and an erase or write takes effect. Returns
+    /// whether the card raises its interrupt (an erase or write completed with `81` enabling it).
+    pub fn end(&mut self, image: &mut CardImage) -> bool {
         let sent = std::mem::take(&mut self.sent);
         if let Some(t) = &mut self.trace {
             t.push((sent.iter().take(9).copied().collect(), self.at));
         }
         self.at = 0;
-        let Some(&cmd) = sent.first() else { return };
+        let Some(&cmd) = sent.first() else { return false };
         match cmd {
+            0x81 if sent.len() >= 2 => self.irq = sent[1] & 1 != 0,
             0x52 if !self.unlocked() => self.unlock += 1,
             0x00 | 0x83 | 0x85 | 0x52 => {}
             0x89 => self.status = READY,
@@ -122,6 +128,7 @@ impl CardBus {
                 let at = (((sent[1] as usize & 0x7F) << 17) | ((sent[2] as usize) << 9)) % CARD_SIZE & !(SECTOR - 1);
                 image.data[at..at + SECTOR].fill(0xFF);
                 image.dirty = true;
+                return self.irq;
             }
             0xF2 if sent.len() >= 5 => {
                 let base = address(&sent[1..5]);
@@ -131,16 +138,19 @@ impl CardBus {
                     image.data[(page + ((base + k) & 0x7F)) % CARD_SIZE] = b;
                 }
                 image.dirty = true;
+                return self.irq;
             }
             0xF4 if sent.len() >= 3 => {
                 image.data.fill(0xFF);
                 image.dirty = true;
+                return self.irq;
             }
             _ => match self.unknown.iter_mut().find(|(c, _)| *c == cmd) {
                 Some((_, n)) => *n += 1,
                 None => self.unknown.push((cmd, 1)),
             },
         }
+        false
     }
 }
 
@@ -153,7 +163,7 @@ mod tests {
             bus.exchange(card, Some(b));
         }
         let got = (0..read).map(|_| bus.exchange(card, None)).collect();
-        bus.end(card);
+        let _ = bus.end(card);
         got
     }
 
@@ -202,5 +212,28 @@ mod tests {
         assert_eq!(command(&mut bus, &mut card, &[0x52, 0, 0, 0, 0, 0, 0, 0, 0], 4), [0xFF; 4]);
         assert_eq!(bus.unlock, UNLOCK_STEPS);
         assert_eq!(command(&mut CardBus::new(), &mut card, &[0x83, 0], 1), [READY]);
+    }
+
+    /// `81 01`: an erase or a write then raises the interrupt
+    /// when it completes; reads and status commands never do, nor anything after `81 00`.
+    #[test]
+    fn erases_and_writes_interrupt_once_enabled() {
+        let mut card = CardImage::blank();
+        let mut bus = CardBus::new();
+        let mut end = |bus: &mut CardBus, out: &[u8]| {
+            for &b in out {
+                bus.exchange(&mut card, Some(b));
+            }
+            bus.end(&mut card)
+        };
+        assert!(!end(&mut bus, &[0xF1, 0, 0]), "not before 81 01");
+        assert!(!end(&mut bus, &[0x81, 0x01]));
+        assert!(end(&mut bus, &[0xF1, 0, 0]));
+        assert!(end(&mut bus, &[0xF2, 0, 0, 0, 0, 1, 2, 3]));
+        assert!(end(&mut bus, &[0xF4, 0, 0]));
+        assert!(!end(&mut bus, &[0x52, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!end(&mut bus, &[0x83, 0]));
+        assert!(!end(&mut bus, &[0x81, 0x00]));
+        assert!(!end(&mut bus, &[0xF1, 0, 0]));
     }
 }

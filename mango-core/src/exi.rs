@@ -94,6 +94,11 @@ impl Exi {
         }
     }
 
+    /// Channel `n`'s CSR as the CPU reads it (probes).
+    pub fn csr(&self, n: usize) -> u32 {
+        self.ch[n].csr
+    }
+
     /// Put a card in slot 0 (A) or 1 (B), raising the slot's EXTINT (a title watches for it).
     pub fn insert_card(&mut self, slot: usize, card: crate::card::CardImage) {
         self.cards[slot] = Some(card);
@@ -165,7 +170,9 @@ impl Exi {
                 // Deselecting a card ends its command (an erase or write takes effect).
                 if n < 2 && before == 1 << 7 && after != before {
                     if let Some(card) = &mut self.cards[n] {
-                        self.card_bus[n].end(card);
+                        if self.card_bus[n].end(card) {
+                            self.ch[n].csr |= csr::EXIINT;
+                        }
                     }
                 }
             }
