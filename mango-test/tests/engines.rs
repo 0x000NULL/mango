@@ -113,5 +113,10 @@ fn wind_waker_is_identical_under_run_fast() {
 
 #[test]
 fn melee_is_identical_under_run_fast() {
-    title("Super Smash Bros. Melee (v1.00)/Super Smash Bros. Melee (v1.00).iso", 1900, &["400:A", "700:A", "1300:START"]);
+    // titles.rs's melee_reaches_a_match: into a match on Great Bay by field 3900.
+    let presses = [
+        "400:A", "700:A", "1300:START", "1950:START", "2250:START:12", "2500:START:12", "2750:A:12", "3050:A:12",
+        "3310:SUP+SRIGHT:30", "3340:SUP:9", "3340:SRIGHT:5", "3370:A:8", "3420:START:8", "3760:SRIGHT:60",
+    ];
+    title("Super Smash Bros. Melee (v1.00)/Super Smash Bros. Melee (v1.00).iso", 3900, &presses);
 }
