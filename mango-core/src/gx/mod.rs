@@ -161,14 +161,17 @@ mod cp_sr {
     pub const UNDERFLOW: u16 = 1 << 1;
     pub const IDLE_READ: u16 = 1 << 2;
     pub const IDLE_COMMANDS: u16 = 1 << 3;
+    pub const BREAKPOINT: u16 = 1 << 4;
 }
 
 /// CP control register bits.
 mod cp_cr {
     pub const READ_ENABLE: u16 = 1 << 0;
+    pub const BREAKPOINT_IRQ: u16 = 1 << 1;
     pub const OVERFLOW_IRQ: u16 = 1 << 2;
     pub const UNDERFLOW_IRQ: u16 = 1 << 3;
     pub const LINK: u16 = 1 << 4;
+    pub const BREAKPOINT: u16 = 1 << 5;
 }
 
 /// PE interrupt status register bits (YAGCD 5.2, 100Ah).
@@ -297,6 +300,7 @@ impl Gx {
     pub fn cp_interrupt(&self) -> bool {
         (self.cp_sr & cp_sr::OVERFLOW != 0 && self.cp_cr & cp_cr::OVERFLOW_IRQ != 0)
             || (self.cp_sr & cp_sr::UNDERFLOW != 0 && self.cp_cr & cp_cr::UNDERFLOW_IRQ != 0)
+            || (self.cp_sr & cp_sr::BREAKPOINT != 0 && self.cp_cr & cp_cr::BREAKPOINT_IRQ != 0)
     }
 
     // ---- CP registers (0C000000h) ------------------------------------------------------------------
@@ -345,7 +349,14 @@ impl Gx {
         let f = &mut self.fifo;
         match off {
             0x00 => {}
-            0x02 => self.cp_cr = v,
+            0x02 => {
+                // The breakpoint's status holds while it and its interrupt stay enabled; clearing
+                // either acknowledges it (YAGCD 5.1; Metroid Prime clears bit 5, CLEAN-ROOM).
+                if v & cp_cr::BREAKPOINT == 0 || v & cp_cr::BREAKPOINT_IRQ == 0 {
+                    self.cp_sr &= !cp_sr::BREAKPOINT;
+                }
+                self.cp_cr = v;
+            }
             0x04 => {
                 // Clear register: bit 0 overflow, bit 1 underflow.
                 if v & 1 != 0 {
@@ -379,17 +390,36 @@ impl Gx {
         self.update_watermarks();
     }
 
-    /// Consume the FIFO between the read and write pointers.
+    /// With the breakpoint enabled, whether the read pointer has reached it. The FIFO is written
+    /// in 32-byte bursts (YAGCD 5.4.1.1) and the breakpoint is burst aligned, but our gather pipe
+    /// writes each store at once, so the GP may already be inside the burst at the breakpoint,
+    /// which it would not have read yet: that counts as reached.
+    fn at_breakpoint(&self) -> bool {
+        self.cp_cr & cp_cr::BREAKPOINT != 0 && self.fifo.rp.wrapping_sub(self.fifo.bp) < 32
+    }
+
+    /// Consume the FIFO between the read and write pointers, stopping at an enabled breakpoint
+    /// (which sets SR bit 4; YAGCD 5.1).
     fn run_fifo(&mut self, ram: &mut [u8]) {
         if self.cp_cr & cp_cr::READ_ENABLE == 0 {
             return;
         }
         let mut guard = 0usize;
-        while self.fifo.rp != self.fifo.wp && guard < ram.len() {
+        loop {
+            if self.at_breakpoint() {
+                self.cp_sr |= cp_sr::BREAKPOINT;
+                return;
+            }
+            if self.fifo.rp == self.fifo.wp || guard >= ram.len() {
+                return;
+            }
             let (rp, wp, end, base) = (self.fifo.rp, self.fifo.wp, fifo_limit(self.fifo.end), self.fifo.base);
             // Up to the write pointer, or to the end of the buffer (where the PI's side wraps
-            // too).
-            let limit = if wp > rp { wp } else { end };
+            // too), or to an enabled breakpoint ahead.
+            let mut limit = if wp > rp { wp } else { end };
+            if self.cp_cr & cp_cr::BREAKPOINT != 0 && self.fifo.bp > rp && self.fifo.bp < limit {
+                limit = self.fifo.bp;
+            }
             let (s, e) = (rp as usize, (limit as usize).min(ram.len()));
             if s >= e {
                 break;
@@ -681,6 +711,34 @@ mod tests {
         assert_eq!(seen[0], (Primitive::Triangles, vec![[1.0, 2.0, 3.0]]));
         assert_eq!(seen[1], (Primitive::Points, vec![[4.0, 5.0, 6.0]]));
         assert_eq!(gx.cp_read16(0x38) as usize, 0x1000 + s.len());
+    }
+
+    #[test]
+    fn the_fifo_stops_at_an_enabled_breakpoint() {
+        let mut gx = Gx::new();
+        let mut ram = vec![0u8; 0x4000];
+        // NOPs, with a BP write at 1020h (the breakpoint).
+        ram[0x1020..0x1025].copy_from_slice(&bp(0x40, 0x1234));
+        for (o, v) in [(0x20, 0x1000), (0x24, 0x1FE0), (0x38, 0x1000), (0x34, 0x1000), (0x3C, 0x1020)] {
+            gx.cp_write16(o, v, &mut ram);
+        }
+        let on = cp_cr::READ_ENABLE | cp_cr::LINK;
+        gx.cp_write16(0x02, on | cp_cr::BREAKPOINT | cp_cr::BREAKPOINT_IRQ, &mut ram);
+        gx.pi_wrote(0x1040, &mut ram);
+        assert_eq!(gx.cp_read16(0x38), 0x1020);
+        assert_eq!(gx.cp_read16(0x00) & cp_sr::BREAKPOINT, cp_sr::BREAKPOINT);
+        assert!(gx.cp_interrupt());
+        assert_eq!(gx.state.bp[0x40], 0);
+        // Inside the burst at the breakpoint counts as reached (our gather pipe is not burst-wise).
+        gx.cp_write16(0x02, on, &mut ram);
+        assert!(!gx.cp_interrupt());
+        assert_eq!(gx.cp_read16(0x38), 0x1040);
+        assert_eq!(gx.state.bp[0x40], 0x1234);
+        gx.cp_write16(0x3C, 0x1020, &mut ram);
+        gx.cp_write16(0x02, on | cp_cr::BREAKPOINT | cp_cr::BREAKPOINT_IRQ, &mut ram);
+        assert!(!gx.cp_interrupt());
+        gx.cp_write16(0x38, 0x1030, &mut ram);
+        assert!(gx.cp_interrupt());
     }
 }
 
