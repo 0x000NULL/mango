@@ -17,6 +17,7 @@
 //! `PRESS=400:A,700:A,1300:START` scripts port 1 as mango-test's `--press` does (Melee).
 //! `PNG=out.png` writes the last frame, `SHOTS=<prefix>:<every>` one every so many fields before
 //! the measured ones (with `sw`; no renderer leaves the XFB unwritten).
+//! `WARM=fast` runs the fields before the measured ones on `Cpu::run_fast` (the same machine).
 //! `IDLE=80307ef4:3` skips a spin loop in `step`, `hist`, `split` and `lite` (`Idle`).
 
 use mango_core::Gamecube;
@@ -241,6 +242,12 @@ fn main() -> anyhow::Result<()> {
         Err(_) => Vec::new(),
     };
     let mut idle = Idle::from_env()?;
+    // The engines run the same machine, so the fields before the measured ones may run on the
+    // fast loop whatever MANGO_ENGINE measures.
+    let measured_engine = gc.engine;
+    if std::env::var("WARM").is_ok_and(|v| v == "fast") {
+        gc.engine = mango_core::Engine::Fast;
+    }
     let shots = std::env::var("SHOTS").ok().and_then(|v| v.rsplit_once(':').map(|(p, n)| (p.to_string(), n.parse::<u64>().unwrap_or(300))));
     for _ in 0..fields - measured {
         run_field(&mut gc, &presses)?;
@@ -250,6 +257,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
     }
+    gc.engine = measured_engine;
     let (c0, x0) = (gc.cpu.cycles, gc.cpu.exception_counts);
     let start = Instant::now();
     match mode {
