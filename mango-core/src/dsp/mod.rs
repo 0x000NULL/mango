@@ -121,10 +121,11 @@ const READY_AFTER_INIT: &[u64] = &[0x1997_EE43_D0E0_9515];
 /// that is not a command reply, so ours is F355FF00h (CLEAN-ROOM).
 pub const READY_MAIL: u32 = 0xF355_FF00;
 
-/// Pikmin's microcode, by hash (CLEAN-ROOM "The DSP"). It shares
-/// Wind Waker's voice blocks and its 81h/82h but frames commands by their opcode, not a count,
-/// renders a sub-frame for each plain 0 mail and answers that with DSPINT alone.
-const PIKMIN_UCODES: &[u64] = &[0xD871_775D_FAA8_5A47];
+/// Pikmin's microcode and Luigi's Mansion's, by hash (CLEAN-ROOM "The DSP"; Luigi's Mansion's
+/// library is Pikmin's, relocated). It shares Wind Waker's voice
+/// blocks and its 81h/82h but frames commands by their opcode, not a count, renders a sub-frame
+/// for each plain 0 mail and answers that with DSPINT alone.
+const PIKMIN_UCODES: &[u64] = &[0xD871_775D_FAA8_5A47, 0xEB58_32FE_28D2_3EF5];
 
 /// Pikmin's commands and their words, by opcode. Others are taken as one word.
 fn pikmin_words(op: u32) -> u32 {
