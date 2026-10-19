@@ -24,7 +24,7 @@ fn main() -> anyhow::Result<()> {
     let mut by_high: BTreeMap<u16, u64> = BTreeMap::new();
     let (mut dma_hi, mut dma_lo) = (0u32, 0u32);
     let mut dma_setups: BTreeMap<(u32, u32), u64> = BTreeMap::new();
-    let mut di_cmd0 = 0u32;
+    let mut di_cmd = [0u32; 3];
     let mut csr_writes: BTreeMap<u16, u64> = BTreeMap::new();
     // Samples of the played blocks: in all, at full scale (i16::MIN or MAX), and at 30000 or more.
     let (mut played, mut full, mut near) = (0u64, 0u64, 0u64);
@@ -81,9 +81,11 @@ fn main() -> anyhow::Result<()> {
                 }
                 0x0C00_6C00 => println!("field {f}: AICR <- {:08x}", acc.value),
                 0x0C00_6C04 => println!("field {f}: AIVR <- {:08x}", acc.value),
-                0x0C00_6008 => di_cmd0 = acc.value,
-                0x0C00_601C if acc.value & 1 != 0 && (0xE1..=0xE4).contains(&(di_cmd0 >> 24)) => {
-                    println!("field {f}: DI stream command {di_cmd0:08x}")
+                0x0C00_6008 => di_cmd[0] = acc.value,
+                0x0C00_600C => di_cmd[1] = acc.value,
+                0x0C00_6010 => di_cmd[2] = acc.value,
+                0x0C00_601C if acc.value & 1 != 0 && (0xE1..=0xE4).contains(&(di_cmd[0] >> 24)) => {
+                    println!("field {f}: DI stream command {:08x} {:08x} {:08x}", di_cmd[0], di_cmd[1], di_cmd[2])
                 }
                 _ => {}
             }
