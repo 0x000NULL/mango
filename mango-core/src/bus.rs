@@ -261,6 +261,7 @@ impl Bus {
         r.section(b"SI  ", |r| self.si.get(r))?;
         r.section(b"DI  ", |r| self.di.get(r))?;
         r.section(b"GX  ", |r| self.gx.get(r))?;
+        self.gx.loaded();
         r.section(b"AI  ", |r| self.ai.get(r))?;
         r.section(b"BUS ", |r| {
             self.io32_high.get(r)?;

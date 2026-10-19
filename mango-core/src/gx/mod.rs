@@ -206,6 +206,11 @@ pub struct Gx {
     pub pe_token: u16,
     /// Bytes of a command not yet complete (the stream arrives in pieces).
     pending: Vec<u8>,
+    /// The bytes `pending` must reach before its command can run (0: not known; not kept in a
+    /// state, so a loaded one parses once to learn it again).
+    need: usize,
+    /// The FIFO chunk being run, reused.
+    chunk: Vec<u8>,
     /// Commands and primitives executed (diagnostics).
     pub commands: u64,
     pub primitives: u64,
@@ -235,6 +240,8 @@ impl Gx {
             pe_isr: 0,
             pe_token: 0,
             pending: Vec::new(),
+            need: 0,
+            chunk: Vec::new(),
             commands: 0,
             primitives: 0,
             vertices: 0,
@@ -425,10 +432,13 @@ impl Gx {
                 break;
             }
             self.land(ram, s as u32, (e - s) as u32);
-            let chunk = ram[s..e].to_vec();
+            let mut chunk = std::mem::take(&mut self.chunk);
+            chunk.clear();
+            chunk.extend_from_slice(&ram[s..e]);
             guard += chunk.len();
             self.fifo.rp = if limit == end && wp <= rp { base } else { limit };
             self.feed(&chunk, ram);
+            self.chunk = chunk;
         }
     }
 
@@ -456,13 +466,53 @@ impl Gx {
 
     // ---- the command stream ----------------------------------------------------------------------
 
-    /// Bytes of the command stream (from the FIFO); incomplete commands wait for the rest.
+    /// Bytes of the command stream (from the FIFO); incomplete commands wait for the rest,
+    /// without being parsed again until enough has arrived.
     pub fn feed(&mut self, bytes: &[u8], ram: &mut [u8]) {
-        let mut buf = std::mem::take(&mut self.pending);
-        buf.extend_from_slice(bytes);
-        let used = self.execute(&buf, ram, 0);
-        buf.drain(..used);
-        self.pending = buf;
+        if self.pending.is_empty() {
+            let used = self.execute(bytes, ram, 0);
+            self.pending.extend_from_slice(&bytes[used..]);
+        } else {
+            self.pending.extend_from_slice(bytes);
+            if self.pending.len() < self.need {
+                return;
+            }
+            let mut buf = std::mem::take(&mut self.pending);
+            let used = self.execute(&buf, ram, 0);
+            buf.drain(..used);
+            self.pending = buf;
+        }
+        if !self.pending.is_empty() {
+            let pending = std::mem::take(&mut self.pending);
+            self.need = self.command_len(&pending).unwrap_or(3);
+            self.pending = pending;
+        }
+    }
+
+    /// A state was loaded: what the command in progress needs is not known.
+    pub fn loaded(&mut self) {
+        self.need = 0;
+    }
+
+    /// The length of the command `data` starts with, or None until its count (bytes 1-2) has
+    /// arrived.
+    fn command_len(&mut self, data: &[u8]) -> Option<usize> {
+        let op = data[0];
+        let count = || (data.len() >= 3).then(|| u16::from_be_bytes([data[1], data[2]]) as usize);
+        Some(match op {
+            0x00 | 0x48 => 1,
+            0x08 => 6,
+            0x10 => 5 + 4 * (count()? + 1),
+            0x20 | 0x28 | 0x30 | 0x38 => 5,
+            0x40 => 9,
+            0x61 => 5,
+            0x80..=0xBF => 3 + count()? * vertex_size(&self.state.cp, (op & 7) as usize),
+            _ => {
+                // Unknown: skip the byte (and remember it, for diagnostics).
+                self.bad_opcode.get_or_insert(op);
+                1
+            }
+        })
     }
 
     /// Execute whole commands from `data`; returns the bytes used. `depth` bounds nested display
@@ -472,34 +522,10 @@ impl Gx {
         let be32 = |d: &[u8], i: usize| u32::from_be_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
         while at < data.len() {
             let op = data[at];
-            let left = data.len() - at;
-            let need = match op {
-                0x00 | 0x48 => 1,
-                0x08 => 6,
-                0x10 => {
-                    if left < 3 {
-                        return at;
-                    }
-                    let n = u16::from_be_bytes([data[at + 1], data[at + 2]]) as usize + 1;
-                    5 + 4 * n
-                }
-                0x20 | 0x28 | 0x30 | 0x38 => 5,
-                0x40 => 9,
-                0x61 => 5,
-                0x80..=0xBF => {
-                    if left < 3 {
-                        return at;
-                    }
-                    let n = u16::from_be_bytes([data[at + 1], data[at + 2]]) as usize;
-                    3 + n * vertex_size(&self.state.cp, (op & 7) as usize)
-                }
-                _ => {
-                    // Unknown: skip the byte (and remember it, for diagnostics).
-                    self.bad_opcode.get_or_insert(op);
-                    1
-                }
+            let Some(need) = self.command_len(&data[at..]) else {
+                return at;
             };
-            if left < need {
+            if data.len() - at < need {
                 return at;
             }
             let cmd = &data[at..at + need];
@@ -711,6 +737,26 @@ mod tests {
         assert_eq!(seen[0], (Primitive::Triangles, vec![[1.0, 2.0, 3.0]]));
         assert_eq!(seen[1], (Primitive::Points, vec![[4.0, 5.0, 6.0]]));
         assert_eq!(gx.cp_read16(0x38) as usize, 0x1000 + s.len());
+    }
+
+    #[test]
+    fn commands_split_anywhere_run_once_whole() {
+        // An XF load of two words, a BP write and a NOP, fed in every split of one and two bytes.
+        let mut s = vec![0x10, 0x00, 0x01, 0x00, 0x20, 0, 0, 0, 7, 0, 0, 0, 9];
+        s.extend(bp(0x40, 0x0055));
+        s.push(0x00);
+        for step in [1, 2, 5, s.len()] {
+            let mut gx = Gx::new();
+            let mut ram = vec![0u8; 0x100];
+            for (i, c) in s.chunks(step).enumerate() {
+                gx.feed(c, &mut ram);
+                if (i + 1) * step < 13 {
+                    assert_eq!(gx.commands, 0, "step {step}");
+                }
+            }
+            assert_eq!((gx.commands, gx.state.xf[0x20], gx.state.xf[0x21], gx.state.bp[0x40]), (3, 7, 9, 0x55), "step {step}");
+            assert!(gx.pending.is_empty());
+        }
     }
 
     #[test]
