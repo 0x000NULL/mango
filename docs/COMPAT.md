@@ -47,6 +47,10 @@ Exclusions, each a place where the Gekko differs from IEEE/TestFloat by its manu
 
 ## Exit titles (`MANGO_ROMS`)
 
+Known limit (2026-10-19): DVD audio streaming (DI E1h-E4h, mixed by the AI) is accepted and
+ignored, so streamed music is silent (F-Zero GX sends E1010000h at field 199); M5 models it once a
+title's audio needs it.
+
 Known limit (2026-10-19): the IPL mask ROM holds only our substitute ANSI font (CLEAN-ROOM "The
 substitute IPL font"). Its SJIS font reads as zeros, so a Japanese disc that draws the system
 font from the ROM gets none (to do when a title needs it, from X.Org's public-domain k14).

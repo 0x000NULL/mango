@@ -50,3 +50,6 @@ path = "perf/gpudiff.rs"
 name = "audioprobe"
 path = "perf/audioprobe.rs"
 
+[[example]]
+name = "lastpc"
+path = "perf/lastpc.rs"
