@@ -1,6 +1,7 @@
-//! The AX microcode, HLE (Melee's, 22f550c4a656ede8). The protocol and layouts come from how the
-//! game's audio code drives the DSP (CLEAN-ROOM "AX"), and the arithmetic is our own: the
-//! microcode is never read, so the sound is right to the ear, not bit-exact.
+//! The AX microcode family, HLE (Melee's 22f550c4a656ede8 and F-Zero GX's 78b0d72937588197: `Rev`).
+//! The protocol and layouts come from black-box testing and from how the games' audio code drives
+//! the DSP (CLEAN-ROOM "AX"), and the arithmetic is our own: the microcode is never read, so the sound
+//! is right to the ear, not bit-exact.
 //!
 //! A command list is a run of big-endian 16-bit words, each command an id and its arguments
 //! (32-bit addresses as two words, high first). One list is one frame: 160 samples at 32 kHz
@@ -17,6 +18,17 @@ use super::adpcm;
 
 /// Samples in a frame.
 pub const FRAME: usize = 160;
+
+/// The library revisions we know, by what their lists and parameter blocks need (CLEAN-ROOM "AX").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rev {
+    /// Melee's: PB+0Ch's mixer flags are groups (bit 0 AUX A, bit 1 AUX B, bit 2 surround).
+    Melee,
+    /// F-Zero GX's: a flag a channel (main L/R/S 1/2/4, AUX A 10h/20h/80h, AUX B 200h/400h/1000h),
+    /// command 12h each frame (four words), a
+    /// parameter block of ECh bytes (the first C0h as Melee's; we follow +0 and write back C0h).
+    FZero,
+}
 
 /// The buses, in the order the click-removal entries (command 00h) and PB+52h..62h use: main,
 /// AUX A, AUX B, each left, right, surround.
@@ -95,7 +107,7 @@ fn phys(a: u32) -> usize {
 
 /// Run the command list at `list` against RAM and ARAM, writing what the DSP writes. Returns the
 /// RAM ranges written, for the caller to mark.
-pub fn run_list(list: u32, ram: &mut [u8], aram: &[u8], written: &mut Vec<(u32, u32)>) -> ListReport {
+pub fn run_list(list: u32, rev: Rev, ram: &mut [u8], aram: &[u8], written: &mut Vec<(u32, u32)>) -> ListReport {
     let mut buses = [[0i32; FRAME]; BUSES];
     let mut report = ListReport::default();
     let mut at = phys(list);
@@ -128,7 +140,7 @@ pub fn run_list(list: u32, ram: &mut [u8], aram: &[u8], written: &mut Vec<(u32, 
                 addr(ram, &mut at);
             }
             0x02 => first_pb = addr(ram, &mut at),
-            0x03 => report.voices += mix_voices(first_pb, ram, aram, &mut buses, written),
+            0x03 => report.voices += mix_voices(first_pb, rev, ram, aram, &mut buses, written),
             // AUX A (04h) and AUX B (05h; 10h in mode 4): the send buffer the DSP fills and the
             // return buffer it adds back into main, each three channels of 160 32-bit samples.
             0x04 | 0x05 | 0x10 => {
@@ -160,6 +172,9 @@ pub fn run_list(list: u32, ram: &mut [u8], aram: &[u8], written: &mut Vec<(u32, 
                 }
                 written.push((out as u32, 4 * FRAME as u32));
             }
+            // F-Zero GX's every frame: 8000h, 000Ah and a table's address (inference: a limiter's
+            // curve). Not modelled: its words are skipped (our choice).
+            0x12 if rev == Rev::FZero => at += 8,
             0x0F => break,
             other => {
                 report.unknown_command = Some(other);
@@ -171,7 +186,7 @@ pub fn run_list(list: u32, ram: &mut [u8], aram: &[u8], written: &mut Vec<(u32, 
 }
 
 /// Mix every running voice of the PB chain from `first` into the buses. Returns how many ran.
-fn mix_voices(first: u32, ram: &mut [u8], aram: &[u8], buses: &mut [[i32; FRAME]; BUSES], written: &mut Vec<(u32, u32)>) -> u32 {
+fn mix_voices(first: u32, rev: Rev, ram: &mut [u8], aram: &[u8], buses: &mut [[i32; FRAME]; BUSES], written: &mut Vec<(u32, u32)>) -> u32 {
     let mut ran = 0;
     let mut next = first;
     // At most 64 voices (observed); also stops a chain that loops on itself.
@@ -188,7 +203,7 @@ fn mix_voices(first: u32, ram: &mut [u8], aram: &[u8], buses: &mut [[i32; FRAME]
             continue;
         }
         let mut v = Voice::read(&block);
-        v.mix(aram, buses);
+        v.mix(rev, aram, buses);
         v.write(&mut block);
         ram[at..at + pb::SIZE].copy_from_slice(&block);
         written.push((at as u32, pb::SIZE as u32));
@@ -309,18 +324,22 @@ impl Voice {
 
     /// One frame: resample to 32 kHz by the 16.16 ratio (a Catmull-Rom cubic over the last four
     /// source samples), apply the voice's volume and each bus's, ramping them per sample.
-    fn mix(&mut self, aram: &[u8], buses: &mut [[i32; FRAME]; BUSES]) {
-        // The groups the mixer flags enable (observed: bit 0 AUX A, bit 1 AUX B, bit 2 surround);
-        // main left and right always.
-        let flags = self.mixer_flags;
-        let on = |k: usize| match k {
-            0 | 1 => true,
-            2 | 3 => flags & 1 != 0,
-            4 | 5 => flags & 2 != 0,
-            _ => flags & 4 != 0,
-        };
+    fn mix(&mut self, rev: Rev, aram: &[u8], buses: &mut [[i32; FRAME]; BUSES]) {
         // PB pair k (main L, main R, A L, A R, B L, B R, S, A S, B S) -> our bus index.
         const BUS_OF_PAIR: [usize; BUSES] = [0, 1, 3, 4, 6, 7, 2, 5, 8];
+        // The pairs the mixer flags enable. Melee's are groups (observed: bit 0 AUX A, bit 1 AUX
+        // B, bit 2 surround; main left and right always); F-Zero GX's a bit a channel.
+        const FZERO_BIT: [u16; BUSES] = [0x1, 0x2, 0x10, 0x20, 0x200, 0x400, 0x4, 0x80, 0x1000];
+        let flags = self.mixer_flags;
+        let on = |k: usize| match rev {
+            Rev::Melee => match k {
+                0 | 1 => true,
+                2 | 3 => flags & 1 != 0,
+                4 | 5 => flags & 2 != 0,
+                _ => flags & 4 != 0,
+            },
+            Rev::FZero => flags & FZERO_BIT[k] != 0,
+        };
         let ratio = self.ratio.min(0x4_0000);
         for i in 0..FRAME {
             while self.frac >= 0x1_0000 {
@@ -404,7 +423,7 @@ mod tests {
         pcm_voice(&mut ram, 0x1000, 0, 399, false);
         list(&mut ram, &[0x02, 0, 0x1000, 0x03, 0x0E, 0, 0x500, 0, OUT, 0x0F]);
         let mut written = Vec::new();
-        let rep = run_list(0, &mut ram, &aram, &mut written);
+        let rep = run_list(0, Rev::Melee, &mut ram, &aram, &mut written);
         assert_eq!(rep, ListReport { voices: 1, unknown_command: None });
         // At 1:1 the output runs three source samples behind (the cubic sits between the middle
         // two of the last four) and a straight line stays straight: out i = source i - 3.
@@ -425,7 +444,7 @@ mod tests {
         pcm_voice(&mut ram, 0x1100, 0, 9, true);
         w32(&mut ram, 0x1000 + pb::NEXT, 0x1100);
         list(&mut ram, &[0x02, 0, 0x1000, 0x03, 0x0F]);
-        run_list(0, &mut ram, &aram, &mut Vec::new());
+        run_list(0, Rev::Melee, &mut ram, &aram, &mut Vec::new());
         assert_eq!(r16(&ram, 0x1000 + pb::STATE), 0, "stopped");
         assert_eq!(r16(&ram, 0x1100 + pb::STATE), 1, "still running");
         // 159 samples taken from a 10-sample loop.
@@ -466,7 +485,7 @@ mod tests {
             w32(&mut ram, 0x4000 + 0x280 + 4 * i, 7);
         }
         list(&mut ram, &[0x02, 0, 0x1000, 0x03, 0x04, 0, 0x3000, 0, 0x4000, 0x0E, 0, 0x500, 0, OUT, 0x0F]);
-        run_list(0, &mut ram, &aram, &mut Vec::new());
+        run_list(0, Rev::Melee, &mut ram, &aram, &mut Vec::new());
         assert_eq!(r32(&ram, 0x3000 + 4 * 100) as i32, 1000, "AUX A L sent");
         assert_eq!(r32(&ram, 0x3000 + 0x280 + 4 * 100), 0, "AUX A R silent");
         assert_eq!(out(&ram, 100), (500, 1007), "the return lands on main");
@@ -479,16 +498,38 @@ mod tests {
         w32(&mut ram, 0x5000 + 6, 1600);
         w16(&mut ram, 0x5000 + 10, (-10i16) as u16);
         list(&mut ram, &[0x00, 0, 0x5000, 0x0E, 0, 0x500, 0, OUT, 0x0F]);
-        run_list(0, &mut ram, &aram, &mut Vec::new());
+        run_list(0, Rev::Melee, &mut ram, &aram, &mut Vec::new());
         assert_eq!(out(&ram, 0), (0, 1600));
         assert_eq!(out(&ram, 159), (0, 10));
+    }
+
+    /// F-Zero GX's revision: command 12h's words are skipped, and its flags enable a channel each
+    /// (here 4001h: main left only; Melee's reading would also turn on AUX A).
+    #[test]
+    fn fzero_lists_skip_12h_and_gate_by_channel() {
+        let (mut ram, mut aram) = machine();
+        for i in 0..400 {
+            aram[2 * i..2 * i + 2].copy_from_slice(&1000i16.to_be_bytes());
+        }
+        pcm_voice(&mut ram, 0x1000, 0, 399, false);
+        w16(&mut ram, 0x1000 + pb::MIXER_FLAGS, 0x4001);
+        w16(&mut ram, 0x1000 + pb::MIX + 8, 0x8000); // AUX A L, not enabled
+        let words = [0x02, 0, 0x1000, 0x03, 0x12, 0x8000, 0x000A, 0x8012, 0x4800, 0x04, 0, 0x3000, 0, 0x4000, 0x0E, 0, 0x500, 0, OUT, 0x0F];
+        list(&mut ram, &words);
+        let report = run_list(0, Rev::FZero, &mut ram, &aram, &mut Vec::new());
+        assert_eq!(report.unknown_command, None);
+        assert_eq!(out(&ram, 100).1, 0, "main R off (flag 2 clear)");
+        assert_ne!(out(&ram, 100).0, 0, "main L on");
+        assert_eq!(r32(&ram, 0x3000 + 4 * 100), 0, "AUX A L off");
+        list(&mut ram, &words);
+        assert_eq!(run_list(0, Rev::Melee, &mut ram, &aram, &mut Vec::new()).unknown_command, Some(0x12), "Melee's knows no 12h");
     }
 
     #[test]
     fn an_unknown_command_stops_the_list() {
         let (mut ram, aram) = machine();
         list(&mut ram, &[0x7777, 0x0E]);
-        assert_eq!(run_list(0, &mut ram, &aram, &mut Vec::new()).unknown_command, Some(0x7777));
+        assert_eq!(run_list(0, Rev::Melee, &mut ram, &aram, &mut Vec::new()).unknown_command, Some(0x7777));
     }
 
     #[test]

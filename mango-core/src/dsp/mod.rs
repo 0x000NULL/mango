@@ -93,6 +93,8 @@ pub struct Dsp {
     pub written: Vec<(u32, u32)>,
     /// The first unknown AX command met (logged once; not state).
     pub ax_unknown: Option<u16>,
+    /// An unknown microcode taken for AX (logged once; not state).
+    pub ax_guessed: Option<u64>,
 }
 
 /// A DSP task as the boot mails describe it.
@@ -143,7 +145,11 @@ fn pikmin_words(op: u32) -> u32 {
 const PIKMIN_RENDER_SAMPLES: u64 = 20;
 
 /// AX microcodes, by hash: Melee's.
-const AX_UCODES: &[u64] = &[0x22F5_50C4_A656_EDE8];
+const AX_UCODES: &[(u64, ax::Rev)] = &[(0x22F5_50C4_A656_EDE8, ax::Rev::Melee), (0x78B0_D729_3758_8197, ax::Rev::FZero)];
+
+/// The AX revision for an unknown microcode that speaks AX's protocol (its lists by BABExxxxh and
+/// an address): the latest we know (2026-10-19), logged once and listed in COMPAT.
+const AX_FALLBACK: ax::Rev = ax::Rev::FZero;
 
 /// The DSP handing the CPU back its turn (the task manager's DSP interrupt handler calls the
 /// task's resume callback, task+2Ch, for this mail).
@@ -226,6 +232,7 @@ impl Dsp {
             switch: None,
             card_cmd: false,
             ax_unknown: None,
+            ax_guessed: None,
 
             task: Task::default(),
         }
@@ -588,14 +595,14 @@ impl Dsp {
     /// Melee's AX protocol (the library mails BABE0180h, then the command list's
     /// address; the task's resume callback, reached by DCD10001h, hands over the next
     /// list or marks the DSP free). The list runs at once (`ax::run_list`) and is answered.
-    fn ax_mail(&mut self, mail: u32, ram: &mut [u8]) {
+    fn ax_mail(&mut self, mail: u32, rev: ax::Rev, ram: &mut [u8]) {
         if mail >> 16 == 0xBABE {
             self.ax_header = Some(mail);
             return;
         }
         if self.ax_header.take().is_some() {
             self.ax_lists += 1;
-            let report = ax::run_list(mail, ram, &self.aram, &mut self.written);
+            let report = ax::run_list(mail, rev, ram, &self.aram, &mut self.written);
             if let (Some(c), None) = (report.unknown_command, self.ax_unknown) {
                 eprintln!("dsp: AX list {mail:08x}: unknown command {c:04x}; the rest of the list is skipped");
                 self.ax_unknown = Some(c);
@@ -604,6 +611,23 @@ impl Dsp {
             // unlock's); alone, it answers CDD10003h and calls the resume callback all the same.
             self.yield_to_cpu(TASK_YIELD_MAIL);
         }
+    }
+
+    /// The AX revision this mail is for: a known AX microcode's, or for an unknown one whose mail
+    /// is AX's (BABExxxxh, or the list address after it) the fallback, logged once.
+    fn ax_rev(&mut self, mail: u32) -> Option<ax::Rev> {
+        let h = self.task.ucode_hash.filter(|_| self.task.started > 0)?;
+        if let Some(&(_, rev)) = AX_UCODES.iter().find(|&&(k, _)| k == h) {
+            return Some(rev);
+        }
+        if self.known_ucode(h) || (mail >> 16 != 0xBABE && self.ax_header.is_none()) {
+            return None;
+        }
+        if self.ax_guessed != Some(h) {
+            eprintln!("dsp: unknown AX revision {h:016x}, using {AX_FALLBACK:?}'s");
+            self.ax_guessed = Some(h);
+        }
+        Some(AX_FALLBACK)
     }
 
     /// A yield or finish, with DSPINT; the task manager's answer comes next.
@@ -654,7 +678,7 @@ impl Dsp {
     }
 
     fn known_ucode(&self, h: u64) -> bool {
-        AX_UCODES.contains(&h) || READY_AFTER_INIT.contains(&h) || PIKMIN_UCODES.contains(&h) || self.is_card_unlock_task(h)
+        AX_UCODES.iter().any(|&(k, _)| k == h) || READY_AFTER_INIT.contains(&h) || PIKMIN_UCODES.contains(&h) || self.is_card_unlock_task(h)
     }
 
     /// The card unlock's task: its hash and the task's shape (length, DSP address, init vector).
@@ -717,8 +741,8 @@ impl Dsp {
             self.pikmin_mail(mail, ram, now, rate32);
             return;
         }
-        if self.task.started > 0 && self.task.ucode_hash.is_some_and(|h| AX_UCODES.contains(&h)) {
-            self.ax_mail(mail, ram);
+        if let Some(rev) = self.ax_rev(mail) {
+            self.ax_mail(mail, rev, ram);
             return;
         }
         if self.task.started > 0 && self.task.ucode_hash.is_some_and(|h| self.is_card_unlock_task(h)) {
@@ -886,7 +910,7 @@ mod tests {
         let mut ram = vec![0u8; 0x1000];
         // An empty list (0Fh) at 800h.
         ram[0x800..0x802].copy_from_slice(&0x000Fu16.to_be_bytes());
-        d.task.ucode_hash = Some(AX_UCODES[0]);
+        d.task.ucode_hash = Some(AX_UCODES[0].0);
         d.task.started = 1;
         mail(&mut d, &mut ram, 0xBABE_0180);
         mail(&mut d, &mut ram, 0x8000_0800);
@@ -900,6 +924,24 @@ mod tests {
         assert_eq!(d.ax_lists, 2);
     }
 
+    /// An unknown microcode whose first mail is AX's runs as the fallback revision (and is taken
+    /// for AX no sooner); one that mails something else is left alone.
+    #[test]
+    fn an_unknown_microcode_speaking_ax_runs_as_ax() {
+        let mut d = Dsp::new();
+        let mut ram = vec![0u8; 0x1000];
+        ram[0x800..0x802].copy_from_slice(&0x000Fu16.to_be_bytes());
+        d.task.ucode_hash = Some(0x1234);
+        d.task.started = 1;
+        mail(&mut d, &mut ram, 0x8000_0800);
+        assert_eq!((d.ax_lists, take(&mut d)), (0, None), "not AX's mail");
+        mail(&mut d, &mut ram, 0xBABE_0180);
+        mail(&mut d, &mut ram, 0x8000_0800);
+        assert_eq!(d.ax_lists, 1);
+        assert_eq!(d.ax_guessed, Some(0x1234));
+        assert_eq!(take(&mut d), Some(TASK_YIELD_MAIL & 0x7FFF_FFFF));
+    }
+
     /// A task added while AX runs (Melee's card unlock): at AX's yield the task manager switches
     /// to the new task (never run: zeros after its init vector), which greets; when it finishes,
     /// back to AX with its save area, which resumes.
@@ -909,7 +951,7 @@ mod tests {
         let mut ram = vec![0u8; 0x2000];
         ram[0x800..0x802].copy_from_slice(&0x000Fu16.to_be_bytes());
         ram[0x1040..0x11A0].fill(0x77); // the new task's IRAM image
-        d.task.ucode_hash = Some(AX_UCODES[0]);
+        d.task.ucode_hash = Some(AX_UCODES[0].0);
         d.task.started = 1;
         mail(&mut d, &mut ram, 0xBABE_0180);
         mail(&mut d, &mut ram, 0x8000_0800);
