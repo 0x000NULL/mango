@@ -5,6 +5,8 @@
 //! our own executable memory (`exec`).
 
 #[cfg(not(target_os = "ios"))]
+mod emit;
+#[cfg(not(target_os = "ios"))]
 pub mod exec;
 #[cfg(not(target_os = "ios"))]
 mod jit;

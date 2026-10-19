@@ -31,7 +31,7 @@ fn rc(op: u32) -> bool {
 
 /// MASK(mb, me) for the rotate instructions (PEM 4.2.1.4), in IBM bit numbering.
 #[inline]
-pub(crate) fn rot_mask(mb: u32, me: u32) -> u32 {
+pub fn rot_mask(mb: u32, me: u32) -> u32 {
     let a = u32::MAX >> mb;
     let b = u32::MAX << (31 - me);
     if mb <= me { a & b } else { a | b }
