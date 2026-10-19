@@ -15,7 +15,7 @@ pub mod softfloat;
 #[cfg(test)]
 mod tests;
 
-pub use fast::Fast;
+pub use fast::{Compiled, Fast, Ran};
 pub use fp::{double_to_single, single_to_double};
 pub use fpu::fpscr;
 pub use interp::{HID0_DCE, HID0_ICE};

@@ -59,6 +59,33 @@ struct Idle {
     last: Option<(u64, u64, [u32; IDLE_REGS], u32)>,
 }
 
+/// What a compiled-code engine did at an instruction boundary (`Compiled::run`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ran {
+    /// Nothing compiled here (or it would pass the horizon): interpret one instruction.
+    Nothing,
+    /// Ran compiled code; the loop goes on from the new PC.
+    Ran,
+    /// Ran compiled code that ended where a poll is due (a hardware access, an MSR change).
+    Poll,
+}
+
+/// A compiled-code engine plugged into `run_fast`'s unpolled runs (mango-jit). It must run the
+/// same machine as `execute`, never pass `horizon`, never run an instruction `needs_step` names,
+/// and stop as soon as a poll is due (`Cpu::step_unpolled` says when).
+pub trait Compiled: Send {
+    /// At `cpu.pc`, fetched from physical `pa` (through the BATs or real mode): run compiled
+    /// code if there is some. `check` is the interrupt sources at the run's start when
+    /// `Fast::check` is on (`Cpu::check_unpolled` before each instruction).
+    fn run(&mut self, cpu: &mut Cpu, bus: &mut Bus, pa: u32, horizon: u64, check: Option<u32>) -> Result<Ran, Halt>;
+    /// Drop everything compiled (a save state loaded).
+    fn flush(&mut self, bus: &mut Bus);
+    /// Blocks compiled and blocks run so far (diagnostics and tests).
+    fn counts(&self) -> (u64, u64) {
+        (0, 0)
+    }
+}
+
 impl Fast {
     /// Forget every cached analysis (after a save state loads; all of it would be rechecked
     /// anyway).
@@ -111,6 +138,17 @@ impl Cpu {
     /// `run` without the per-instruction polling, and with idle loops skipped (module docs).
     /// The same instructions, interrupts and cycles as `run`.
     pub fn run_fast(&mut self, bus: &mut Bus, until: u64, fast: &mut Fast) -> Result<(), Halt> {
+        self.run_compiled(bus, until, fast, None)
+    }
+
+    /// `run_fast` with compiled code (`Compiled`) run wherever it has some.
+    pub fn run_compiled(
+        &mut self,
+        bus: &mut Bus,
+        until: u64,
+        fast: &mut Fast,
+        mut jit: Option<&mut (dyn Compiled + 'static)>,
+    ) -> Result<(), Halt> {
         while self.cycles < until {
             bus.events_dirty = false;
             let msr = self.msr;
@@ -118,14 +156,53 @@ impl Cpu {
             if bus.events_dirty || self.msr != msr {
                 continue;
             }
-            self.unpolled(bus, until, fast)?;
+            self.unpolled(bus, until, fast, jit.as_deref_mut())?;
         }
         Ok(())
     }
 
+    /// One instruction as an unpolled run executes it: `op`, fetched at `self.pc`. Returns
+    /// whether a poll is now due (a hardware access, or the MSR is no longer `msr`).
+    #[inline(always)]
+    pub fn step_unpolled(&mut self, bus: &mut Bus, op: u32, msr: u32) -> Result<bool, Halt> {
+        let pc = self.pc;
+        bus.now = self.cycles;
+        self.pc = pc.wrapping_add(4);
+        self.cycles += 1;
+        self.execute(bus, pc, op)?;
+        Ok(bus.events_dirty || self.msr != msr)
+    }
+
+    /// Whether `op` must run on `step` rather than inside an unpolled run (`needs_step`).
+    pub fn needs_step(op: u32) -> bool {
+        needs_step(op)
+    }
+
+    /// The fetch translation an unpolled run uses: real mode or an IBAT, without side effects
+    /// (None where `step` must translate: the page table, a protection fault, not RAM).
+    pub fn fetch_quiet(&self, bus: &Bus, ea: u32) -> Option<u32> {
+        let pa = if self.msr & super::msr::IR == 0 {
+            ea
+        } else {
+            Self::bat_translate(&self.ibat, self.msr & super::msr::PR != 0, ea).filter(|&(_, attrs)| attrs & 3 != 0)?.0
+        };
+        (bus.is_memory(pa & !0xFFF) && bus.is_memory(pa | 0xFFF)).then_some(pa)
+    }
+
+    /// Whether `head..=tail` (closed by a branch back at `tail`) has the idle shape the fast
+    /// loop skips: compiled code leaves such loops to it.
+    pub fn idle_shaped(&mut self, bus: &mut Bus, head: u32, tail: u32) -> bool {
+        tail >= head && tail - head < 4 * IDLE_MAX as u32 && self.idle_analyse(bus, head, tail).regs.is_some()
+    }
+
+    /// `Fast::check`'s test before an unpolled instruction (for compiled code).
+    pub fn check_unpolled(&mut self, bus: &mut Bus, sources: u32) {
+        self.check_quiet(bus, sources);
+    }
+
     /// Instructions up to the horizon with nothing polled. Returns to `run_fast` (which steps,
     /// so polls) at the horizon or as soon as anything could make a poll do something.
-    fn unpolled(&mut self, bus: &mut Bus, until: u64, fast: &mut Fast) -> Result<(), Halt> {
+    fn unpolled(&mut self, bus: &mut Bus, until: u64, fast: &mut Fast, mut jit: Option<&mut (dyn Compiled + 'static)>) -> Result<(), Halt> {
         let horizon = until.min(bus.next_event()).min(self.dec_event);
         fast.run += 1;
         let msr = self.msr;
@@ -145,6 +222,13 @@ impl Cpu {
                 match pa {
                     Some(pa) if bus.is_memory(pa & !0xFFF) && bus.is_memory(pa | 0xFFF) => page = (pc & !0xFFF, pa & !0xFFF),
                     _ => return Ok(()),
+                }
+            }
+            if let Some(j) = jit.as_deref_mut() {
+                match j.run(self, bus, page.1 | (pc & 0xFFF), horizon, fast.check.then_some(sources))? {
+                    Ran::Nothing => {}
+                    Ran::Ran => continue,
+                    Ran::Poll => return Ok(()),
                 }
             }
             let op = bus.read32(page.1 | (pc & 0xFFF));

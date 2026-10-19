@@ -6,11 +6,27 @@
 
 #[cfg(not(target_os = "ios"))]
 pub mod exec;
+#[cfg(not(target_os = "ios"))]
+mod jit;
+#[cfg(not(target_os = "ios"))]
+pub use jit::Jit;
 
-/// Whether this build can run the JIT on this target. False until the block compiler lands
-/// (M6 step 4), and on iOS for good.
+/// Whether this build can run the JIT on this target: x86-64 and aarch64, never on iOS.
 pub fn supported() -> bool {
-    false
+    cfg!(all(not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))
+}
+
+/// Give `gc` the JIT (`Engine::Jit` runs it; `Engine::Fast` and the interpreter ignore it).
+/// Where the platform has none, or it cannot start (no executable memory), the console runs on
+/// `run_fast` and the reason comes back.
+pub fn install(gc: &mut mango_core::Gamecube) -> Result<(), String> {
+    #[cfg(not(target_os = "ios"))]
+    if supported() {
+        gc.jit = Some(Box::new(Jit::new()?));
+        return Ok(());
+    }
+    let _ = gc;
+    Err("no JIT on this platform".into())
 }
 
 /// The host's code generator, Cranelift settings fixed for blocks: optimised for speed, no PIC

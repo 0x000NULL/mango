@@ -34,6 +34,9 @@ pub enum Engine {
     Interp,
     /// `Cpu::run_fast`: polling only where something can happen, idle loops skipped.
     Fast,
+    /// `run_fast` with the JIT's compiled blocks (`Gamecube::jit`, installed by mango-jit; plain
+    /// `Fast` where none is installed).
+    Jit,
 }
 
 impl Engine {
@@ -41,6 +44,7 @@ impl Engine {
     pub fn from_env() -> Engine {
         match std::env::var("MANGO_ENGINE").as_deref() {
             Ok("fast") => Engine::Fast,
+            Ok("jit") => Engine::Jit,
             _ => Engine::Interp,
         }
     }
@@ -56,6 +60,8 @@ pub struct Gamecube {
     pub engine: Engine,
     /// run_fast's caches and switches (not state).
     pub fast: cpu::Fast,
+    /// The compiled-code engine (mango-jit's, where the platform has one; not state).
+    pub jit: Option<Box<dyn cpu::Compiled>>,
 }
 
 impl Gamecube {
@@ -80,7 +86,7 @@ impl Gamecube {
     fn new(cpu: Cpu, bus: Bus, boot: BootInfo) -> Self {
         let mut fast = cpu::Fast::default();
         fast.idle_log = std::env::var("MANGO_IDLE_LOG").is_ok_and(|v| v == "1");
-        Gamecube { cpu, bus, boot, fields: 0, engine: Engine::from_env(), fast }
+        Gamecube { cpu, bus, boot, fields: 0, engine: Engine::from_env(), fast, jit: None }
     }
 
     /// Run to the start of the next video field (the VI's frame line 0 or the second field's first
@@ -92,6 +98,7 @@ impl Gamecube {
             match self.engine {
                 Engine::Interp => self.cpu.run(&mut self.bus, next)?,
                 Engine::Fast => self.cpu.run_fast(&mut self.bus, next, &mut self.fast)?,
+                Engine::Jit => self.cpu.run_compiled(&mut self.bus, next, &mut self.fast, self.jit.as_deref_mut())?,
             }
             let line = self.bus.vi.frame_line(next);
             self.bus.vi.start_line(line);
@@ -202,6 +209,9 @@ impl Gamecube {
         }
         self.bus.after_load();
         self.fast.clear();
+        if let Some(j) = &mut self.jit {
+            j.flush(&mut self.bus);
+        }
         Ok(())
     }
 

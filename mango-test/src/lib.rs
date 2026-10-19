@@ -149,6 +149,9 @@ pub fn boot(path: &Path) -> Result<Gamecube> {
     };
     let mut gc = gc.with_context(|| format!("booting {}", path.display()))?;
     mango_sw::install(&mut gc);
+    if gc.engine == mango_core::Engine::Jit {
+        mango_jit::install(&mut gc).map_err(anyhow::Error::msg)?;
+    }
     Ok(gc)
 }
 
