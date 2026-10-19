@@ -121,6 +121,26 @@ const READY_AFTER_INIT: &[u64] = &[0x1997_EE43_D0E0_9515];
 /// that is not a command reply, so ours is F355FF00h (CLEAN-ROOM).
 pub const READY_MAIL: u32 = 0xF355_FF00;
 
+/// Pikmin's microcode, by hash (CLEAN-ROOM "The DSP"). It shares
+/// Wind Waker's voice blocks and its 81h/82h but frames commands by their opcode, not a count,
+/// renders a sub-frame for each plain 0 mail and answers that with DSPINT alone.
+const PIKMIN_UCODES: &[u64] = &[0xD871_775D_FAA8_5A47];
+
+/// Pikmin's commands and their words, by opcode. Others are taken as one word.
+fn pikmin_words(op: u32) -> u32 {
+    match op {
+        0x81 => 5,
+        0x82 => 3,
+        0x8B | 0x8C => 2,
+        _ => 1,
+    }
+}
+
+/// How long Pikmin's DSP takes over a sub-frame, in samples at the audio DMA's rate (our choice:
+/// its CPU starts a frame only when an output buffer is free, so rendering just has to keep
+/// ahead of playback).
+const PIKMIN_RENDER_SAMPLES: u64 = 20;
+
 /// AX microcodes, by hash: Melee's.
 const AX_UCODES: &[u64] = &[0x22F5_50C4_A656_EDE8];
 
@@ -463,6 +483,12 @@ impl Dsp {
     /// 64 of the IRAM image) for the microcode HLE at M5.
     /// The booted task greets the CPU (and some microcodes follow with a mail of their own).
     fn task_started(&mut self) {
+        if self.is_pikmin() {
+            // Pikmin reads one mail after the boot and ignores its value; a DSPINT
+            // with no frame under way would end its audio thread.
+            self.send(TASK_INIT_MAIL);
+            return;
+        }
         self.send(TASK_INIT_MAIL);
         if self.task.ucode_hash.is_some_and(|h| READY_AFTER_INIT.contains(&h)) {
             self.send(READY_MAIL);
@@ -507,9 +533,55 @@ impl Dsp {
 
     pub fn zelda_request(&mut self) {
         self.zelda_request_at = u64::MAX;
+        if self.is_pikmin() {
+            // Pikmin's sub-frame is done: DSPINT alone (its handler reads no mail).
+            self.interrupt_cpu();
+            return;
+        }
         self.send(TASK_REQUEST_MAIL);
         self.send(READY_MAIL);
         self.interrupt_cpu();
+    }
+
+    fn is_pikmin(&self) -> bool {
+        self.task.started > 0 && self.task.ucode_hash.is_some_and(|h| PIKMIN_UCODES.contains(&h))
+    }
+
+    /// Pikmin's protocol (CLEAN-ROOM "The DSP"). A command's
+    /// opcode gives its length; the reply is any mail but 88881357h (its reply wait
+    /// skips that one), with no DSPINT, so ours is Wind Waker's F355h with the id. A plain 0 is
+    /// a sub-frame, answered later with DSPINT alone. 8Bh is the memory card
+    /// unlock: its parameter block is the card task's, answered the same way (the title reads
+    /// the output).
+    fn pikmin_mail(&mut self, mail: u32, ram: &mut [u8], now: u64, rate32: bool) {
+        if self.cmd_left == 0 && mail == 0 {
+            if self.zelda.subframe(ram, &self.aram, &mut self.written) {
+                self.zelda_request_at = now + sample_cycles(PIKMIN_RENDER_SAMPLES, rate32);
+            }
+            return;
+        }
+        if self.cmd_left == 0 {
+            self.cmd_left = pikmin_words(mail >> 24);
+            self.cmd_words.clear();
+        }
+        self.cmd_words.push(mail);
+        self.cmd_left -= 1;
+        if self.cmd_left > 0 {
+            return;
+        }
+        let words = std::mem::take(&mut self.cmd_words);
+        match words[0] >> 24 {
+            0x81 | 0x82 => self.zelda.command(&words, ram, &self.aram, &mut self.written),
+            0x8B => self.card_output(words[1], ram),
+            0x80 => {}
+            _ => {
+                if self.ax_unknown.is_none() {
+                    eprintln!("dsp: Pikmin's microcode: unknown command {:08x}", words[0]);
+                    self.ax_unknown = Some((words[0] >> 16) as u16);
+                }
+            }
+        }
+        self.send(REPLY_BASE | words[0] >> 16);
     }
 
     /// Melee's AX protocol (the library mails BABE0180h, then the command list's
@@ -581,7 +653,7 @@ impl Dsp {
     }
 
     fn known_ucode(&self, h: u64) -> bool {
-        AX_UCODES.contains(&h) || READY_AFTER_INIT.contains(&h) || self.is_card_unlock_task(h)
+        AX_UCODES.contains(&h) || READY_AFTER_INIT.contains(&h) || PIKMIN_UCODES.contains(&h) || self.is_card_unlock_task(h)
     }
 
     /// The card unlock's task: its hash and the task's shape (length, DSP address, init vector).
@@ -601,13 +673,18 @@ impl Dsp {
         if !std::mem::take(&mut self.card_cmd) {
             return;
         }
-        let block = (mail & 0x01FF_FFFF) as usize;
+        self.card_output(mail, ram);
+        self.yield_to_cpu(TASK_DONE_MAIL);
+    }
+
+    /// A card unlock's parameter block (+0 input, +4 length 8, +8 0, +Ch output): 0 to the output.
+    fn card_output(&mut self, block: u32, ram: &mut [u8]) {
+        let block = (block & 0x01FF_FFFF) as usize;
         let out = ram.get(block + 0xC..block + 0x10).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) & 0x01FF_FFFF);
         if let Some(out) = out.filter(|&o| (o as usize) + 4 <= ram.len()) {
             ram[out as usize..out as usize + 4].fill(0);
             self.written.push((out, 4));
         }
-        self.yield_to_cpu(TASK_DONE_MAIL);
     }
 
     fn hle_receive(&mut self, mail: u32, ram: &mut [u8], now: u64, rate32: bool) {
@@ -633,6 +710,10 @@ impl Dsp {
         }
         if self.task.started > 0 && self.task.ucode_hash.is_some_and(|h| READY_AFTER_INIT.contains(&h)) {
             self.zelda_mail(mail, ram, now, rate32);
+            return;
+        }
+        if self.is_pikmin() {
+            self.pikmin_mail(mail, ram, now, rate32);
             return;
         }
         if self.task.started > 0 && self.task.ucode_hash.is_some_and(|h| AX_UCODES.contains(&h)) {
@@ -940,6 +1021,37 @@ mod tests {
         let replies: Vec<u32> = std::iter::from_fn(|| take(&mut d)).collect();
         let ack = TASK_REQUEST_MAIL & 0x7FFF_FFFF;
         assert_eq!(replies, [ack, (REPLY_BASE | 3) & 0x7FFF_FFFF, ack, (REPLY_BASE | 1) & 0x7FFF_FFFF]);
+    }
+
+    /// Pikmin: a greeting without DSPINT, commands framed by their opcode and answered without
+    /// DSPINT, and each plain 0 a sub-frame answered later by DSPINT alone.
+    #[test]
+    fn pikmins_protocol_frames_by_opcode_and_interrupts_per_subframe() {
+        let mut d = Dsp::new();
+        let mut ram = vec![0u8; 0x2000];
+        d.task.ucode_hash = Some(PIKMIN_UCODES[0]);
+        d.task.started = 1;
+        d.task_started();
+        assert_eq!(take(&mut d), Some(TASK_INIT_MAIL & 0x7FFF_FFFF));
+        assert_eq!(d.csr & csr::DSPINT, 0);
+        mail(&mut d, &mut ram, 0x8000_0000);
+        assert_eq!(take(&mut d), Some((REPLY_BASE | 0x8000) & 0x7FFF_FFFF));
+        for m in [0x8207_4000, 0x8000_0000, 0x8000_0460] {
+            assert_eq!(take(&mut d), None, "no reply before the last word");
+            mail(&mut d, &mut ram, m);
+        }
+        assert_eq!(take(&mut d), Some((REPLY_BASE | 0x8207) & 0x7FFF_FFFF));
+        assert_eq!(d.csr & csr::DSPINT, 0, "replies raise no DSPINT");
+        for _ in 0..7 {
+            mail(&mut d, &mut ram, 0);
+            assert_eq!(d.next_event(), 20 * 30375 / 2);
+            d.zelda_request();
+            assert_eq!(take(&mut d), None, "a sub-frame sends no mail");
+            assert_ne!(d.csr & csr::DSPINT, 0);
+            d.csr &= !csr::DSPINT;
+        }
+        mail(&mut d, &mut ram, 0);
+        assert_eq!(d.next_event(), u64::MAX, "nothing past the frame's seventh");
     }
 
     #[test]

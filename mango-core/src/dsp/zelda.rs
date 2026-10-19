@@ -65,6 +65,19 @@ impl Zelda {
         }
     }
 
+    /// Pikmin's sub-frame: its CPU mails a plain 0 for each of the frame's sub-frames and sends no
+    /// group words, so every active voice (+0) is mixed (CLEAN-ROOM
+    /// "Pikmin"). Whether one was rendered (none past the frame's last).
+    pub fn subframe(&mut self, ram: &mut [u8], aram: &[u8], written: &mut Vec<(u32, u32)>) -> bool {
+        self.masks = [0xFFFF; 4];
+        if self.next_sub >= self.subframes {
+            return false;
+        }
+        self.render(ram, aram, written);
+        self.next_sub += 1;
+        true
+    }
+
     /// Whether the DSP now asks for the next sub-frame.
     pub fn wants_request(&self) -> bool {
         self.rendered
@@ -134,9 +147,11 @@ mod vb {
 
 /// Sample formats (+100h, from the format tables, or 21h from the streaming module):
 /// 09h 4-bit ADPCM in 9-byte frames of 16 samples, 08h 8-bit PCM, 10h 16-bit PCM, 21h a ring of
-/// 16-bit PCM in main RAM that the CPU keeps filling (it decodes the stream itself). 05h (2-bit
-/// ADPCM) is not used by the title and is silent.
+/// 16-bit PCM in main RAM that the CPU keeps filling (it decodes the stream itself). 05h, 2-bit
+/// ADPCM in 5-byte frames of 16 samples (Pikmin's format table maps a game format to it, with 10h
+/// samples a block like 09h's: observed), is not used by Wind Waker.
 const FMT_ADPCM4: u16 = 0x09;
+const FMT_ADPCM2: u16 = 0x05;
 const FMT_PCM8: u16 = 0x08;
 const FMT_PCM16: u16 = 0x10;
 const FMT_STREAM: u16 = 0x21;
@@ -199,15 +214,23 @@ impl Source {
                 i16::from_be_bytes([self.byte(ram, aram, a), self.byte(ram, aram, a + 1)])
             }
             FMT_PCM8 => (self.byte(ram, aram, self.addr.wrapping_add(self.pos)) as i8 as i16) << 8,
-            FMT_ADPCM4 => {
+            FMT_ADPCM4 | FMT_ADPCM2 => {
                 // A 9-byte frame: the header (high nibble the shift, low the coefficient pair:
-                // observed, the CPU's own stream decoder) and 16 samples, high nibble first.
-                let frame = self.addr.wrapping_add(9 * (self.pos / 16));
-                let header = self.byte(ram, aram, frame);
-                let b = self.byte(ram, aram, frame + 1 + (self.pos % 16) / 2);
-                let n = if self.pos % 2 == 0 { b >> 4 } else { b & 0xF };
+                // observed, the CPU's own stream decoder) and 16 samples, high nibble first. A
+                // 2-bit frame is 5 bytes, four samples a byte from the top; its sample stands in
+                // for a nibble's top two bits (our choice: nothing on the CPU side says).
+                let d = if self.format == FMT_ADPCM4 {
+                    let b = self.byte(ram, aram, self.addr.wrapping_add(9 * (self.pos / 16) + 1 + (self.pos % 16) / 2));
+                    let n = if self.pos % 2 == 0 { b >> 4 } else { b & 0xF };
+                    ((n as i8) << 4 >> 4) as i64
+                } else {
+                    let b = self.byte(ram, aram, self.addr.wrapping_add(5 * (self.pos / 16) + 1 + (self.pos % 16) / 4));
+                    let n = (b >> (6 - 2 * (self.pos % 4))) & 3;
+                    ((((n as i8) << 6) >> 6) << 2) as i64
+                };
+                let size = if self.format == FMT_ADPCM4 { 9 } else { 5 };
+                let header = self.byte(ram, aram, self.addr.wrapping_add(size * (self.pos / 16)));
                 let (c1, c2) = (coefs[2 * (header & 0xF) as usize] as i64, coefs[2 * (header & 0xF) as usize + 1] as i64);
-                let d = ((n as i8) << 4 >> 4) as i64;
                 let sum = (d << (header >> 4)) * 2048 + c1 * self.hist.0 as i64 + c2 * self.hist.1 as i64;
                 let new = (sum >> 11).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
                 self.hist = (new, self.hist.0);
@@ -429,5 +452,50 @@ mod tests {
         let got: Vec<i16> = (0..18).map(|_| s.next(&[], &aram, &coefs)).collect();
         assert_eq!(&got[..16], &[1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0, 0, 0, 0, 0, -1]);
         assert_eq!(&got[16..], &[1, 3], "2 x 1 added to the last each time");
+    }
+
+    /// 2-bit ADPCM in 5-byte frames: four samples a byte from the top, each counting as a nibble's
+    /// top two bits (1 -> 4, -2 -> -8).
+    #[test]
+    fn adpcm2_frames_decode() {
+        let coefs = [0i16; 32];
+        let mut aram = vec![0u8; 0x100];
+        aram[1] = 0b01_10_11_00;
+        aram[5] = 0x10; // the next frame: shift 1
+        aram[6] = 0b01_00_00_00;
+        let mut s = Source {
+            format: FMT_ADPCM2,
+            in_ram: false,
+            addr: 0,
+            pos: 0,
+            end: 32,
+            loop_start: 0,
+            looped: false,
+            total_left: u32::MAX,
+            hist: (0, 0),
+            loop_hist: (0, 0),
+            ended: false,
+        };
+        let got: Vec<i16> = (0..17).map(|_| s.next(&[], &aram, &coefs)).collect();
+        assert_eq!(&got[..4], &[4, -8, -4, 0]);
+        assert_eq!(got[16], 8);
+    }
+
+    /// Pikmin's sub-frames come one per plain 0 mail, every active voice mixed, seven a frame.
+    #[test]
+    fn pikmins_subframes_mix_every_active_voice() {
+        let mut ram = vec![0u8; 0x20000];
+        for i in 0..256 {
+            w16(&mut ram, 0x10000 + 2 * i, 0x1000);
+        }
+        voice(&mut ram, FMT_PCM16, 0x8001_0000, 0x100, 0x1000);
+        let mut z = Zelda::default();
+        let mut written = Vec::new();
+        z.command(&[0x8100_0040, 0x8000_1000, 0, 0x8000_8000, 0], &mut ram, &[], &mut written);
+        z.command(&[0x8207_1000, 0x8000_0000, 0x8000_0460], &mut ram, &[], &mut written);
+        for sub in 0..8 {
+            assert_eq!(z.subframe(&mut ram, &[], &mut written), sub < 7, "sub-frame {sub}");
+        }
+        assert_ne!(r16(&ram, 0x460 + 2 * 10), 0, "voice 0 reached the left plane");
     }
 }
