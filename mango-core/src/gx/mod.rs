@@ -224,6 +224,9 @@ pub struct Gx {
     pub bad_opcode: Option<u8>,
     /// The pages the renderer's pending copies cover (`Renderer::pending`).
     pub copies_pending: pending::PendingPages,
+    /// The RAM each EFB copy may write, at most (start, length), until Bus takes them: compiled
+    /// code over it is dropped (M6). Not state.
+    pub copies_issued: Vec<(u32, u32)>,
 }
 
 impl Default for Gx {
@@ -254,6 +257,7 @@ impl Gx {
             vertices: 0,
             bad_opcode: None,
             copies_pending: pending::PendingPages::new(crate::bus::RAM_SIZE),
+            copies_issued: Vec::new(),
         }
     }
 
@@ -655,6 +659,13 @@ impl Gx {
                 self.pe_isr |= pe_isr::TOKEN;
             }
             0x52 => {
+                // At most: the destination for the source's lines (or tile rows) at the stride,
+                // or four bytes a pixel where the stride is smaller (as mango-sw reads BP 49h-4Dh).
+                let bp = &self.state.bp;
+                let (w, h) = ((bp[0x4A] & 0x3FF) + 1, ((bp[0x4A] >> 10) & 0x3FF) + 1);
+                let dest = ((bp[0x4B] & 0x00FF_FFFF) << 5) & 0x01FF_FFFF;
+                let stride = ((bp[0x4D] & 0x3FF) * 32).max(4 * w);
+                self.copies_issued.push((dest, stride * (h + 1)));
                 self.renderer.efb_copy(&self.state, ram);
                 self.refresh_pending();
             }

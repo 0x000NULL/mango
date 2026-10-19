@@ -29,6 +29,11 @@ pub const LOCKED_BASE: u32 = 0xE000_0000;
 pub const LOCKED_SIZE: u32 = 0x4000;
 
 const WRITTEN_PAGES: usize = 8192;
+/// `store_flags` bits: the page is in `written` (told to the renderer at its next run), and the
+/// page holds compiled code (the JIT's; then `code_lines` says which 32-byte lines).
+const WRITTEN: u8 = 1;
+const CODE: u8 = 2;
+const CODE_LINE_SHIFT: u32 = 5;
 
 pub struct Bus {
     pub ram: Vec<u8>,
@@ -42,7 +47,14 @@ pub struct Bus {
     /// write marks the page it starts in only; one that runs into the next page is covered by
     /// the renderer taking each page told as that page and the next.
     written: Vec<u32>,
-    written_page: [bool; WRITTEN_PAGES],
+    /// Per page: WRITTEN and CODE. A sized write's fast path is one load and one compare
+    /// (`!= WRITTEN`); anything else takes `mark_cold`.
+    store_flags: [u8; WRITTEN_PAGES],
+    /// One bit per 32-byte line of RAM that compiled code was built from (empty until a JIT
+    /// marks code), and the lines written since the JIT last looked (`take_code_writes`). Not
+    /// state: the JIT drops every block when a state loads.
+    code_lines: Vec<u64>,
+    code_writes: Vec<u32>,
     pub vi: Vi,
     pub pi: Pi,
     pub exi: Exi,
@@ -104,7 +116,9 @@ impl Bus {
             ram: vec![0; RAM_SIZE],
             ram_fast: RAM_SIZE,
             written: Vec::new(),
-            written_page: [false; WRITTEN_PAGES],
+            store_flags: [0; WRITTEN_PAGES],
+            code_lines: Vec::new(),
+            code_writes: Vec::new(),
             vi: Vi::new(),
             pi: Pi::new(),
             exi: Exi::new(),
@@ -179,21 +193,27 @@ impl Bus {
         }
     }
 
-    /// A write to RAM starting at `a`: its page joins `written` the first time. One load and a
-    /// branch.
+    /// A sized write (at most 8 bytes) to RAM starting at `a`: its page joins `written` the
+    /// first time, and a write over compiled code is recorded. One load and a branch.
     #[inline(always)]
     fn mark(&mut self, a: usize) {
         let p = (a >> 12) & (WRITTEN_PAGES - 1);
-        if !self.written_page[p] {
-            self.mark_cold(p);
+        if self.store_flags[p] != WRITTEN {
+            self.mark_cold(a as u32, 8);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn mark_cold(&mut self, p: usize) {
-        self.written_page[p] = true;
-        self.written.push(p as u32);
+    fn mark_cold(&mut self, a: u32, len: u32) {
+        let p = (a as usize >> 12) & (WRITTEN_PAGES - 1);
+        if self.store_flags[p] & WRITTEN == 0 {
+            self.store_flags[p] |= WRITTEN;
+            self.written.push(p as u32);
+        }
+        if self.store_flags[p] & CODE != 0 {
+            self.code_check(a, len);
+        }
     }
 
     /// Writes to `pa..pa + len` (DMA, the loader, a harness).
@@ -203,8 +223,83 @@ impl Bus {
         }
         let (first, last) = (pa as usize >> 12, (pa as usize + len as usize - 1) >> 12);
         for p in first..=last.min(first + WRITTEN_PAGES - 1) {
-            self.mark(p << 12);
+            if self.store_flags[p & (WRITTEN_PAGES - 1)] != WRITTEN {
+                // This page's part of the range.
+                let lo = (pa as usize).max(p << 12);
+                let hi = (pa as usize + len as usize).min((p + 1) << 12);
+                self.mark_cold(lo as u32, (hi - lo) as u32);
+            }
         }
+    }
+
+    /// Record the code lines that `a..a + len` touches (a page marked CODE).
+    fn code_check(&mut self, a: u32, len: u32) {
+        let (first, last) = (a >> CODE_LINE_SHIFT, (a + len.max(1) - 1) >> CODE_LINE_SHIFT);
+        for line in first..=last {
+            let (w, b) = ((line / 64) as usize, line % 64);
+            if self.code_lines.get(w).is_some_and(|x| x >> b & 1 != 0) && self.code_writes.last() != Some(&line) {
+                self.code_writes.push(line);
+            }
+        }
+    }
+
+    /// Writes the CPU does not see coming, by the renderer (EFB copies to RAM): only compiled code
+    /// cares (the renderer knows its own copies), so only the code lines are checked.
+    fn code_written_range(&mut self, pa: u32, len: u32) {
+        if self.code_lines.is_empty() || len == 0 || pa as usize >= RAM_SIZE {
+            return;
+        }
+        let len = len.min(RAM_SIZE as u32 - pa);
+        let (first, last) = (pa as usize >> 12, (pa as usize + len as usize - 1) >> 12);
+        for p in first..=last {
+            if self.store_flags[p] & CODE != 0 {
+                let lo = (pa as usize).max(p << 12);
+                let hi = (pa as usize + len as usize).min((p + 1) << 12);
+                self.code_check(lo as u32, (hi - lo) as u32);
+            }
+        }
+    }
+
+    // ---- compiled code (the JIT, M6) -------------------------------------------------------------
+
+    /// Compiled code was built from `pa..pa + len`: writes there are recorded from now on. The
+    /// page before is marked too, so a write that starts there and runs into this one is seen.
+    pub fn set_code(&mut self, pa: u32, len: u32) {
+        if len == 0 || pa as usize >= RAM_SIZE {
+            return;
+        }
+        if self.code_lines.is_empty() {
+            self.code_lines = vec![0; (WRITTEN_PAGES << 12 >> CODE_LINE_SHIFT) / 64];
+        }
+        let len = len.min(RAM_SIZE as u32 - pa);
+        for line in pa >> CODE_LINE_SHIFT..=(pa + len - 1) >> CODE_LINE_SHIFT {
+            self.code_lines[(line / 64) as usize] |= 1 << (line % 64);
+        }
+        let (first, last) = ((pa as usize >> 12).saturating_sub(1), (pa as usize + len as usize - 1) >> 12);
+        for p in first..=last {
+            self.store_flags[p] |= CODE;
+        }
+    }
+
+    /// No compiled code any more (the JIT flushed every block, or a state loaded).
+    pub fn clear_code(&mut self) {
+        for f in self.store_flags.iter_mut() {
+            *f &= !CODE;
+        }
+        self.code_lines.clear();
+        self.code_writes.clear();
+    }
+
+    /// Whether code lines were written since `take_code_writes` (one load: the JIT checks it
+    /// after every store it cannot prove is not code, and at every block's end).
+    #[inline(always)]
+    pub fn code_written(&self) -> bool {
+        !self.code_writes.is_empty()
+    }
+
+    /// The 32-byte lines (by address >> 5) of compiled code written since the last call.
+    pub fn take_code_writes(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.code_writes)
     }
 
     /// Before the GP runs (the renderer reads RAM only then): tell it which pages were written.
@@ -220,7 +315,7 @@ impl Bus {
     fn tell_written_cold(&mut self) {
         self.gx.renderer.ram_written(&self.written);
         for &p in &self.written {
-            self.written_page[p as usize] = false;
+            self.store_flags[p as usize] &= !WRITTEN;
         }
         self.written.clear();
     }
@@ -649,6 +744,18 @@ impl Bus {
         self.tell_written();
         self.gx.pi_wrote(wp, &mut self.ram);
         self.sync_fast();
+        self.take_copies_issued();
+    }
+
+    /// EFB copies the command processor just ran write RAM the CPU did not: compiled code there
+    /// is dropped.
+    #[inline(always)]
+    fn take_copies_issued(&mut self) {
+        if !self.gx.copies_issued.is_empty() {
+            for (a, n) in std::mem::take(&mut self.gx.copies_issued) {
+                self.code_written_range(a, n);
+            }
+        }
     }
 
     // ---- 32-bit register blocks (EXI, SI) ----------------------------------------------------------
@@ -786,6 +893,7 @@ impl Bus {
             self.tell_written();
             let r = self.gx.cp_write16(pa - CP_BASE, v, &mut self.ram);
             self.sync_fast();
+            self.take_copies_issued();
             return r;
         }
         if (PE_BASE..PE_BASE + PE_SIZE).contains(&pa) {
@@ -843,6 +951,37 @@ mod tests {
 
     /// RAM writes reach the renderer as pages, each once, before the GP next runs, and a
     /// page is told again only after it is written again.
+    #[test]
+    fn writes_over_compiled_code_are_recorded_by_line() {
+        let mut bus = Bus::new();
+        bus.set_code(0x8040, 0x40); // lines 0x402 and 0x403
+        // Data beside the code, in the same page: a bitmap test, nothing recorded.
+        bus.write32(0x8000, 1);
+        bus.write32(0x80A0, 1);
+        assert!(!bus.code_written());
+        // Over the code: its line, once however often it is written in a row.
+        bus.write32(0x8044, 2);
+        bus.write8(0x8045, 2);
+        assert_eq!(bus.take_code_writes(), vec![0x402]);
+        // The page told to the renderer keeps its CODE bit: the next write is still seen.
+        bus.write16(0x0C00_0002, 0);
+        bus.write32(0x8060, 3);
+        assert_eq!(bus.take_code_writes(), vec![0x403]);
+        // A write that starts in the page before and runs into the code's page.
+        bus.set_code(0xA000, 4);
+        bus.write32(0x9FFE, 4);
+        assert_eq!(bus.take_code_writes(), vec![0x500]);
+        // DMA, dcbz and the harness's slices go through mark_range.
+        bus.ram_slice_mut(0x7FF0, 0x80).fill(9);
+        assert_eq!(bus.take_code_writes(), vec![0x402, 0x403]);
+        bus.locked_cache_zero(0x8040);
+        assert_eq!(bus.take_code_writes(), vec![0x402]);
+        // After a flush nothing is code.
+        bus.clear_code();
+        bus.write32(0x8044, 5);
+        assert!(!bus.code_written());
+    }
+
     #[test]
     fn written_pages_are_told_before_the_gp_runs() {
         use std::sync::{Arc, Mutex};
