@@ -2,7 +2,7 @@
 //! immediate and DMA transfers, and the devices behind them.
 //!
 //! Devices: channel 0 device 1 is the IPL chip, one device at four address ranges (YAGCD 10.1):
-//! the mask ROM (we have no IPL, so it reads as zeros), the RTC, the 64-byte SRAM and the UART
+//! the mask ROM (we have no IPL, so it reads as zeros but for our substitute font), the RTC, the 64-byte SRAM and the UART
 //! (whose writes are kept as a debug log). The memory card slots (channel 0 and 1, device 0) hold
 //! the frontend's cards (`card`), shown by EXT; serial port 1 and channel 2's AD16 are empty. An
 //! absent device reads zeros. Transfers complete at once, inside the write that starts them. Each choice is in
@@ -266,8 +266,9 @@ impl Exi {
         let i = self.ipl.offset;
         self.ipl.offset += 1;
         if address < ROM_SIZE {
-            // The mask ROM: no IPL is ever loaded (CLEAN-ROOM), so it reads as zeros.
-            return 0;
+            // The mask ROM: no IPL is ever loaded (CLEAN-ROOM), so it reads as zeros, except
+            // where the system font lies: our substitute font (`font`).
+            return crate::font::rom_byte(address + i);
         }
         if address == RTC_ADDRESS {
             let rtc = self.rtc_base.wrapping_add(seconds).to_be_bytes();
@@ -373,6 +374,29 @@ mod tests {
         imm(&mut exi, &mut ram, 4, 1, 0xA000_0100);
         imm(&mut exi, &mut ram, 4, 1, 0x1122_3344);
         assert_eq!(&exi.sram[0..4], &[0x11, 0x22, 0x33, 0x44]);
+    }
+
+    /// The mask ROM reads as zeros but for the substitute font, byte after byte from the
+    /// command's address (F-Zero GX's loader: 100h bytes a DMA from 1FCF00h on).
+    #[test]
+    fn the_rom_font_reads_by_dma() {
+        let mut exi = Exi::new();
+        let mut ram = vec![0u8; 0x1000];
+        for (at, want) in [(crate::font::ANSI_ADDRESS, &b"Yay0"[..]), (0x10_0000, &[0u8; 4][..])] {
+            exi.write32(0x00, 0, &mut ram, 0);
+            exi.write32(0x00, CS1, &mut ram, 0);
+            imm(&mut exi, &mut ram, 4, 1, at << 6);
+            exi.write32(0x04, 0x200, &mut ram, 0);
+            exi.write32(0x08, 0x100, &mut ram, 0);
+            exi.write32(0x0C, CR_DMA | CR_TSTART, &mut ram, 0);
+            assert_eq!(&ram[0x200..0x204], want);
+        }
+        let all: Vec<u8> = (0..0x100).map(|i| crate::font::rom_byte(crate::font::ANSI_ADDRESS + 0x100 + i)).collect();
+        exi.write32(0x00, 0, &mut ram, 0);
+        exi.write32(0x00, CS1, &mut ram, 0);
+        imm(&mut exi, &mut ram, 4, 1, (crate::font::ANSI_ADDRESS + 0x100) << 6);
+        exi.write32(0x0C, CR_DMA | CR_TSTART, &mut ram, 0);
+        assert_eq!(&ram[0x200..0x300], &all[..]);
     }
 
     #[test]

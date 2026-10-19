@@ -12,6 +12,7 @@ pub mod disc;
 pub mod dol;
 pub mod dsp;
 pub mod exi;
+pub mod font;
 pub mod gx;
 pub mod pi;
 pub mod si;
