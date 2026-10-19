@@ -118,9 +118,10 @@ fn headless_console(cli: &Cli) -> Result<glue::Console> {
     glue::Console::open_with(rom, glue::Hardware { renderer, scale: cli.scale.unwrap_or(1) })
 }
 
-/// Port 1's buttons from the scripted presses at `field`.
-fn pressed(presses: &[Press], field: u64) -> u16 {
-    presses.iter().filter(|p| (p.at..p.at + p.len).contains(&field)).fold(0, |b, p| b | p.buttons)
+/// Port 1 from the scripted presses at `field`: the buttons and the control stick.
+fn pressed(presses: &[Press], field: u64) -> input::PadIn {
+    let (buttons, stick) = mango_test::held(presses, field);
+    input::PadIn { buttons, stick, ..input::PadIn::default() }
 }
 
 /// The console's picture as mango-test's frame (RGBA at its own size).
@@ -136,7 +137,7 @@ fn headless(cli: &Cli) -> Result<()> {
     let start = Instant::now();
     let cycles0 = c.gc.cpu.cycles;
     for _ in 0..cli.frames {
-        c.set_input(input::PadIn { buttons: pressed(&cli.press, c.frame_count()), ..input::PadIn::default() });
+        c.set_input(pressed(&cli.press, c.frame_count()));
         c.run_frame();
         if let Some(why) = c.halted() {
             return Err(anyhow!("{why}"));
@@ -175,7 +176,7 @@ fn bench(cli: &Cli) -> Result<()> {
     // What each field cost, in seconds (the frame-queue simulation).
     let mut costs = Vec::with_capacity(fields as usize);
     for f in 1..=fields {
-        c.set_input(input::PadIn { buttons: pressed(&cli.press, c.frame_count()), ..input::PadIn::default() });
+        c.set_input(pressed(&cli.press, c.frame_count()));
         c.run_frame();
         if let Some(why) = c.halted() {
             return Err(anyhow!("{why}"));
@@ -321,9 +322,14 @@ mod tests {
     #[test]
     fn presses_hold_their_fields() {
         let p: Vec<Press> = ["10:A:3", "11:START"].iter().map(|s| s.parse().unwrap()).collect();
-        assert_eq!(pressed(&p, 9), 0);
-        assert_eq!(pressed(&p, 11), input::A | input::START);
-        assert_eq!(pressed(&p, 13), input::START);
-        assert_eq!(pressed(&p, 17), 0);
+        assert_eq!(pressed(&p, 9).buttons, 0);
+        assert_eq!(pressed(&p, 11).buttons, input::A | input::START);
+        assert_eq!(pressed(&p, 13).buttons, input::START);
+        assert_eq!(pressed(&p, 17).buttons, 0);
+        let s: Vec<Press> = ["5:SLEFT+A:2", "6:SUP"].iter().map(|s| s.parse().unwrap()).collect();
+        assert_eq!(pressed(&s, 5).stick, (-mango_test::STICK, 0));
+        assert_eq!(pressed(&s, 6).stick, (-mango_test::STICK, mango_test::STICK));
+        assert_eq!(pressed(&s, 7).stick, (0, mango_test::STICK));
+        assert_eq!(pressed(&s, 6).buttons, input::A);
     }
 }

@@ -169,10 +169,10 @@ pub fn run_with_input(path: &Path, frames: u32, presses: &[Press]) -> Result<Gam
 /// One field, with port 1's buttons set from `presses` first.
 pub fn run_field(gc: &mut Gamecube, presses: &[Press]) -> Result<()> {
     if !presses.is_empty() {
-        let field = gc.fields;
-        let buttons = presses.iter().filter(|p| (p.at..p.at + p.len).contains(&field)).fold(0, |b, p| b | p.buttons);
+        let (buttons, (x, y)) = held(presses, gc.fields);
         if let Some(pad) = gc.bus.si.pads[0].as_mut() {
             pad.buttons = buttons;
+            pad.stick = ((128 + x as i32) as u8, (128 + y as i32) as u8);
         }
     }
     gc.run_frame().map_err(|h| anyhow::anyhow!("field {}: the CPU stopped: {h:x?}", gc.fields))
@@ -180,12 +180,30 @@ pub fn run_field(gc: &mut Gamecube, presses: &[Press]) -> Result<()> {
 
 /// A scripted press on port 1: `buttons` held from field `at` for `len` fields. Written
 /// `FIELD:BUTTONS[:LEN]`, the buttons joined by `+` (A B X Y START Z L R UP DOWN LEFT RIGHT), the
-/// length 6 fields when left out.
+/// length 6 fields when left out. SLEFT SRIGHT SUP SDOWN push the control stick fully that way
+/// (the frontend's full push, `STICK`), for menus that move a cursor with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Press {
     pub at: u64,
     pub len: u64,
     pub buttons: u16,
+    /// The control stick, x right and y up, from the centre.
+    pub stick: (i8, i8),
+}
+
+/// A full push of the control stick from the centre (the frontend's STICK_MAX).
+pub const STICK: i8 = 96;
+
+/// Port 1 at `field`: the buttons held, and the stick (pushes the same way do not add up).
+pub fn held(presses: &[Press], field: u64) -> (u16, (i8, i8)) {
+    let mut buttons = 0;
+    let (mut x, mut y) = (0i8, 0i8);
+    for p in presses.iter().filter(|p| (p.at..p.at + p.len).contains(&field)) {
+        buttons |= p.buttons;
+        x = (x + p.stick.0).clamp(-STICK, STICK);
+        y = (y + p.stick.1).clamp(-STICK, STICK);
+    }
+    (buttons, (x, y))
 }
 
 impl std::str::FromStr for Press {
@@ -195,6 +213,7 @@ impl std::str::FromStr for Press {
         let mut parts = s.split(':');
         let at = parts.next().unwrap_or("").parse().with_context(|| format!("press {s:?}: the field"))?;
         let mut buttons = 0u16;
+        let mut stick = (0i8, 0i8);
         for name in parts.next().unwrap_or("").split('+') {
             // The poll's first word, bits 16-28 (YAGCD 9.2.2).
             buttons |= match name.to_ascii_uppercase().as_str() {
@@ -210,6 +229,15 @@ impl std::str::FromStr for Press {
                 "X" => 1 << 10,
                 "Y" => 1 << 11,
                 "START" => 1 << 12,
+                "SLEFT" | "SRIGHT" | "SUP" | "SDOWN" => {
+                    match &name.to_ascii_uppercase()[1..] {
+                        "LEFT" => stick.0 = -STICK,
+                        "RIGHT" => stick.0 = STICK,
+                        "UP" => stick.1 = STICK,
+                        _ => stick.1 = -STICK,
+                    }
+                    0
+                }
                 other => anyhow::bail!("press {s:?}: no button {other:?}"),
             };
         }
@@ -217,7 +245,7 @@ impl std::str::FromStr for Press {
             Some(n) => n.parse().with_context(|| format!("press {s:?}: the length"))?,
             None => 6,
         };
-        Ok(Press { at, len, buttons })
+        Ok(Press { at, len, buttons, stick })
     }
 }
 
