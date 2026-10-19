@@ -17,6 +17,7 @@ pub mod gx;
 pub mod pi;
 pub mod si;
 pub mod state;
+pub mod stream;
 pub mod tty;
 pub mod vi;
 

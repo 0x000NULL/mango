@@ -53,6 +53,8 @@ pub struct Bus {
     pub ai: Ai,
     /// The sound output (not state: a load starts it over).
     pub audio: crate::audio::Sink,
+    /// The DVD audio stream on its way to `audio` (not state: restarted by a load).
+    pub stream_out: crate::stream::StreamOut,
     /// The high half of a 16-bit write pair to a 32-bit register (EXI, SI), held for its low half.
     io32_high: Option<(u32, u16)>,
     /// The locked cache's 16 KB.
@@ -112,6 +114,7 @@ impl Bus {
             gx: Gx::new(),
             ai: Ai::new(),
             audio: Default::default(),
+            stream_out: Default::default(),
             io32_high: None,
             locked: vec![0; LOCKED_SIZE as usize],
             io: vec![0; IO_SIZE as usize],
@@ -277,6 +280,7 @@ impl Bus {
     /// the renderer memoised survives.
     pub fn after_load(&mut self) {
         self.audio.restart(self.now);
+        self.stream_out.restart(self.now);
         self.gx.copies_pending.set(&[]);
         self.sync_fast();
         self.mark_range(0, RAM_SIZE as u32);
@@ -344,6 +348,13 @@ impl Bus {
         self.before_ram(a, n);
         let rate32 = self.ai.dsp_32k();
         self.dsp.pump(self.now, &self.ram, &mut self.audio, rate32);
+        // The DVD audio stream, mixed in by time (`stream`).
+        let (playing, afr, vr) = (self.ai.stream_playing(), self.ai.stream_32k(), self.ai.volume());
+        let disc = &mut self.di.disc;
+        let mut read = |off: u64, buf: &mut [u8]| disc.as_mut().is_some_and(|d| d.read(off, buf).is_ok());
+        self.stream_out.pump(self.now, playing, afr, vr, &mut self.di.stream, &mut read);
+        let made = self.audio.made();
+        self.stream_out.mix(&mut self.audio.frames, made);
     }
 
     /// The first cycle at which `tick` can do anything: the earliest device deadline. Every

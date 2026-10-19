@@ -2,7 +2,7 @@
 //!
 //! Commands (YAGCD 5.7.1): A8h read (DICMDBUF1 = byte offset >> 2, DICMDBUF2 = length; sub-command
 //! 40h reads the disc ID), 12h inquiry, ABh seek, E0h request error, E1h-E4h the audio stream
-//! commands (accepted and ignored until audio streaming, M5), E3h stop motor. Anything else is a
+//! commands (the stream, `stream`), E3h stop motor. Anything else is a
 //! device error with "invalid command" (052000h). Our choices (CLEAN-ROOM): a command completes
 //! after 50 us plus its length at 3 MB/s (deterministic, and a load takes about as long as on the
 //! drive); the inquiry reply is all zeros; the cover is always closed.
@@ -56,11 +56,13 @@ pub struct Di {
     pending: Option<u64>,
     /// Commands executed (diagnostics).
     pub commands: u64,
+    /// The audio stream the drive plays (E1h-E4h).
+    pub stream: crate::stream::Stream,
 }
 
 impl Di {
     pub fn new(disc: Option<Disc>) -> Self {
-        Di { disc, sr: 0, cvr: 0, cmd: [0; 3], mar: 0, len: 0, cr: 0, imm: 0, error: 0, pending: None, commands: 0 }
+        Di { disc, sr: 0, cvr: 0, cmd: [0; 3], mar: 0, len: 0, cr: 0, imm: 0, error: 0, pending: None, commands: 0, stream: Default::default() }
     }
 
     pub fn interrupt(&self) -> bool {
@@ -163,13 +165,13 @@ impl Di {
                 self.finish_dma(n as u32);
                 true
             }
-            0xAB | 0xE1 | 0xE3 | 0xE4 => true,
-            0xE0 => {
-                self.imm = self.error;
+            0xAB | 0xE3 => true,
+            0xE1 | 0xE2 | 0xE4 => {
+                self.imm = self.stream.command(self.cmd);
                 true
             }
-            0xE2 => {
-                self.imm = 0;
+            0xE0 => {
+                self.imm = self.error;
                 true
             }
             _ => {
@@ -289,4 +291,4 @@ mod tests {
 }
 
 // The disc itself is not state: a state names its game, and loads only into a machine with it.
-crate::fields!(Di { sr, cvr, cmd, mar, len, cr, imm, error, pending, commands });
+crate::fields!(Di { sr, cvr, cmd, mar, len, cr, imm, error, pending, commands, stream });

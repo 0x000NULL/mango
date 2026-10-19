@@ -1,7 +1,7 @@
 //! The audio streaming interface (YAGCD 5.10): AICR, the volume, the stereo sample counter that
 //! runs while streaming plays, and the interrupt when the counter reaches AIIT. The streamed
-//! samples themselves (from the disc, DI E1h) arrive with audio at M5; the counter runs on time
-//! now, because titles pace themselves by it.
+//! samples (from the disc, DI E1h) are `stream`'s; the counter runs on time, because titles pace
+//! themselves by it.
 
 pub const AI_BASE: u32 = 0x0C00_6C00;
 pub const AI_SIZE: u32 = 0x20;
@@ -81,6 +81,19 @@ impl Ai {
             self.cr |= cr::AIINT;
             self.settle(now);
         }
+    }
+
+    /// PSTAT: the stream plays; AFR: at 32 kHz rather than 48 kHz; AIVR's volumes.
+    pub fn stream_playing(&self) -> bool {
+        self.cr & cr::PSTAT != 0
+    }
+
+    pub fn stream_32k(&self) -> bool {
+        self.cr & cr::AFR != 0
+    }
+
+    pub fn volume(&self) -> u32 {
+        self.vr
     }
 
     /// AICR bit 6: the DSP's samples (the audio DMA) play at 32 kHz rather than 48 kHz.

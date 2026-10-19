@@ -91,6 +91,11 @@ impl Sink {
         self.up.reset();
     }
 
+    /// Frames made since power-on (the index after the last of `frames`).
+    pub fn made(&self) -> u64 {
+        self.made
+    }
+
     /// Start over at the cycle `now` (a state load): nothing made before it is owed.
     pub fn restart(&mut self, now: u64) {
         *self = Sink { made: now / CYCLES_PER_FRAME, ..Sink::default() };
