@@ -339,9 +339,6 @@ impl Cpu {
     /// `srr1_bits` (the exception-specific bits 1-4 and 10-15).
     pub fn exception(&mut self, vec: u32, srr0: u32, srr1_bits: u32) {
         self.exception_counts[(vec >> 8) as usize & 0x1F] += 1;
-        if let Some(log) = &mut self.exception_log {
-            log.push((self.cycles, vec, srr0));
-        }
         self.srr0 = srr0;
         self.srr1 = (self.msr & SRR1_MSR_MASK) | srr1_bits;
         let le = if self.msr & msr::ILE != 0 { msr::LE } else { 0 };
@@ -350,6 +347,22 @@ impl Cpu {
         self.reservation = None;
         let base = if self.msr & msr::IP != 0 { 0xFFF0_0000 } else { 0 };
         self.pc = base | vec;
+        if self.exception_log.is_some() {
+            self.log_exception();
+        }
+    }
+
+    /// Out of line, last, and reading back what it logs: `exception` is inlined into `step` and
+    /// `translate_fetch`, and anything live across a push there costs them saved registers on
+    /// every instruction (callgrind: +4 host instructions a guest instruction in `step`).
+    #[cold]
+    #[inline(never)]
+    fn log_exception(&mut self) {
+        // The vector is the PC's low bits (the base is 0 or FFF00000h).
+        let (cycles, vec, srr0) = (self.cycles, self.pc & 0xF_FFFF, self.srr0);
+        if let Some(log) = &mut self.exception_log {
+            log.push((cycles, vec, srr0));
+        }
     }
 
     pub fn rfi(&mut self) {
