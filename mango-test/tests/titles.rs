@@ -109,3 +109,48 @@ fn melee_card_save_survives_a_restart() {
         assert_eq!(format!("{:016x}", frame_hash(&frame(&gc))), pin, "card in at field {insert_at}: the frame at field {to}");
     }
 }
+
+/// The frame after `fields` and the sound of fields 0-`fields` of `disc`, with no input (as
+/// `mango-test --wav` hashes it: from field 0, the boot's own time not part of it).
+fn frame_and_sound(disc: &str, fields: u64) -> Option<(String, String)> {
+    let Some(dir) = roms_dir() else {
+        eprintln!("MANGO_ROMS is unset: skipping {disc}");
+        return None;
+    };
+    let mut gc = mango_test::boot(&dir.join(disc)).unwrap();
+    let mut sound = Vec::new();
+    gc.drain_audio(&mut Vec::new());
+    while gc.fields < fields {
+        run_field(&mut gc, &[]).unwrap();
+        gc.drain_audio(&mut sound);
+    }
+    Some((format!("{:016x}", frame_hash(&frame(&gc))), format!("{:016x}", pcm_hash(&sound))))
+}
+
+/// M5's listening batch 2, approved on 2026-10-19: the sound of
+/// fields 0-2400 with no input. Wind Waker's opening and title music (the Zelda microcode's HLE;
+/// effect sends not mixed).
+#[test]
+fn wind_waker_title_sound() {
+    let disc = "Legend of Zelda, The - The Wind Waker/Legend of Zelda, The - The Wind Waker.iso";
+    if let Some(got) = frame_and_sound(disc, 2400) {
+        assert_eq!(got, ("ca6efb6e2f1cf36a".into(), "72689d50c200dac8".into()));
+    }
+}
+
+/// Batch 2 (2026-10-19): Pikmin's opening and its attract play (its microcode's HLE;
+/// 2-bit ADPCM our reading).
+#[test]
+fn pikmin_attract_sound() {
+    if let Some(got) = frame_and_sound("Pikmin/Pikmin.iso", 2400) {
+        assert_eq!(got, ("a1f6dd5614b55af7".into(), "1772837fce47f3f9".into()));
+    }
+}
+
+/// Batch 2 (2026-10-19): Luigi's Mansion's opening to its forest scene (Pikmin's HLE).
+#[test]
+fn luigis_mansion_opening_sound() {
+    if let Some(got) = frame_and_sound("Luigi's Mansion/Luigi's Mansion.iso", 2400) {
+        assert_eq!(got, ("af1f8c9786f9e9c0".into(), "218a4097603a8b37".into()));
+    }
+}
