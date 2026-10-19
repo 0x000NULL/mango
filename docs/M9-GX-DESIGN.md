@@ -97,6 +97,18 @@ Expected: about 17 ms of Wind Waker's mango-gpu cost leaves the emulation thread
    queue first; a test shows a state taken with a queue in flight equals one taken after a
    drain.
 
+## Agreed with mango-jit (2026-10-18)
+
+Its `store_flags` change (5f53258 on m6-jit) lands first and 1b builds on it. The contract:
+`Bus::mark(a)` is the per-store fast path (one byte of `store_flags[page]` compared with
+WRITTEN); `Bus::mark_range(pa, len)` is the bulk path, whose `mark_cold` sets WRITTEN, queues the
+page in `written` and, on a CODE page, records the code lines the range touches. So 1b marks a
+gathered run with `mark_range` (two calls where the FIFO wraps), and the JIT's code-line checks
+come with it. Every RAM writer goes through `mark`/`mark_range` (or `code_written_range` for
+writes the CPU cannot see, such as EFB copies). Handing `written` to the renderer may wait until
+the GP runs; the CODE checks stay with the write (the JIT reads `code_written()` at every block
+end).
+
 ## Order
 
 M4's exit first (the card save across a restart). Then 1a, 1b (with mango-jit), 1c, each
