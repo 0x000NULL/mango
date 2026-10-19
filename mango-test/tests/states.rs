@@ -5,7 +5,7 @@
 
 use mango_core::Gamecube;
 use mango_core::state::StateError;
-use mango_test::{boot, frame, frame_hash, repo_root, roms_dir, run_field};
+use mango_test::{Press, boot, frame, frame_hash, repo_root, roms_dir, run_field};
 use std::path::Path;
 
 fn ram_hash(gc: &Gamecube) -> u64 {
@@ -80,6 +80,53 @@ fn bad_states_are_refused_and_change_nothing() {
         }
         assert!(gc.save_state() == before, "{what}: the machine changed");
     }
+}
+
+/// A run with presses that stops at each of `stops`, saves, and goes on in a freshly booted
+/// machine from that state, must end in the continuous run's state byte for byte at `to`: the
+/// presses land on the same SI polls whether or not a state was loaded on the way.
+fn resumed_runs_match_the_continuous_one(path: &Path, presses: &[&str], stops: &[u64], to: u64) {
+    let name = path.file_name().unwrap().to_string_lossy();
+    let presses: Vec<Press> = presses.iter().map(|p| p.parse().unwrap()).collect();
+    let mut gc = boot(path).unwrap();
+    let mut states = Vec::new();
+    while gc.fields < to {
+        if stops.contains(&gc.fields) {
+            states.push((gc.fields, gc.save_state()));
+        }
+        run_field(&mut gc, &presses).unwrap();
+    }
+    let end = gc.save_state();
+    for (at, state) in states {
+        let mut fresh = boot(path).unwrap();
+        fresh.load_state(&state).unwrap();
+        assert_eq!(fresh.fields, at, "{name}: the field count after loading the state from field {at}");
+        while fresh.fields < to {
+            run_field(&mut fresh, &presses).unwrap();
+        }
+        assert!(fresh.save_state() == end, "{name}: resumed from field {at}, the state at field {to} is not the continuous run's");
+    }
+}
+
+#[test]
+fn our_programs_resume_with_presses() {
+    let bin = repo_root().join("tests/roms/bin");
+    for name in ["hello.iso", "cputest.iso"] {
+        resumed_runs_match_the_continuous_one(&bin.join(name), &["5:A:3", "12:START", "18:SUP+SRIGHT:4"], &[4, 12, 15], 30);
+    }
+}
+
+/// Melee's menus with the M4 run's presses, resumed at the title, in the main menu and between
+/// presses.
+#[test]
+fn melee_resumes_with_presses() {
+    let Some(dir) = roms_dir() else {
+        eprintln!("MANGO_ROMS is unset: skipping the titles");
+        return;
+    };
+    let melee = "Super Smash Bros. Melee (v1.00)/Super Smash Bros. Melee (v1.00).iso";
+    let presses = ["400:A", "700:A", "1300:START", "1950:START", "2250:START:12", "2500:START:12", "2750:A:12"];
+    resumed_runs_match_the_continuous_one(&dir.join(melee), &presses, &[1900, 2255, 2600], 2800);
 }
 
 #[test]
