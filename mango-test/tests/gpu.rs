@@ -261,7 +261,7 @@ fn save_states_round_trip_and_cross_renderers() {
         // Round trip under mango-gpu.
         let mut gc = gpu_machine(&path);
         fields(&mut gc, 20);
-        let state = gc.save_state();
+        let state = gc.save_state().unwrap();
         let first = fields(&mut gc, 10);
         gc.load_state(&state).unwrap();
         assert_eq!(fields(&mut gc, 10), first, "{name}: mango-gpu's fields after loading its own state");
@@ -272,12 +272,35 @@ fn save_states_round_trip_and_cross_renderers() {
         gate(&format!("{name}: mango-gpu's state under mango-sw"), &sw_30, &frame(&sw), OURS);
         // mango-sw's state under mango-gpu.
         let mut sw20 = mango_test::run(&path, 20).unwrap();
-        let sw_state = sw20.save_state();
+        let sw_state = sw20.save_state().unwrap();
         let mut g = gpu_machine(&path);
         g.load_state(&sw_state).unwrap();
         fields(&mut g, 10);
         gate(&format!("{name}: mango-sw's state under mango-gpu"), &sw_30, &gpu_frame(&mut g), OURS);
     }
+}
+
+/// A readback that fails to map refuses the state: no state with a zeroed EFB or XFB picture
+/// (one would load "fine" and be wrong). The machine plays on and saves again once maps work.
+#[test]
+fn a_failed_readback_refuses_the_state() {
+    if !gpu() {
+        return;
+    }
+    let path = repo_root().join("tests/roms/bin/gxtest3.iso");
+    let mut gc = mango_test::boot(&path).unwrap();
+    let mut r = mango_gpu::GpuRenderer::new().unwrap();
+    r.sync_frames = true;
+    r.fail_maps = true;
+    gc.bus.gx.renderer = Box::new(r);
+    for _ in 0..20 {
+        run_field(&mut gc, &[]).unwrap();
+    }
+    match gc.save_state() {
+        Err(mango_core::state::StateError::Renderer(why)) => println!("refused: {why}"),
+        other => panic!("a state with a failed readback: {:?}", other.map(|s| s.len())),
+    }
+    run_field(&mut gc, &[]).unwrap();
 }
 
 /// mango-gpu alone writes RAM as mango-sw does: once its pending copies land (texture and XFB

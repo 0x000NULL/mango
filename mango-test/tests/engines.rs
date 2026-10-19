@@ -31,7 +31,7 @@ fn lockstep(path: &Path, fields: u64, presses: &[Press], renderer: bool) -> (Vec
         let [a, b] = &mut gcs;
         let (la, lb) = (a.cpu.exception_log.replace(Vec::new()), b.cpu.exception_log.replace(Vec::new()));
         assert_eq!(la, lb, "{}: field {field}: the exceptions taken differ", path.display());
-        let (sa, sb) = (a.save_state(), b.save_state());
+        let (sa, sb) = (a.save_state().unwrap(), b.save_state().unwrap());
         if sa != sb {
             let first = sa.iter().zip(&sb).position(|(x, y)| x != y).unwrap_or(sa.len().min(sb.len()));
             panic!(

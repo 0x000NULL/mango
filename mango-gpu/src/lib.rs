@@ -24,7 +24,7 @@ use mango_sw::geom;
 use mango_sw::tex::TexMap;
 use mango_sw::{EFB_HEIGHT, EFB_WIDTH, Fog, Shadow};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Whether the GPU renderer can be used here: a hardware adapter opens.
@@ -414,9 +414,42 @@ struct PendingCopy {
     copy: Target,
     /// The texture entry a texture copy made (none for an XFB copy).
     id: u32,
-    /// The 1x texels on their way back, and whether the map has completed.
+    /// The 1x texels on their way back, and their map.
     back: wgpu::Buffer,
-    done: Arc<AtomicBool>,
+    done: MapFlag,
+}
+
+/// A buffer's map for reading, as its callback reports it: waiting, mapped or failed. A map is
+/// done only when its callback says so (a backend may map well after the queue's work: PowerVR's
+/// Vulkan did), so readers check this, never a poll's return.
+#[derive(Clone)]
+struct MapFlag(Arc<AtomicU8>);
+
+impl MapFlag {
+    const WAITING: u8 = 0;
+    const MAPPED: u8 = 1;
+    const FAILED: u8 = 2;
+
+    /// Start mapping `buf`.
+    fn map(buf: &wgpu::Buffer) -> MapFlag {
+        let f = MapFlag(Arc::new(AtomicU8::new(Self::WAITING)));
+        let g = f.clone();
+        buf.slice(..).map_async(wgpu::MapMode::Read, move |r| g.0.store(if r.is_ok() { Self::MAPPED } else { Self::FAILED }, Ordering::Release));
+        f
+    }
+
+    /// A map that will never complete (the device-lost tests' held copies, `fail_maps`).
+    fn failed() -> MapFlag {
+        MapFlag(Arc::new(AtomicU8::new(Self::FAILED)))
+    }
+
+    /// None while waiting, else whether it mapped.
+    fn mapped(&self) -> Option<bool> {
+        match self.0.load(Ordering::Acquire) {
+            Self::WAITING => None,
+            v => Some(v == Self::MAPPED),
+        }
+    }
 }
 
 /// Where a pending copy's bytes go: a texture copy's tiles, or an XFB copy's YCbYCr rows
@@ -475,7 +508,7 @@ struct XfbEntry {
 enum Readback {
     #[default]
     Idle,
-    Flight(wgpu::Buffer, u64, u32, u32, Arc<AtomicBool>),
+    Flight(wgpu::Buffer, u64, u32, u32, MapFlag),
     Done(Vec<u8>),
 }
 
@@ -589,6 +622,9 @@ pub struct GpuRenderer {
     /// Tests of the device-lost path: the texels of copies recorded from now on never come
     /// back, as when the device is lost mid-copy.
     pub hold_copy_bytes: bool,
+    /// Tests of a failed readback: every synchronous map fails, as a map that errs or never
+    /// completes does.
+    pub fail_maps: bool,
 }
 
 /// Whether a texture of the copy's size in its texture format reads the copy's tiles as the copy
@@ -608,6 +644,27 @@ fn copy_texture_format(copy_fmt: u32) -> u32 {
         2 => 2,
         3 | 11 | 12 => 3,
         f => f,
+    }
+}
+
+/// How long a synchronous readback waits for its maps' callbacks, by the clock.
+const MAP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Call `poll` until `done`, a millisecond apart, for at most `limit` of wall time (not a count
+/// of polls: a driver's poll may return at once, PowerVR's with Timeout). True if `done`.
+fn wait_until(limit: std::time::Duration, done: impl Fn() -> bool, mut poll: impl FnMut()) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        if done() {
+            return true;
+        }
+        if start.elapsed() >= limit {
+            return false;
+        }
+        poll();
+        if !done() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 }
 
@@ -1015,6 +1072,7 @@ impl GpuRenderer {
             pending: std::collections::VecDeque::new(),
             dropped: Arc::default(),
             hold_copy_bytes: false,
+            fail_maps: false,
         };
         // Id 0: what an unused map binds (never sampled).
         let white = r.upload(1, 1, &[vec![255; 4]]);
@@ -1744,11 +1802,7 @@ impl GpuRenderer {
             }
         }));
         if let Some(back) = back {
-            let done = Arc::new(AtomicBool::new(false));
-            let flag = done.clone();
-            if !self.hold_copy_bytes {
-                back.slice(..).map_async(wgpu::MapMode::Read, move |r| flag.store(r.is_ok(), Ordering::Release));
-            }
+            let done = if self.hold_copy_bytes { MapFlag::failed() } else { MapFlag::map(&back) };
             self.pending.push_back(PendingCopy { copy: Target::Xfb { dest, stride, pairs, height: out_h }, id: 0, back, done });
             self.times.lock().unwrap().copies_recorded += 1;
         }
@@ -1792,7 +1846,7 @@ impl GpuRenderer {
     /// as they enter the format) on their way back into a mappable buffer (the flag says when
     /// they have arrived), and its texture at the render scale, as a draw reads it. None when it
     /// has no texels.
-    fn record_copy(&mut self, state: &GxState, copy: &mango_sw::TexCopy) -> Option<(wgpu::Buffer, Arc<AtomicBool>, wgpu::TextureView)> {
+    fn record_copy(&mut self, state: &GxState, copy: &mango_sw::TexCopy) -> Option<(wgpu::Buffer, MapFlag, wgpu::TextureView)> {
         let n = (copy.width * copy.height) as u64;
         if n == 0 {
             return None;
@@ -1853,21 +1907,17 @@ impl GpuRenderer {
             }
             enc.copy_buffer_to_buffer(&staged, 0, &back, 0, n * 4);
         }));
-        let done = Arc::new(AtomicBool::new(false));
-        let flag = done.clone();
-        if !self.hold_copy_bytes {
-            back.slice(..).map_async(wgpu::MapMode::Read, move |r| flag.store(r.is_ok(), Ordering::Release));
-        }
+        let done = if self.hold_copy_bytes { MapFlag::failed() } else { MapFlag::map(&back) };
         Some((back, done, out_view))
     }
 
-    /// A recorded copy's texels, waiting for them if `wait` (never once the device is lost).
-    /// None if they have not arrived (or never will).
-    fn copy_texels(&self, back: &wgpu::Buffer, done: &AtomicBool, wait: bool) -> Option<Vec<[u8; 4]>> {
-        if !done.load(Ordering::Acquire) && wait && self.lost().is_none() {
-            let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    /// A recorded copy's texels, waiting for its map's callback if `wait` (`wait_maps`). None if
+    /// they have not arrived (or never will).
+    fn copy_texels(&self, back: &wgpu::Buffer, done: &MapFlag, wait: bool) -> Option<Vec<[u8; 4]>> {
+        if wait {
+            self.wait_maps(&[done]);
         }
-        if !done.load(Ordering::Acquire) {
+        if done.mapped() != Some(true) {
             return None;
         }
         let mapped = back.slice(..).get_mapped_range().ok()?;
@@ -1987,7 +2037,10 @@ impl GpuRenderer {
             tlut_at: 0,
         };
         let want = map.decode_level(ram, &self.shadow.tlut, 0);
-        let got = self.read_texture(view.texture(), wgpu::TextureAspect::All, copy.width, copy.height, 4);
+        let got = self.read_texture(view.texture(), wgpu::TextureAspect::All, copy.width, copy.height, 4).unwrap_or_else(|e| {
+            eprintln!("mango-gpu: {e}; the check reads zeros");
+            vec![0; (copy.width * copy.height * 4) as usize]
+        });
         if let Some(i) = (0..want.len() / 4).find(|&i| want[4 * i..4 * i + 4] != got[4 * i..4 * i + 4]) {
             let mut c = self.copy_check.lock().unwrap();
             if c.expanded_mismatch.is_none() {
@@ -2007,8 +2060,33 @@ impl GpuRenderer {
         }
     }
 
-    /// A texture's level 0 read back (synchronously), `bpp` bytes a texel, rows packed.
-    fn read_texture(&self, texture: &wgpu::Texture, aspect: wgpu::TextureAspect, w: u32, h: u32, bpp: u32) -> Vec<u8> {
+    /// Wait until each of `flags` has reported (mapped or failed): a blocking poll, then polls
+    /// a millisecond apart for up to two seconds, since a callback may come after the queue's
+    /// work is done. True when all mapped; a failure, a lost device or a callback that never
+    /// comes gives false.
+    fn wait_maps(&self, flags: &[&MapFlag]) -> bool {
+        let dev = &self.gpu.device;
+        let mut first = true;
+        wait_until(
+            MAP_WAIT,
+            || flags.iter().all(|f| f.mapped().is_some()) || self.lost().is_some(),
+            || {
+                // A poll's own result says nothing: PowerVR's returns Timeout at once.
+                let _ = dev.poll(if std::mem::take(&mut first) { wgpu::PollType::wait_indefinitely() } else { wgpu::PollType::Poll });
+            },
+        );
+        flags.iter().all(|f| f.mapped() == Some(true))
+    }
+
+    /// Map `bufs` for reading and wait for them (`wait_maps`); true when all mapped.
+    fn map_all(&self, bufs: &[&wgpu::Buffer]) -> bool {
+        let flags: Vec<MapFlag> = bufs.iter().map(|b| if self.fail_maps { MapFlag::failed() } else { MapFlag::map(b) }).collect();
+        self.wait_maps(&flags.iter().collect::<Vec<_>>())
+    }
+
+    /// A texture's level 0 read back (synchronously), `bpp` bytes a texel, rows packed; an error
+    /// if the map failed (`map_all`).
+    fn read_texture(&self, texture: &wgpu::Texture, aspect: wgpu::TextureAspect, w: u32, h: u32, bpp: u32) -> Result<Vec<u8>, String> {
         let row = align((w * bpp) as u64, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64);
         let dev = &self.gpu.device;
         let buf = dev.create_buffer(&wgpu::BufferDescriptor {
@@ -2027,22 +2105,24 @@ impl GpuRenderer {
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         self.gpu.queue.submit([enc.finish()]);
-        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        let _ = dev.poll(wgpu::PollType::wait_indefinitely());
-        let Ok(mapped) = buf.slice(..).get_mapped_range() else { return vec![0; (w * h * bpp) as usize] };
+        let failed = || format!("a {w}x{h} texture's readback did not map");
+        if !self.map_all(&[&buf]) {
+            return Err(failed());
+        }
+        let mapped = buf.slice(..).get_mapped_range().map_err(|_| failed())?;
         let mut px = Vec::with_capacity((w * h * bpp) as usize);
         for y in 0..h as usize {
             px.extend_from_slice(&mapped[y * row as usize..y * row as usize + (w * bpp) as usize]);
         }
         drop(mapped);
         buf.unmap();
-        px
+        Ok(px)
     }
 
     /// Rows `y0..y1` (at the render scale) of the EFB's color and, when asked, all of its depth
     /// (wgpu copies a depth texture only whole), read back in one submission: tightly packed, 4
-    /// bytes a pixel.
-    fn read_efb_rows(&self, y0: u32, y1: u32, with_depth: bool) -> (Vec<u8>, Vec<u8>) {
+    /// bytes a pixel; an error if a map failed (`map_all`).
+    fn read_efb_rows(&self, y0: u32, y1: u32, with_depth: bool) -> Result<(Vec<u8>, Vec<u8>), String> {
         let w = EFB_WIDTH as u32 * self.scale;
         let row = align(w as u64 * 4, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64);
         let dev = &self.gpu.device;
@@ -2073,23 +2153,24 @@ impl GpuRenderer {
             })
             .collect();
         self.gpu.queue.submit([enc.finish()]);
-        for b in &bufs {
-            b.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let failed = || "the EFB's readback did not map".to_string();
+        if !self.map_all(&bufs.iter().collect::<Vec<_>>()) {
+            return Err(failed());
         }
-        let _ = dev.poll(wgpu::PollType::wait_indefinitely());
-        let mut out = bufs.iter().map(|b| {
-            let mapped = b.slice(..).get_mapped_range().expect("readback mapped");
+        let mut out = Vec::new();
+        for b in &bufs {
             let h = (b.size() / row) as usize;
+            let mapped = b.slice(..).get_mapped_range().map_err(|_| failed())?;
             let mut px = Vec::with_capacity(w as usize * h * 4);
             for y in 0..h {
                 px.extend_from_slice(&mapped[y * row as usize..y * row as usize + (w * 4) as usize]);
             }
             drop(mapped);
             b.unmap();
-            px
-        });
-        let color = out.next().unwrap();
-        (color, out.next().unwrap_or_default())
+            out.push(px);
+        }
+        let mut out = out.into_iter();
+        Ok((out.next().unwrap(), out.next().unwrap_or_default()))
     }
 
     /// Start an XFB entry's readback (once): a copy to a staging buffer and an async map.
@@ -2123,9 +2204,7 @@ impl GpuRenderer {
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         self.gpu.queue.submit([enc.finish()]);
-        let done = Arc::new(AtomicBool::new(false));
-        let flag = done.clone();
-        buf.slice(..).map_async(wgpu::MapMode::Read, move |r| flag.store(r.is_ok(), Ordering::Release));
+        let done = MapFlag::map(&buf);
         *back = Readback::Flight(buf, row, w, h, done);
     }
 
@@ -2136,10 +2215,17 @@ impl GpuRenderer {
             Readback::Done(_) => return true,
             Readback::Idle => return false,
             Readback::Flight(buf, row, w, h, done) => {
-                if !done.load(Ordering::Acquire) {
-                    return false;
-                }
-                let mapped = buf.slice(..).get_mapped_range().expect("readback mapped");
+                let mapped = match done.mapped() {
+                    None => return false,
+                    Some(true) => buf.slice(..).get_mapped_range().ok(),
+                    Some(false) => None,
+                };
+                let Some(mapped) = mapped else {
+                    // A failed map (a lost device): the picture is black, as a lost device's are.
+                    eprintln!("mango-gpu: an XFB readback failed to map; the picture is black");
+                    *b = Readback::Done(vec![0; (w * h * 4) as usize]);
+                    return true;
+                };
                 let mut px = Vec::with_capacity((w * h * 4) as usize);
                 for y in 0..*h as usize {
                     px.extend_from_slice(&mapped[y * *row as usize..y * *row as usize + (w * 4) as usize]);
@@ -2204,18 +2290,23 @@ impl GpuRenderer {
     /// zero), and depth only when the copy reads z. At a render scale each EFB pixel is the
     /// rounded mean of its s x s samples (z: the top-left one), so RAM looks the same at every
     /// scale.
+    /// A failed readback reads as zeros, logged, as a lost device's reads do.
     fn read_efb(&self, state: &GxState) -> (Vec<[u8; 4]>, Vec<u32>) {
         let (sy, h) = ((state.bp[0x49] >> 10) & 0x3FF, ((state.bp[0x4A] >> 10) & 0x3FF) + 1);
         let (ly0, ly1) = (sy.saturating_sub(2).min(EFB_HEIGHT as u32 - 1), (sy + h + 2).min(EFB_HEIGHT as u32));
-        self.efb_at_1x(ly0, ly1, state.bp[0x43] & 7 == 3)
+        let with_depth = state.bp[0x43] & 7 == 3;
+        self.efb_at_1x(ly0, ly1, with_depth).unwrap_or_else(|e| {
+            eprintln!("mango-gpu: {e}; the EFB reads as zeros");
+            (vec![[0; 4]; EFB_WIDTH * EFB_HEIGHT], vec![0; if with_depth { EFB_WIDTH * EFB_HEIGHT } else { 0 }])
+        })
     }
 
     /// EFB lines `ly0..ly1` (at 1x) as mango-sw holds them, the rest zero, depth when asked
     /// (`read_efb`'s averaging at a render scale).
-    fn efb_at_1x(&self, ly0: u32, ly1: u32, with_depth: bool) -> (Vec<[u8; 4]>, Vec<u32>) {
+    fn efb_at_1x(&self, ly0: u32, ly1: u32, with_depth: bool) -> Result<(Vec<[u8; 4]>, Vec<u32>), String> {
         let s = self.scale as usize;
         let w = EFB_WIDTH * s;
-        let (c, z) = self.read_efb_rows(ly0 * s as u32, ly1 * s as u32, with_depth);
+        let (c, z) = self.read_efb_rows(ly0 * s as u32, ly1 * s as u32, with_depth)?;
         let mut color = vec![[0u8; 4]; EFB_WIDTH * EFB_HEIGHT];
         let mut depth = vec![0u32; if with_depth { EFB_WIDTH * EFB_HEIGHT } else { 0 }];
         for y in ly0 as usize..ly1 as usize {
@@ -2245,32 +2336,34 @@ impl GpuRenderer {
                 }
             }
         }
-        (color, depth)
+        Ok((color, depth))
     }
 }
 
 impl GpuRenderer {
     /// The renderer's part of a save state (mango-core gx::rstate): the EFB at 1x, the side
     /// state, and the XFB pool's pictures at the render scale. Everything recorded is submitted
-    /// and read back first.
-    fn gpu_save_state(&mut self) -> Vec<u8> {
+    /// and read back first. A readback that fails is an error (no state with zeroed pictures).
+    fn gpu_save_state(&mut self) -> Result<Vec<u8>, String> {
         use mango_core::gx::rstate::{RendererState, XfbImage};
         self.flush(None);
-        let (color, depth) = self.efb_at_1x(0, EFB_HEIGHT as u32, true);
+        let (color, depth) = self.efb_at_1x(0, EFB_HEIGHT as u32, true)?;
         let s = self.scale;
         let xfb = self
             .xfb
             .iter()
-            .map(|e| XfbImage {
-                dest: e.dest,
-                stride: e.stride,
-                width: e.width,
-                height: e.height,
-                scale: s,
-                rgba: self.read_texture(&e.texture, wgpu::TextureAspect::All, e.width * s, e.height * s, 4),
+            .map(|e| {
+                Ok(XfbImage {
+                    dest: e.dest,
+                    stride: e.stride,
+                    width: e.width,
+                    height: e.height,
+                    scale: s,
+                    rgba: self.read_texture(&e.texture, wgpu::TextureAspect::All, e.width * s, e.height * s, 4)?,
+                })
             })
-            .collect();
-        RendererState {
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(RendererState {
             width: EFB_WIDTH as u32,
             height: EFB_HEIGHT as u32,
             color,
@@ -2280,7 +2373,7 @@ impl GpuRenderer {
             konst: self.shadow.konst,
             xfb,
         }
-        .to_bytes()
+        .to_bytes())
     }
 
     /// `gpu_save_state`'s bytes back: the EFB drawn from them at the render scale, the side
@@ -2872,7 +2965,7 @@ impl Renderer for GpuRenderer {
         }
     }
 
-    fn save_state(&mut self) -> Vec<u8> {
+    fn save_state(&mut self) -> Result<Vec<u8>, String> {
         if let Some(sw) = self.fallen_back() {
             return sw.save_state();
         }

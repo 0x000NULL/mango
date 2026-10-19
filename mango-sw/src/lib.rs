@@ -747,8 +747,8 @@ impl Renderer for SwRenderer {
         self.shadow.bp_written(state, ram, reg);
     }
 
-    fn save_state(&mut self) -> Vec<u8> {
-        mango_core::gx::rstate::RendererState {
+    fn save_state(&mut self) -> Result<Vec<u8>, String> {
+        Ok(mango_core::gx::rstate::RendererState {
             width: EFB_WIDTH as u32,
             height: EFB_HEIGHT as u32,
             color: self.color.clone(),
@@ -759,7 +759,7 @@ impl Renderer for SwRenderer {
             // The XFB is in RAM.
             xfb: Vec::new(),
         }
-        .to_bytes()
+        .to_bytes())
     }
 
     fn load_state(&mut self, data: &[u8], _ram: &[u8]) -> Result<(), String> {

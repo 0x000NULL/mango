@@ -28,7 +28,7 @@ fn round_trip(path: &Path, at: u32, then: u32) {
     for _ in 0..at {
         run_field(&mut gc, &[]).unwrap();
     }
-    let state = gc.save_state();
+    let state = gc.save_state().unwrap();
     let first = after(&mut gc, then);
     // The same machine, back to the state.
     gc.load_state(&state).unwrap();
@@ -40,7 +40,7 @@ fn round_trip(path: &Path, at: u32, then: u32) {
     // Saving the loaded state again gives the same bytes.
     let mut again = boot(path).unwrap();
     again.load_state(&state).unwrap();
-    assert!(again.save_state() == state, "{name}: a loaded state saves as the same bytes");
+    assert!(again.save_state().unwrap() == state, "{name}: a loaded state saves as the same bytes");
 }
 
 #[test]
@@ -58,11 +58,11 @@ fn bad_states_are_refused_and_change_nothing() {
     for _ in 0..10 {
         run_field(&mut gc, &[]).unwrap();
     }
-    let good = gc.save_state();
+    let good = gc.save_state().unwrap();
     for _ in 0..5 {
         run_field(&mut gc, &[]).unwrap();
     }
-    let before = gc.save_state();
+    let before = gc.save_state().unwrap();
     let mut other_version = good.clone();
     other_version[8..12].copy_from_slice(&999u32.to_le_bytes());
     let mut flipped_length = good.clone();
@@ -78,7 +78,7 @@ fn bad_states_are_refused_and_change_nothing() {
         if let Some(want) = want {
             assert_eq!(e, want, "{what}");
         }
-        assert!(gc.save_state() == before, "{what}: the machine changed");
+        assert!(gc.save_state().unwrap() == before, "{what}: the machine changed");
     }
 }
 
@@ -92,11 +92,11 @@ fn resumed_runs_match_the_continuous_one(path: &Path, presses: &[&str], stops: &
     let mut states = Vec::new();
     while gc.fields < to {
         if stops.contains(&gc.fields) {
-            states.push((gc.fields, gc.save_state()));
+            states.push((gc.fields, gc.save_state().unwrap()));
         }
         run_field(&mut gc, &presses).unwrap();
     }
-    let end = gc.save_state();
+    let end = gc.save_state().unwrap();
     for (at, state) in states {
         let mut fresh = boot(path).unwrap();
         fresh.load_state(&state).unwrap();
@@ -104,7 +104,7 @@ fn resumed_runs_match_the_continuous_one(path: &Path, presses: &[&str], stops: &
         while fresh.fields < to {
             run_field(&mut fresh, &presses).unwrap();
         }
-        assert!(fresh.save_state() == end, "{name}: resumed from field {at}, the state at field {to} is not the continuous run's");
+        assert!(fresh.save_state().unwrap() == end, "{name}: resumed from field {at}, the state at field {to} is not the continuous run's");
     }
 }
 

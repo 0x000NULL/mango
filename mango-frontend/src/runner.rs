@@ -430,7 +430,7 @@ mod tests {
         r.set_input(pad(A, (5, 6)));
         assert!(r.next_field(Duration::ZERO).is_none(), "paused: nothing runs");
         assert_eq!(r.late, 1);
-        let state = r.with(|c| c.save_state());
+        let state = r.with(|c| c.save_state()).unwrap();
         r.set_running(true);
         for _ in 0..5 {
             r.next_field(WAIT).unwrap();

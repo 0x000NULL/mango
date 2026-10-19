@@ -232,7 +232,14 @@ impl Console {
         if hw == self.hw {
             return;
         }
-        let state = self.gc.save_state();
+        // A state the renderer cannot read back: keep drawing as before.
+        let state = match self.gc.save_state() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("renderer change: the state could not be taken ({e}); drawing as before");
+                return;
+            }
+        };
         self.install(hw);
         if let Err(e) = self.gc.load_state(&state) {
             eprintln!("renderer change: the state did not load ({e})");
@@ -397,9 +404,10 @@ impl Console {
         self.gc.fields
     }
 
-    /// The machine as a slot body (`pack_state`).
-    pub fn save_state(&mut self) -> Vec<u8> {
-        pack_state(&self.gc.save_state())
+    /// The machine as a slot body (`pack_state`); an error when the renderer cannot read its
+    /// part back (nothing is saved then).
+    pub fn save_state(&mut self) -> Result<Vec<u8>, String> {
+        Ok(pack_state(&self.gc.save_state().map_err(|e| e.to_string())?))
     }
 
     /// Load a slot body (the machine is untouched on failure); the card, the SRAM (battery
@@ -512,10 +520,11 @@ impl<'a> Machine<'a> {
         Machine { c, body: None, picture: std::cell::OnceCell::new() }
     }
 
-    /// A machine to save: its state taken now.
-    pub fn saving(c: &'a mut Console) -> Self {
-        let body = Some(c.save_state());
-        Machine { c, body, picture: std::cell::OnceCell::new() }
+    /// A machine to save: its state taken now. An error when it cannot be (`Console::save_state`),
+    /// before anything is written.
+    pub fn saving(c: &'a mut Console) -> Result<Self, String> {
+        let body = Some(c.save_state()?);
+        Ok(Machine { c, body, picture: std::cell::OnceCell::new() })
     }
 }
 
@@ -756,7 +765,7 @@ pub mod tests {
             c.run_frame();
         }
         let frame = c.frame_count();
-        let meta = MANGO_SLOTS.save(&Machine::saving(&mut c), &rom, 2, 458).unwrap();
+        let meta = MANGO_SLOTS.save(&Machine::saving(&mut c).unwrap(), &rom, 2, 458).unwrap();
         assert_eq!((meta.slot, meta.frame, meta.play_secs), (2, frame, 458));
         assert!(meta.broken.is_none());
         assert_eq!(meta.frame_full, c.picture(), "the thumbnail is the frame, 4:3, in BGR555");
@@ -775,7 +784,7 @@ pub mod tests {
         assert_eq!((c.frame_count(), m2.frame), (frame, frame));
         assert_eq!(c.card().unwrap()[0x4000], 7, "the live card stays");
         // a future state version is listed, not loaded
-        let body = c.save_state();
+        let body = c.save_state().unwrap();
         let mut bytes = MANGO_SLOTS.encode(10, 0, 1, &vec![0u16; PIC_W * PIC_H], &body);
         bytes[32..36].copy_from_slice(&(STATE_VERSION + 1).to_le_bytes());
         fs::write(slot_path(&rom, 3), &bytes).unwrap();
@@ -790,7 +799,7 @@ pub mod tests {
         let pad = PadIn { buttons: crate::input::A, stick: (10, -20), c_stick: (0, 30), triggers: (40, 0) };
         c.set_input(pad);
         c.run_frame();
-        let s = c.save_state();
+        let s = c.save_state().unwrap();
         c.gc.bus.si.pads[0] = None;
         c.load_state(&s).unwrap();
         assert_eq!(c.gc.bus.si.pads[0], Some(to_pad(pad)), "the controller as the host holds it");

@@ -446,7 +446,8 @@ impl Session {
         let rom = self.rom.clone();
         let meta = self.runner.with(|c| {
             let play = frames_to_secs(c.frame_count(), config::fps(c.pal()));
-            MANGO_SLOTS.save(&Machine::saving(c), &rom, slot, play)
+            let m = Machine::saving(c).map_err(|e| anyhow::anyhow!("couldn't save state: {e}"))?;
+            Ok::<_, anyhow::Error>(MANGO_SLOTS.save(&m, &rom, slot, play)?)
         })?;
         self.slots.set(meta);
         Ok(())
@@ -487,7 +488,8 @@ impl Session {
         let rom = self.rom.clone();
         self.runner.with(|c| {
             let play = frames_to_secs(c.frame_count(), config::fps(c.pal()));
-            MANGO_SLOTS.save(&Machine::saving(c), &rom, crate::glue::RESUME_SLOT, play)
+            let m = Machine::saving(c).map_err(|e| anyhow::anyhow!("couldn't save state: {e}"))?;
+            Ok::<_, anyhow::Error>(MANGO_SLOTS.save(&m, &rom, crate::glue::RESUME_SLOT, play)?)
         })?;
         Ok(())
     }
@@ -1083,7 +1085,10 @@ impl App {
                 if let Some(s) = self.session.as_mut() {
                     match s.save_slot(n) {
                         Ok(()) => println!("state saved to slot {n}"),
-                        Err(e) => eprintln!("state save failed: {e:#}"),
+                        Err(e) => {
+                            eprintln!("state save failed: {e:#}");
+                            s.show_toast(save_failed(&e));
+                        }
                     }
                 }
             }
@@ -1305,7 +1310,7 @@ impl App {
                 Ok(()) => s.show_toast(format!("Saved to slot {slot}")),
                 Err(e) => {
                     eprintln!("state save failed: {e:#}");
-                    s.show_toast(format!("Save failed: {e}"));
+                    s.show_toast(save_failed(&e));
                 }
             },
             Outcome::LoadStates => {
@@ -1510,6 +1515,12 @@ impl App {
     }
 }
 
+/// The toast for a state save that failed: the machine could not be read (nothing was written),
+/// or the slot's file could not be.
+fn save_failed(e: &anyhow::Error) -> String {
+    if e.to_string().starts_with("couldn't save state") { "Couldn't save state".to_string() } else { format!("Save failed: {e}") }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1587,6 +1598,27 @@ mod tests {
     }
 
     #[test]
+    fn a_state_the_renderer_cannot_read_back_is_not_written() {
+        // A renderer whose readback fails (mango-gpu's failed map) refuses its part of a state.
+        struct Failing;
+        impl mango_core::gx::Renderer for Failing {
+            fn save_state(&mut self) -> Result<Vec<u8>, String> {
+                Err("the EFB's readback did not map".into())
+            }
+        }
+        let (_dir, rom) = rom_in("savefail");
+        let mut s = session(&rom, 0);
+        play(&mut s, 5);
+        s.set_paused(true);
+        s.runner.with(|c| c.gc.bus.gx.renderer = Box::new(Failing));
+        let e = s.save_slot(3).unwrap_err();
+        assert_eq!(save_failed(&e), "Couldn't save state");
+        assert!(!crate::slots::slot_path(&rom, 3).exists(), "no slot file");
+        assert!(s.save_resume().is_err());
+        assert!(!crate::slots::slot_path(&rom, crate::glue::RESUME_SLOT).exists(), "no resume file");
+    }
+
+    #[test]
     fn start_slot_loads_a_saved_state_and_an_empty_one_keeps_the_boot() {
         let (dir, rom) = rom_in("slot");
         for depth in [0, DEPTH] {
@@ -1655,7 +1687,7 @@ mod tests {
         let mut s = session(&rom, 0);
         play(&mut s, 5);
         let old = crate::slots::SlotFormat { core_version: crate::glue::STATE_VERSION + 1, ..MANGO_SLOTS };
-        s.runner.with(|c| old.save(&Machine::saving(c), &rom, crate::glue::RESUME_SLOT, 1)).unwrap();
+        s.runner.with(|c| old.save(&Machine::saving(c).unwrap(), &rom, crate::glue::RESUME_SLOT, 1)).unwrap();
         for mode in [ResumeMode::Ask, ResumeMode::Always] {
             let mut r = session(&rom, 0);
             r.offer_resume(mode);

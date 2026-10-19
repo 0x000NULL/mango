@@ -21,6 +21,8 @@ pub enum StateError {
     OtherGame([u8; 6]),
     Section([u8; 4]),
     Short,
+    /// The renderer could not read its part back (saving only).
+    Renderer(String),
 }
 
 impl std::fmt::Display for StateError {
@@ -31,6 +33,7 @@ impl std::fmt::Display for StateError {
             StateError::OtherGame(id) => write!(f, "a state for another game ({})", String::from_utf8_lossy(id)),
             StateError::Section(t) => write!(f, "section {} does not match", String::from_utf8_lossy(t)),
             StateError::Short => write!(f, "the state ends early"),
+            StateError::Renderer(e) => write!(f, "the renderer's part could not be read: {e}"),
         }
     }
 }

@@ -140,9 +140,10 @@ pub trait Renderer: Send {
     /// (a write that starts at a page's end runs into the next), is stale.
     fn ram_written(&mut self, _pages: &[u32]) {}
     /// The renderer's part of a save state (its EFB, side state and pictures), in a layout every
-    /// renderer reads, so a state taken under one loads under another.
-    fn save_state(&mut self) -> Vec<u8> {
-        Vec::new()
+    /// renderer reads, so a state taken under one loads under another. An error when the
+    /// renderer cannot read its part back (a GPU readback that failed): no state is made.
+    fn save_state(&mut self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
     }
     /// Restore `save_state`'s bytes (an empty part: the renderer's own start). `ram` is the
     /// loaded state's RAM.

@@ -342,7 +342,7 @@ impl mango_core::gx::Renderer for Tee {
         self.sw.ram_written(pages);
         self.gpu.ram_written(pages);
     }
-    fn save_state(&mut self) -> Vec<u8> {
+    fn save_state(&mut self) -> Result<Vec<u8>, String> {
         // mango-sw's: it holds what mango-gpu does (the tee's XFB is in RAM).
         self.sw.save_state()
     }
@@ -404,7 +404,7 @@ impl mango_core::gx::Renderer for CopyLog {
     fn ram_written(&mut self, pages: &[u32]) {
         self.gpu.ram_written(pages);
     }
-    fn save_state(&mut self) -> Vec<u8> {
+    fn save_state(&mut self) -> Result<Vec<u8>, String> {
         self.gpu.save_state()
     }
     fn load_state(&mut self, data: &[u8], ram: &[u8]) -> Result<(), String> {

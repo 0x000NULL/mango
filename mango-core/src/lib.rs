@@ -140,8 +140,9 @@ impl Gamecube {
         }
     }
 
-    /// The machine as a save state (`state`). Pending GPU copies land first, so RAM is whole.
-    pub fn save_state(&mut self) -> Vec<u8> {
+    /// The machine as a save state (`state`). Pending GPU copies land first, so RAM is whole. An
+    /// error (`StateError::Renderer`) when the renderer cannot read its part back.
+    pub fn save_state(&mut self) -> Result<Vec<u8>, state::StateError> {
         use state::{Field, Writer};
         self.bus.land_all();
         let mut w = Writer::new();
@@ -151,15 +152,15 @@ impl Gamecube {
         w.section(b"CPU ", |w| self.cpu.put(w));
         self.bus.save_state(&mut w);
         w.section(b"MISC", |w| self.fields.put(w));
-        let renderer = self.bus.gx.renderer.save_state();
+        let renderer = self.bus.gx.renderer.save_state().map_err(state::StateError::Renderer)?;
         w.section(b"RNDR", |w| w.bytes(&renderer));
-        w.buf
+        Ok(w.buf)
     }
 
     /// Load a save state. One for another version or game, or that does not parse whole, is
     /// refused and the machine left as it was.
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), state::StateError> {
-        let backup = self.save_state();
+        let backup = self.save_state()?;
         match self.load_unchecked(data) {
             Ok(()) => Ok(()),
             Err(e) => {
