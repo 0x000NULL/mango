@@ -262,13 +262,9 @@ impl Dsp {
             }
             let n = self.ai_len / 4;
             let until = now.min(self.ai_block_end);
-            while self.ai_block_sent < n
-                && self.ai_block_start + sample_cycles(self.ai_block_sent as u64, self.ai_block_rate32) < until
-            {
+            while self.ai_block_sent < n && self.ai_block_start + sample_cycles(self.ai_block_sent as u64, self.ai_block_rate32) < until {
                 let at = (self.ai_block_addr + 4 * self.ai_block_sent) as usize;
-                let s = ram.get(at..at + 4).map_or([0; 2], |b| {
-                    [i16::from_be_bytes([b[0], b[1]]), i16::from_be_bytes([b[2], b[3]])]
-                });
+                let s = ram.get(at..at + 4).map_or([0; 2], |b| [i16::from_be_bytes([b[0], b[1]]), i16::from_be_bytes([b[2], b[3]])]);
                 out.push(s, self.ai_block_rate32);
                 self.ai_block_sent += 1;
             }
@@ -327,11 +323,7 @@ impl Dsp {
                     return 0;
                 }
                 let elapsed = now.saturating_sub(self.ai_block_start);
-                let done = if self.ai_block_rate32 {
-                    elapsed * 2 / CYCLES_PER_2_SAMPLES_32K
-                } else {
-                    elapsed / CYCLES_PER_SAMPLE_48K
-                } * 4;
+                let done = if self.ai_block_rate32 { elapsed * 2 / CYCLES_PER_2_SAMPLES_32K } else { elapsed / CYCLES_PER_SAMPLE_48K } * 4;
                 (self.ai_len.saturating_sub(done as u32) / 32) as u16
             }
             // AR_MODE: titles wait for bit 0 after ARAM init (Wind Waker); YAGCD gives no bits. Ours
@@ -982,12 +974,9 @@ mod tests {
     #[test]
     fn the_card_unlock_task_is_known_by_its_whole_shape() {
         let (len, addr, vector) = CARD_UNLOCK_SHAPE;
-        for (shape, card) in [
-            ((len, addr, vector), true),
-            ((len + 0x10, addr, vector), false),
-            ((len, 0x80, vector), false),
-            ((len, addr, 0x20), false),
-        ] {
+        for (shape, card) in
+            [((len, addr, vector), true), ((len + 0x10, addr, vector), false), ((len, 0x80, vector), false), ((len, addr, 0x20), false)]
+        {
             let mut d = Dsp::new();
             let mut ram = vec![0u8; 0x1000];
             for (o, v) in [(0x100, 0x8000_0200u32), (0x104, 8), (0x108, 0), (0x10C, 0x8000_0300)] {
@@ -1172,13 +1161,35 @@ mod tests {
         assert_eq!(out.frames.len(), 20);
         assert_eq!(out.frames[19], [0, 0]);
     }
-
 }
 
 // The mail log is a probe's: not state.
 crate::fields!(Dsp {
-    to_dsp, to_cpu, outbox, csr, aram, ar_regs, ai_start, ai_len, ai_playing, ai_block_end, ai_block_start,
-    ai_block_addr, ai_block_rate32, ai_block_sent,
-    greeting_pending, boot_cmd, task, cmd_left, cmd_words, zelda, zelda_request_at, ax_header, ax_lists, tm_pending, switch, card_cmd,
+    to_dsp,
+    to_cpu,
+    outbox,
+    csr,
+    aram,
+    ar_regs,
+    ai_start,
+    ai_len,
+    ai_playing,
+    ai_block_end,
+    ai_block_start,
+    ai_block_addr,
+    ai_block_rate32,
+    ai_block_sent,
+    greeting_pending,
+    boot_cmd,
+    task,
+    cmd_left,
+    cmd_words,
+    zelda,
+    zelda_request_at,
+    ax_header,
+    ax_lists,
+    tm_pending,
+    switch,
+    card_cmd,
 });
 crate::fields!(Task { iram_mmem, iram_addr, iram_len, dram_mmem, init_vector, ucode_hash, started });
