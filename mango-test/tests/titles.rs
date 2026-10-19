@@ -34,3 +34,19 @@ fn melee_title_screen() {
         assert_eq!(hash, "0a1e3736f7c51258");
     }
 }
+
+/// M4's scripted run into a match (approved 2026-10-18): past the prompts and the title, 1-P
+/// Mode, Regular Match, Classic, Kirby picked with the stick, Start; at field 3900 Kirby walks
+/// right on Great Bay against Link, the clock running. The gate's title runs use run_fast
+/// (MANGO_ENGINE=fast) since the interpreter gave the same state bytes at field 3900.
+#[test]
+fn melee_reaches_a_match() {
+    let disc = "Super Smash Bros. Melee (v1.00)/Super Smash Bros. Melee (v1.00).iso";
+    let presses = [
+        "400:A", "700:A", "1300:START", "1950:START", "2250:START:12", "2500:START:12", "2750:A:12", "3050:A:12",
+        "3310:SUP+SRIGHT:30", "3340:SUP:9", "3340:SRIGHT:5", "3370:A:8", "3420:START:8", "3760:SRIGHT:60",
+    ];
+    if let Some(hash) = title_hash(disc, 3900, &presses) {
+        assert_eq!(hash, "0f2d06e38e201096");
+    }
+}
