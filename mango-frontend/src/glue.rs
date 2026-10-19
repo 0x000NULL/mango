@@ -115,6 +115,25 @@ pub fn card_path(cards_dir: &Path, region: &str) -> PathBuf {
     cards_dir.join(format!("{region}-A.raw"))
 }
 
+/// The console's SRAM, one battery-backed store for the whole console (YAGCD 10.5: the
+/// language, sound mode, RTC bias and both slots' Flash IDs, which a format writes):
+/// `sram.bin` in the folder above the cards (`<data>/mango`; 2026-10-19).
+pub fn sram_path(card: &Path) -> PathBuf {
+    let cards = card.parent().unwrap_or(Path::new("."));
+    cards.parent().unwrap_or(cards).join("sram.bin")
+}
+
+/// The SRAM file's backup (the one before the last write).
+pub fn sram_backup(path: &Path) -> PathBuf {
+    path.with_extension("bin.bak")
+}
+
+/// The saved SRAM: the file, else its backup, when either is 64 bytes.
+pub fn read_sram(path: &Path) -> Option<[u8; mango_core::exi::SRAM_SIZE]> {
+    let read = |p: &Path| std::fs::read(p).ok().and_then(|d| d.try_into().ok());
+    read(path).or_else(|| read(&sram_backup(path)))
+}
+
 /// 0RGB -> BGR555 (the top 5 of each 8 bits).
 pub fn bgr555(p: u32) -> u16 {
     (((p >> 19) & 31) | ((p >> 11) & 31) << 5 | ((p >> 3) & 31) << 10) as u16
@@ -313,6 +332,16 @@ impl Console {
         self.card_unsaved || self.gc.bus.exi.cards[0].as_ref().is_some_and(|c| c.dirty)
     }
 
+    /// The SRAM as it stands.
+    pub fn sram(&self) -> [u8; mango_core::exi::SRAM_SIZE] {
+        self.gc.bus.exi.sram
+    }
+
+    /// Restore a saved SRAM (before the game reads it, at the start).
+    pub fn set_sram(&mut self, sram: [u8; mango_core::exi::SRAM_SIZE]) {
+        self.gc.bus.exi.sram = sram;
+    }
+
     /// Slot A's image as it stands.
     pub fn card(&self) -> Option<Vec<u8>> {
         self.gc.bus.exi.cards[0].as_ref().map(|c| c.data.clone())
@@ -349,7 +378,9 @@ impl Console {
     /// its dirty flag) and the host's controllers stay.
     pub fn reset(&mut self) -> Result<()> {
         let card = self.gc.bus.exi.cards[0].take();
+        let sram = self.gc.bus.exi.sram;
         self.gc = mango_test::boot(&self.image)?;
+        self.gc.bus.exi.sram = sram;
         let hw = self.hw;
         self.install(hw);
         if let Some(card) = card {
@@ -371,11 +402,14 @@ impl Console {
         pack_state(&self.gc.save_state())
     }
 
-    /// Load a slot body (the machine is untouched on failure); the card and the host's
-    /// controllers stay, and the picture is the state's.
+    /// Load a slot body (the machine is untouched on failure); the card, the SRAM (battery
+    /// backed, as the card is kept) and the host's controllers stay, and the picture is the
+    /// state's.
     pub fn load_state(&mut self, body: &[u8]) -> Result<(), String> {
         let raw = unpack_state(body)?;
+        let sram = self.gc.bus.exi.sram;
         self.gc.load_state(&raw).map_err(|e| e.to_string())?;
+        self.gc.bus.exi.sram = sram;
         self.halted = None;
         self.restart_sound();
         self.apply_ports();

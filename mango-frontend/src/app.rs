@@ -66,6 +66,13 @@ pub fn game_title(rom: &Path) -> String {
     }
 }
 
+/// The console's SRAM file and what it holds.
+pub struct SramFile {
+    pub path: PathBuf,
+    last: [u8; mango_core::exi::SRAM_SIZE],
+    pub writes: u64,
+}
+
 /// Memory card A's file and when it is owed a write.
 pub struct CardFile {
     pub path: PathBuf,
@@ -83,6 +90,8 @@ pub struct Session {
     pub pal: bool,
     /// Memory card A's file.
     pub card: CardFile,
+    /// The console's SRAM file.
+    pub sram: SramFile,
     pub slots: SlotSet,
     pub audio: Option<AudioOut>,
     pub pacer: Pacer,
@@ -162,6 +171,11 @@ impl Session {
             eprintln!("warning: {}: {e}", dir.display());
         }
         console.insert_card(crate::glue::read_card(&card));
+        let sram_path = crate::glue::sram_path(&card);
+        if let Some(sram) = crate::glue::read_sram(&sram_path) {
+            console.set_sram(sram);
+        }
+        let sram = SramFile { path: sram_path, last: console.sram(), writes: 0 };
         if card.is_file() {
             println!("memory card A: {}", card.display());
         }
@@ -191,6 +205,7 @@ impl Session {
             game,
             pal,
             card: CardFile { path: card, pending: None, writes: 0 },
+            sram,
             slots,
             audio,
             pacer: Pacer::new(),
@@ -266,6 +281,11 @@ impl Session {
 
     /// A field's card write starts (or restarts) the card file's wait.
     fn take_writes(&mut self, field: &Field) {
+        if let Some(sram) = field.sram
+            && sram != self.sram.last
+        {
+            self.write_sram(sram);
+        }
         if field.card_written {
             self.card.pending = Some(self.frames);
         }
@@ -276,6 +296,24 @@ impl Session {
         self.card.pending = None;
         let Some(data) = self.runner.with(|c| c.take_card()) else { return };
         self.write_card(&data);
+    }
+
+    /// Write the SRAM file the field it changes: the last file becomes the backup first, then
+    /// the new one replaces it atomically.
+    fn write_sram(&mut self, sram: [u8; mango_core::exi::SRAM_SIZE]) {
+        let path = &self.sram.path;
+        if path.is_file()
+            && let Err(e) = std::fs::copy(path, crate::glue::sram_backup(path))
+        {
+            eprintln!("SRAM backup failed: {e}");
+        }
+        match crate::saves::write_atomic(path, &sram) {
+            Ok(()) => {
+                self.sram.last = sram;
+                self.sram.writes += 1;
+            }
+            Err(e) => eprintln!("SRAM save failed: {e:#}"),
+        }
     }
 
     fn write_card(&mut self, data: &[u8]) {
@@ -537,6 +575,7 @@ fn shown_field(c: &Console) -> Field {
         frames: c.frame_count(),
         card_written: false,
         rumble: c.rumble(),
+        sram: Some(c.sram()),
         halted: c.halted().map(str::to_string),
     }
 }
@@ -1657,22 +1696,64 @@ mod tests {
             assert_eq!((card.len(), card[0x8000]), (mango_core::card::CARD_SIZE, 0x5A), "depth {depth}");
             assert!(s.save_written.is_some(), "the foot says when");
             assert_eq!(s.card.writes, 1);
-            // a reset writes what is owed first
+            assert!(!s.sram.path.is_file(), "depth {depth}: no SRAM file while the SRAM is as it was");
+            // a game writes the SRAM (a format's Flash ID): its file follows that field
+            s.runner.clear();
+            s.runner.with(|c| {
+                let mut sram = c.sram();
+                sram[0x14] = 0xA5;
+                c.set_sram(sram)
+            });
+            // the fields the queue ran ahead with still carry the SRAM before the write
+            play(&mut s, DEPTH + 1);
+            s.set_paused(true);
+            assert_eq!(std::fs::read(&s.sram.path).unwrap()[0x14], 0xA5, "depth {depth}: the SRAM file");
+            assert_eq!(s.sram.path, dir.join("sram.bin"), "depth {depth}: one file above the cards");
+            // a reset writes the card owed first and keeps the SRAM (battery backed)
             s.runner.with(|c| write_card(c, 0x9000, 0x6B));
             s.reset();
             assert_eq!(std::fs::read(&s.card.path).unwrap()[0x9000], 0x6B, "depth {depth}: the reset wrote the card first");
+            assert_eq!(s.runner.with(|c| c.sram()[0x14]), 0xA5, "depth {depth}: the reset kept the SRAM");
             assert!(s.load_slot(1).is_ok());
+            assert_eq!(s.runner.with(|c| c.sram()[0x14]), 0xA5, "depth {depth}: an older state does not roll the SRAM back");
             assert_eq!(s.runner.with(|c| c.card().unwrap()[0x8000]), 0x5A, "depth {depth}: an older state does not roll the card back");
             drop(s);
             let mut again = session(&rom, 0);
             assert!(again.save_written.is_some(), "the file's time at start");
             assert_eq!(again.runner.with(|c| c.card().unwrap()[0x9000]), 0x6B, "depth {depth}: the next session reads the card");
+            assert_eq!(again.runner.with(|c| c.sram()[0x14]), 0xA5, "depth {depth}: and its SRAM");
             assert!(!again.runner.with(|c| c.card_dirty()), "loading is not a write");
             let names: Vec<String> =
                 std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
             assert!(names.iter().all(|n| !n.ends_with(".raw")), "no card beside the disc: {names:?}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// The SRAM file: a new one, the backup kept at each write, the backup read when the file is
+    /// not an SRAM.
+    #[test]
+    fn the_sram_file_and_its_backup() {
+        let (dir, rom) = rom_in("sram");
+        let mut s = session(&rom, 0);
+        for v in [1u8, 2] {
+            s.runner.clear();
+            s.runner.with(|c| {
+                let mut sram = c.sram();
+                sram[0x3A] = v;
+                c.set_sram(sram)
+            });
+            play(&mut s, DEPTH + 1);
+            s.set_paused(true);
+        }
+        assert_eq!(s.sram.writes, 2);
+        assert_eq!(std::fs::read(&s.sram.path).unwrap()[0x3A], 2);
+        assert_eq!(std::fs::read(crate::glue::sram_backup(&s.sram.path)).unwrap()[0x3A], 1, "the one before");
+        drop(s);
+        std::fs::write(dir.join("sram.bin"), b"torn").unwrap();
+        let mut again = session(&rom, 0);
+        assert_eq!(again.runner.with(|c| c.sram()[0x3A]), 1, "a file that is not an SRAM: the backup");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// F6 writes the card now, changed or not.

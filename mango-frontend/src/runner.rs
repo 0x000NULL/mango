@@ -42,6 +42,8 @@ pub struct Field {
     pub card_written: bool,
     /// Each controller's rumble motor as the field ended.
     pub rumble: [bool; PORTS],
+    /// The SRAM as the field ended (the presenter writes its file when it changes).
+    pub sram: Option<[u8; mango_core::exi::SRAM_SIZE]>,
     /// The CPU stopped: what it hit.
     pub halted: Option<String>,
 }
@@ -64,6 +66,7 @@ impl Field {
             frames: c.frame_count(),
             card_written,
             rumble: c.rumble(),
+            sram: Some(c.sram()),
             halted: c.halted().map(str::to_string),
         }
     }
