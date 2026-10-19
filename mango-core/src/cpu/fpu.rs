@@ -1001,19 +1001,19 @@ mod fast_tests {
     fn operand(r: &mut Rng, single: bool) -> u64 {
         let v = r.next();
         let sign = v & (1 << 63);
-        let exp = |r: &mut Rng, lim: i64| ((r.next() % (2 * lim as u64 + 1)) as i64 - lim) as u64;
+        let exp = |r: &mut Rng, lim: i64| ((r.next() % (2 * lim as u64 + 1)) as i64 - lim + 1023) as u64; // a biased exponent
         match v % 13 {
             0 => v,                                                     // any bits
-            1 => sign | ((exp(r, 30) + 1023) << 52) | (r.next() >> 12), // a double near 1
+            1 => sign | (exp(r, 30) << 52) | (r.next() >> 12), // a double near 1
             2 | 3 => {
                 let m = (r.next() >> 41) << 29; // a single's 23 bits
-                sign | ((exp(r, 40) + 1023) << 52) | m
+                sign | (exp(r, 40) << 52) | m
             }
             4 => {
                 let m = (r.next() & 0x7) << 49; // three bits: exact products and ties
-                sign | ((exp(r, 10) + 1023) << 52) | m
+                sign | (exp(r, 10) << 52) | m
             }
-            5 => sign | ((exp(r, 2) + 1023) << 52) | ((r.next() & 1) << 29) | (0x7FFFFu64 << 33), // all ones near a single's last bit
+            5 => sign | (exp(r, 2) << 52) | ((r.next() & 1) << 29) | (0x7FFFFu64 << 33), // all ones near a single's last bit
             6 => sign,                                                                            // a zero
             7 => sign | ((if single { 1023 - 126 } else { 1023 - 450 }) << 52) | ((r.next() >> 41) << 29), // the low edge
             8 => sign | ((if single { 1023 + 126 } else { 1023 + 450 }) << 52) | ((r.next() >> 41) << 29), // the high edge
@@ -1023,7 +1023,7 @@ mod fast_tests {
             // The smallest normal single and its neighbours: with a tiny product or summand, the
             // exact result lands just below or above it (tininess is detected before rounding).
             10 => sign | ((1023 - 126) << 52) | ((r.next() % 3) << 29),
-            _ => sign | ((exp(r, 60) + 1023) << 52) | ((r.next() >> 41) << 29),
+            _ => sign | (exp(r, 60) << 52) | ((r.next() >> 41) << 29),
         }
     }
 
