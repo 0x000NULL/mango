@@ -54,7 +54,7 @@ impl DeviceLoss {
 /// Whether a hardware adapter opens here (or a software one, with MANGO_GPU_ALLOW_SOFTWARE=1),
 /// with the reason when it does not.
 pub fn adapter_opens() -> Result<String, String> {
-    device::open().map(|g| g.info.to_string())
+    device::open(DRAW_BYTES).map(|g| g.info.to_string())
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -714,7 +714,13 @@ impl GpuRenderer {
             return Err(format!("render scale {scale}: 1 to 4"));
         }
         let t_open = std::time::Instant::now();
-        let gpu = device::open()?;
+        let gpu = device::open(DRAW_BYTES)?;
+        // A scale whose EFB the adapter's textures cannot hold: the largest that fits.
+        let wanted = scale;
+        let scale = scale.min(gpu.max_scale);
+        if scale < wanted {
+            eprintln!("mango-gpu: {wanted}x needs {}-texel textures, this GPU has {}: drawing at {scale}x", 640 * wanted, gpu.adapter.limits().max_texture_dimension_2d);
+        }
         let open = t_open.elapsed();
         let t_setup = std::time::Instant::now();
         let lost: Arc<Mutex<Option<String>>> = Arc::default();
@@ -1098,6 +1104,11 @@ impl GpuRenderer {
     /// The adapter this renderer uses.
     pub fn adapter(&self) -> &device::AdapterSummary {
         &self.gpu.info
+    }
+
+    /// The largest render scale this adapter's textures fit (1-4): the scales to offer.
+    pub fn max_scale(&self) -> u32 {
+        self.gpu.max_scale
     }
 
     /// Why the GPU was given up for mango-sw, once it has been.
@@ -1554,6 +1565,10 @@ impl GpuRenderer {
             grow(&mut self.vbuf, vbytes.len() as u64, wgpu::BufferUsages::VERTEX, "vertices");
             grow(&mut self.ubuf, self.uniforms.len() as u64, wgpu::BufferUsages::UNIFORM, "uniforms");
             grow(&mut self.pbuf, pbytes.len().max(16) as u64, wgpu::BufferUsages::STORAGE, "planes");
+            {
+                let mut t = self.times.lock().unwrap();
+                t.planes_peak = t.planes_peak.max(self.pbuf.as_ref().unwrap().size());
+            }
             if !vbytes.is_empty() {
                 queue.write_buffer(self.vbuf.as_ref().unwrap(), 0, &vbytes);
                 queue.write_buffer(self.pbuf.as_ref().unwrap(), 0, &pbytes);
@@ -2888,6 +2903,9 @@ pub struct Times {
     pub copies_landed: u64,
     pub copies_forced: u64,
     pub landing: std::time::Duration,
+    /// The largest plane buffer one flush bound, in bytes (the storage binding it needs:
+    /// `device::missing_limit`).
+    pub planes_peak: u64,
 }
 
 impl Drop for GpuRenderer {
@@ -3146,7 +3164,7 @@ mod tests {
     }
 }
 
-/// The render scale this renderer draws at.
+/// The render scale this renderer draws at: the one asked for, or the largest the adapter fits.
 impl GpuRenderer {
     pub fn scale(&self) -> u32 {
         self.scale

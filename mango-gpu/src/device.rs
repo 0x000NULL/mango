@@ -2,7 +2,9 @@
 //! adapter such as WARP, Basic Render or llvmpipe is used only with MANGO_GPU_ALLOW_SOFTWARE=1),
 //! and the device and queue. Our choices (M3-DESIGN): Vulkan first on Windows, Linux and Android,
 //! then DX12 on Windows and GL on Linux and Android; Metal on Apple; a discrete GPU before an
-//! integrated one.
+//! integrated one. The device gets the adapter's own limits, and an adapter is used only if they
+//! hold what mango-gpu uses (`missing_limit`); wgpu's default limits ask for more than some
+//! phones have (PowerVR: 15 inter-stage variables, not 16), and mango-gpu needs far less.
 
 use wgpu::{Backend, Backends, DeviceType};
 
@@ -92,11 +94,64 @@ pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub info: AdapterSummary,
+    /// The largest render scale whose EFB fits its 2D textures (`max_scale`).
+    pub max_scale: u32,
+}
+
+/// The EFB's size at 1x, the largest texture at 1x (a game's 1024x1024), and the plane buffer one
+/// flush binds whole: measured (Times::planes_peak, 2026-10-19, RTX) at 32 MiB on Wind Waker's
+/// title and 16 MiB in Melee's match, the same at every scale (planes are in 1x units, 576 bytes a
+/// triangle). The flush's other buffers (uniforms, vertices) are smaller. A heavier title could
+/// pass it: then the flush should split by the device's limit (owed, M9).
+const EFB: (u32, u32) = (640, 528);
+const GAME_TEXTURE: u32 = 1024;
+const STORAGE_BINDING: u64 = 32 << 20;
+
+/// The largest render scale (1-4) whose EFB, and the textures copied from it, fit in textures
+/// `max_2d` texels across.
+pub fn max_scale(max_2d: u32) -> u32 {
+    (1..=4).rev().find(|s| EFB.0 * s <= max_2d).unwrap_or(0)
+}
+
+/// The first of mango-gpu's needs that `l` and `flags` do not meet, by its wgpu name: what the
+/// shaders bind (uber: a uniform, the planes storage buffer, nine sampled textures; the copies:
+/// a storage buffer and a storage texture in compute), one inter-stage variable (the triangle
+/// index) beside the position, 8x8 workgroups over the EFB at the largest scale that fits, and
+/// textures of 1x's size (`max_scale` caps the rest).
+pub fn missing_limit(l: &wgpu::Limits, flags: wgpu::DownlevelFlags, uniform_bytes: u64) -> Option<String> {
+    let need = |name: &str, have: u64, want: u64| (have < want).then(|| format!("{name} is {have}, mango-gpu needs {want}"));
+    let groups = (EFB.0 * max_scale(l.max_texture_dimension_2d).max(1)).div_ceil(8) as u64;
+    if !flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS) {
+        return Some("no compute shaders (mango-gpu's copies run in compute: GLES 3.1 or later)".into());
+    }
+    [
+        need("max_texture_dimension_2d", l.max_texture_dimension_2d as u64, EFB.0.max(EFB.1).max(GAME_TEXTURE) as u64),
+        need("max_bind_groups", l.max_bind_groups as u64, 2),
+        need("max_sampled_textures_per_shader_stage", l.max_sampled_textures_per_shader_stage as u64, 9),
+        need("max_storage_buffers_per_shader_stage", l.max_storage_buffers_per_shader_stage as u64, 1),
+        need("max_storage_textures_per_shader_stage", l.max_storage_textures_per_shader_stage as u64, 1),
+        need("max_uniform_buffers_per_shader_stage", l.max_uniform_buffers_per_shader_stage as u64, 1),
+        need("max_dynamic_uniform_buffers_per_pipeline_layout", l.max_dynamic_uniform_buffers_per_pipeline_layout as u64, 1),
+        need("max_uniform_buffer_binding_size", l.max_uniform_buffer_binding_size, uniform_bytes),
+        need("max_storage_buffer_binding_size", l.max_storage_buffer_binding_size, STORAGE_BINDING),
+        need("max_buffer_size", l.max_buffer_size, STORAGE_BINDING),
+        need("max_vertex_buffers", l.max_vertex_buffers as u64, 1),
+        need("max_vertex_attributes", l.max_vertex_attributes as u64, 2),
+        need("max_inter_stage_shader_variables", l.max_inter_stage_shader_variables as u64, 1),
+        need("max_color_attachments", l.max_color_attachments as u64, 1),
+        need("max_compute_workgroup_size_x", l.max_compute_workgroup_size_x as u64, 8),
+        need("max_compute_workgroup_size_y", l.max_compute_workgroup_size_y as u64, 8),
+        need("max_compute_invocations_per_workgroup", l.max_compute_invocations_per_workgroup as u64, 64),
+        need("max_compute_workgroups_per_dimension", l.max_compute_workgroups_per_dimension as u64, groups),
+    ]
+    .into_iter()
+    .flatten()
+    .next()
 }
 
 /// Opens the best adapter: the first backend in our order that has a usable one, a discrete GPU
-/// before an integrated one before anything else.
-pub fn open() -> Result<Gpu, String> {
+/// before an integrated one before anything else. `uniform_bytes`: the largest uniform binding.
+pub fn open(uniform_bytes: u64) -> Result<Gpu, String> {
     let rank = |t: DeviceType| match t {
         DeviceType::DiscreteGpu => 0,
         DeviceType::IntegratedGpu => 1,
@@ -116,11 +171,17 @@ pub fn open() -> Result<Gpu, String> {
         for adapter in adapters {
             // The driver's pipeline cache where the adapter has one (Vulkan).
             let required_features = adapter.features() & wgpu::Features::PIPELINE_CACHE;
-            let desc = wgpu::DeviceDescriptor { label: Some("mango-gpu"), required_features, ..Default::default() };
+            let limits = adapter.limits();
+            if let Some(why) = missing_limit(&limits, adapter.get_downlevel_capabilities().flags, uniform_bytes) {
+                seen.push(format!("  (not enough for mango-gpu: {why})"));
+                continue;
+            }
+            let max_scale = max_scale(limits.max_texture_dimension_2d);
+            let desc = wgpu::DeviceDescriptor { label: Some("mango-gpu"), required_features, required_limits: limits, ..Default::default() };
             match pollster::block_on(adapter.request_device(&desc)) {
                 Ok((device, queue)) => {
                     let info = summary(adapter.get_info());
-                    return Ok(Gpu { adapter, device, queue, info });
+                    return Ok(Gpu { adapter, device, queue, info, max_scale });
                 }
                 Err(e) => seen.push(format!("  (could not open it: {e})")),
             }
@@ -148,6 +209,26 @@ mod tests {
             transient_saves_memory: None,
             limit_bucket: None,
         }
+    }
+
+    #[test]
+    fn the_limits_mango_gpu_needs() {
+        let all = wgpu::DownlevelFlags::all();
+        // WebGL2-class limits are short (no compute, storage); GLES 3.1-class ones are enough,
+        // with 2048-texel textures capping the scale at 3x.
+        let gl = wgpu::Limits::downlevel_defaults();
+        assert_eq!(missing_limit(&gl, all, 1392), None);
+        assert_eq!(max_scale(gl.max_texture_dimension_2d), 3);
+        assert!(missing_limit(&gl, wgpu::DownlevelFlags::empty(), 1392).unwrap().contains("compute"));
+        let webgl = wgpu::Limits::downlevel_webgl2_defaults();
+        assert!(missing_limit(&webgl, all, 1392).unwrap().contains("max_storage_buffers_per_shader_stage"));
+        // PowerVR's 15 inter-stage variables are plenty; 0 is not.
+        let pvr = wgpu::Limits { max_inter_stage_shader_variables: 15, ..wgpu::Limits::default() };
+        assert_eq!(missing_limit(&pvr, all, 1392), None);
+        let none = wgpu::Limits { max_inter_stage_shader_variables: 0, ..wgpu::Limits::default() };
+        assert_eq!(missing_limit(&none, all, 1392).unwrap(), "max_inter_stage_shader_variables is 0, mango-gpu needs 1");
+        assert_eq!(max_scale(wgpu::Limits::default().max_texture_dimension_2d), 4);
+        assert_eq!(max_scale(1024), 1);
     }
 
     #[test]

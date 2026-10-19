@@ -212,6 +212,9 @@ impl Console {
             match mango_gpu::GpuRenderer::with_options(hw.scale.clamp(1, 4), mango_gpu::cache_dir().as_deref()) {
                 Ok(r) => {
                     println!("GPU: {}", r.adapter());
+                    if r.scale() < hw.scale {
+                        self.renderer_note = Some(format!("This GPU draws up to {}x", r.max_scale()));
+                    }
                     self.gc.bus.gx.renderer = Box::new(r);
                     self.drawing = RendererKind::Gpu;
                     return;
