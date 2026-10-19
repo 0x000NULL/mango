@@ -3,10 +3,10 @@
 //!
 //! Devices: channel 0 device 1 is the IPL chip, one device at four address ranges (YAGCD 10.1):
 //! the mask ROM (we have no IPL, so it reads as zeros but for our substitute font), the RTC, the
-//! 64-byte SRAM and the UART (whose writes are kept as a debug log). The memory card slots (channel 0 and 1, device 0) hold
-//! the frontend's cards (`card`), shown by EXT; serial port 1 and channel 2's AD16 are empty. An
-//! absent device reads zeros. Transfers complete at once, inside the write that starts them. Each choice is in
-//! CLEAN-ROOM.
+//! 64-byte SRAM and the UART (whose writes are kept as a debug log). The memory card slots
+//! (channel 0 and 1, device 0) hold the frontend's cards (`card`), shown by EXT; serial port 1
+//! and channel 2's AD16 are empty. An absent device reads zeros. Transfers complete at once,
+//! inside the write that starts them. Each choice is in CLEAN-ROOM.
 
 /// The register block's physical base.
 pub const EXI_BASE: u32 = 0x0C00_6800;
@@ -395,6 +395,8 @@ mod tests {
         exi.write32(0x00, 0, &mut ram, 0);
         exi.write32(0x00, CS1, &mut ram, 0);
         imm(&mut exi, &mut ram, 4, 1, (crate::font::ANSI_ADDRESS + 0x100) << 6);
+        exi.write32(0x04, 0x200, &mut ram, 0);
+        exi.write32(0x08, 0x100, &mut ram, 0);
         exi.write32(0x0C, CR_DMA | CR_TSTART, &mut ram, 0);
         assert_eq!(&ram[0x200..0x300], &all[..]);
     }
