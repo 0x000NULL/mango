@@ -15,7 +15,7 @@ pub mod pending;
 pub mod rstate;
 pub mod vertex;
 
-use vertex::{Cursor, Format, Vertex, load_vertex, load_vertex_traced, vertex_size};
+use vertex::{Format, Layout, Vertex, load_vertices};
 
 pub const CP_BASE: u32 = 0x0C00_0000;
 pub const CP_SIZE: u32 = 0x80;
@@ -211,6 +211,10 @@ pub struct Gx {
     need: usize,
     /// The FIFO chunk being run, reused.
     chunk: Vec<u8>,
+    /// Each VAT's decoded layout (rebuilt when its registers change; not kept in a state).
+    layouts: [Option<Layout>; 8],
+    /// A draw's vertices, reused.
+    verts: Vec<Vertex>,
     /// Commands and primitives executed (diagnostics).
     pub commands: u64,
     pub primitives: u64,
@@ -242,6 +246,8 @@ impl Gx {
             pending: Vec::new(),
             need: 0,
             chunk: Vec::new(),
+            layouts: [None; 8],
+            verts: Vec::new(),
             commands: 0,
             primitives: 0,
             vertices: 0,
@@ -489,6 +495,15 @@ impl Gx {
         }
     }
 
+    /// VAT `vat`'s layout under the current CP registers.
+    fn layout(&mut self, vat: usize) -> &Layout {
+        let cp = &self.state.cp;
+        if !self.layouts[vat].as_ref().is_some_and(|l| l.matches(cp, vat)) {
+            self.layouts[vat] = Some(Layout::new(cp, vat));
+        }
+        self.layouts[vat].as_ref().unwrap()
+    }
+
     /// A state was loaded: what the command in progress needs is not known.
     pub fn loaded(&mut self) {
         self.need = 0;
@@ -506,7 +521,7 @@ impl Gx {
             0x20 | 0x28 | 0x30 | 0x38 => 5,
             0x40 => 9,
             0x61 => 5,
-            0x80..=0xBF => 3 + count()? * vertex_size(&self.state.cp, (op & 7) as usize),
+            0x80..=0xBF => 3 + count()? * self.layout((op & 7) as usize).size,
             _ => {
                 // Unknown: skip the byte (and remember it, for diagnostics).
                 self.bad_opcode.get_or_insert(op);
@@ -592,32 +607,27 @@ impl Gx {
         };
         let vat = (op & 7) as usize;
         let n = u16::from_be_bytes([cmd[1], cmd[2]]) as usize;
-        let load = |gx: &Gx, ram: &[u8]| -> Vec<Vertex> {
-            let mut cur = Cursor { data: &cmd[3..], at: 0 };
-            (0..n).map(|_| load_vertex(&gx.state.cp, vat, &mut cur, ram)).collect()
-        };
-        let traced = if self.copies_pending.any() {
+        let layout = *self.layout(vat);
+        let mut verts = std::mem::take(&mut self.verts);
+        let mut done = false;
+        if self.copies_pending.any() {
             // Indexed attributes read RAM: if any read reaches a pending copy, land it and read
             // again.
-            let reads = std::cell::RefCell::new(Vec::new());
-            let mut cur = Cursor { data: &cmd[3..], at: 0 };
-            let v = (0..n).map(|_| load_vertex_traced(&self.state.cp, vat, &mut cur, ram, &reads)).collect();
-            let hits: Vec<(u32, u32)> = reads.into_inner().into_iter().filter(|&(a, l)| self.copies_pending.hit(a, l)).collect();
-            if hits.is_empty() {
-                Some(v)
-            } else {
-                for (a, l) in hits {
-                    self.land(ram, a, l);
-                }
-                None
+            let mut reads = Vec::new();
+            load_vertices(&layout, &self.state.cp, &cmd[3..], n, ram, &mut verts, Some(&mut reads));
+            let hits: Vec<(u32, u32)> = reads.into_iter().filter(|&(a, l)| self.copies_pending.hit(a, l)).collect();
+            done = hits.is_empty();
+            for (a, l) in hits {
+                self.land(ram, a, l);
             }
-        } else {
-            None
-        };
-        let vertices = traced.unwrap_or_else(|| load(self, ram));
+        }
+        if !done {
+            load_vertices(&layout, &self.state.cp, &cmd[3..], n, ram, &mut verts, None);
+        }
         self.primitives += 1;
         self.vertices += n as u64;
-        self.renderer.draw(&self.state, ram, prim, &vertices);
+        self.renderer.draw(&self.state, ram, prim, &verts);
+        self.verts = verts;
         // The renderer lands what its own texture reads reach.
         if self.copies_pending.any() {
             self.refresh_pending();
