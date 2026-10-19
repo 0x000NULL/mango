@@ -2,8 +2,8 @@
 //! immediate and DMA transfers, and the devices behind them.
 //!
 //! Devices: channel 0 device 1 is the IPL chip, one device at four address ranges (YAGCD 10.1):
-//! the mask ROM (we have no IPL, so it reads as zeros but for our substitute font), the RTC, the 64-byte SRAM and the UART
-//! (whose writes are kept as a debug log). The memory card slots (channel 0 and 1, device 0) hold
+//! the mask ROM (we have no IPL, so it reads as zeros but for our substitute font), the RTC, the
+//! 64-byte SRAM and the UART (whose writes are kept as a debug log). The memory card slots (channel 0 and 1, device 0) hold
 //! the frontend's cards (`card`), shown by EXT; serial port 1 and channel 2's AD16 are empty. An
 //! absent device reads zeros. Transfers complete at once, inside the write that starts them. Each choice is in
 //! CLEAN-ROOM.
