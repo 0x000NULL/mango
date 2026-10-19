@@ -1,8 +1,10 @@
 //! What a title asks of the audio hardware (M5-DESIGN step 1): `audioprobe <image> <fields>
 //! [presses...]` runs the image and prints, by field, each DSP task booted (its microcode hash
 //! and size), the mails to the DSP after it, the audio DMA set-ups (DSP 5030h-5036h), the DSP
-//! control register's writes, the AICR writes and any DVD audio-stream commands (DI E1h-E4h). It
-//! reads only the hardware register trace; the output about titles stays out of git.
+//! control register's writes, the AICR writes and any DVD audio-stream commands (DI E1h-E4h), and
+//! how many samples of the blocks the DMA plays sit at full scale (read at the field's end, when a
+//! block set up in it is still unchanged: the CPU refills it three blocks later). It reads the
+//! hardware register trace and those blocks; the output about titles stays out of git.
 
 use mango_test::{Press, boot, run_field};
 use std::collections::BTreeMap;
@@ -24,6 +26,9 @@ fn main() -> anyhow::Result<()> {
     let mut dma_setups: BTreeMap<(u32, u32), u64> = BTreeMap::new();
     let mut di_cmd0 = 0u32;
     let mut csr_writes: BTreeMap<u16, u64> = BTreeMap::new();
+    // Samples of the played blocks: in all, at full scale (i16::MIN or MAX), and at 30000 or more.
+    let (mut played, mut full, mut near) = (0u64, 0u64, 0u64);
+    let mut blocks = Vec::new();
     for _ in 0..fields {
         run_field(&mut gc, &presses)?;
         let f = gc.fields;
@@ -62,6 +67,9 @@ fn main() -> anyhow::Result<()> {
                         println!("field {f}: audio DMA {start:08x}+{:x} {}", (acc.value & 0x7FFF) * 32, if acc.value & 0x8000 != 0 { "play" } else { "stop" });
                     }
                     *n += 1;
+                    if acc.value & 0x8000 != 0 {
+                        blocks.push((start as usize, (acc.value & 0x7FFF) as usize * 32));
+                    }
                 }
                 // The DSP control register: the first of each value written, then a count.
                 0x0C00_500A => {
@@ -80,9 +88,18 @@ fn main() -> anyhow::Result<()> {
                 _ => {}
             }
         }
+        for (start, len) in blocks.drain(..) {
+            for b in gc.bus.ram.get(start..start + len).unwrap_or(&[]).chunks_exact(2) {
+                let v = i16::from_be_bytes([b[0], b[1]]);
+                played += 1;
+                full += (v == i16::MIN || v == i16::MAX) as u64;
+                near += (v.unsigned_abs() >= 30000) as u64;
+            }
+        }
     }
     println!("after field {}: {} mails; later mails by high half: {by_high:x?}", gc.fields, mails_seen);
     println!("audio DMA set-ups (start, length) -> count: {dma_setups:x?}");
+    println!("played block samples: {played}, at full scale {full}, at 30000 or more {near}");
     println!("DSP CSR writes (value -> count): {csr_writes:x?}");
     println!("mails from the DSP still queued: {:x?}; CSR now {:04x}", gc.bus.dsp.outbox, gc.bus.dsp.csr);
     Ok(())
