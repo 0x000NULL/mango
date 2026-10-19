@@ -65,3 +65,47 @@ fn melee_reaches_a_match() {
         assert_eq!(hash, "0f2d06e38e201096");
     }
 }
+
+/// M4's card exit: Melee formats a blank card in slot A and creates its game data; the card and
+/// the console's SRAM (battery backed, as the frontend keeps it) then go into a fresh machine,
+/// which must mount the card with its save and write nothing to it. Twice: the card in from the
+/// start (the unlock at the same cycle as before) and the card put in at field 300 (another
+/// unlock challenge, so the ID the library derives must not depend on it). Pinned after the
+/// sheet was reviewed (2026-10-19): the opening movie at field 1000, and "has saved
+/// Game Data. Load from this Memory Card?" at field 1500.
+#[test]
+fn melee_card_save_survives_a_restart() {
+    use mango_core::card::CardImage;
+    let Some(dir) = roms_dir() else {
+        eprintln!("MANGO_ROMS is unset: skipping the card save");
+        return;
+    };
+    let disc = dir.join("Super Smash Bros. Melee (v1.00)/Super Smash Bros. Melee (v1.00).iso");
+    // format (Yes, then OK) and create the game data (Yes)
+    let presses: Vec<Press> = ["300:LEFT", "330:A", "500:A", "600:A"].iter().map(|p| p.parse().unwrap()).collect();
+    let mut gc = mango_test::boot(&disc).unwrap();
+    gc.bus.exi.insert_card(0, CardImage::blank());
+    while gc.fields < 800 {
+        run_field(&mut gc, &presses).unwrap();
+    }
+    let card = gc.bus.exi.cards[0].clone().unwrap();
+    assert!(card.dirty, "Melee wrote the card");
+    assert_eq!(&card.data[0x2000..0x2006], b"GALE01", "Melee's file is in the directory (YAGCD 12.3)");
+    let sram = gc.bus.exi.sram;
+    assert_ne!(sram, mango_core::exi::default_sram(), "the format wrote slot A's Flash ID");
+
+    for (insert_at, to, pin) in [(0u64, 1000u64, "cdc3d508972b11dc"), (300, 1500, "f0c29de707505486")] {
+        let mut gc = mango_test::boot(&disc).unwrap();
+        gc.bus.exi.sram = sram;
+        let mut waiting = Some(CardImage { data: card.data.clone(), dirty: false });
+        while gc.fields < to {
+            if gc.fields == insert_at {
+                gc.bus.exi.insert_card(0, waiting.take().unwrap());
+            }
+            run_field(&mut gc, &[]).unwrap();
+        }
+        let after = gc.bus.exi.cards[0].as_ref().unwrap();
+        assert!(!after.dirty && after.data == card.data, "card in at field {insert_at}: the restart wrote nothing to the card");
+        assert_eq!(format!("{:016x}", frame_hash(&frame(&gc))), pin, "card in at field {insert_at}: the frame at field {to}");
+    }
+}
