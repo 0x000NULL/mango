@@ -208,6 +208,45 @@ fn each_backend_asked_for_is_honoured() {
     assert!(opened > 0, "no backend opened at all");
 }
 
+/// MANGO_GPU_TIMESTAMPS is diagnostics only: on each backend that opens here, the frames are the
+/// same with it as without, Times::render_gpu is zero without it, and with it the render passes
+/// are timed where the adapter has timestamp queries; where it has none, nothing is timed and
+/// nothing fails.
+#[test]
+fn render_pass_timestamps_change_nothing_but_times() {
+    if !gpu() {
+        return;
+    }
+    let path = repo_root().join("tests/roms/bin/gxtest3.iso");
+    for b in [mango_gpu::Backends::VULKAN, mango_gpu::Backends::DX12, mango_gpu::Backends::METAL, mango_gpu::Backends::GL] {
+        let run = |timed: bool| {
+            // SAFETY: read only when a renderer opens; a test opening one meanwhile is only timed too.
+            unsafe { std::env::set_var("MANGO_GPU_TIMESTAMPS", if timed { "1" } else { "0" }) };
+            let opened = mango_gpu::GpuRenderer::with_backends(1, None, b);
+            unsafe { std::env::remove_var("MANGO_GPU_TIMESTAMPS") };
+            let r = opened.ok()?;
+            let (on, times, loss) = (r.timestamps(), r.times.clone(), r.device_loss());
+            let mut gc = mango_test::boot(&path).unwrap();
+            gc.bus.gx.renderer = Box::new(r);
+            for _ in 0..30 {
+                run_field(&mut gc, &[]).unwrap();
+            }
+            let hash = frame_hash(&gpu_frame(&mut gc));
+            assert_eq!(loss.why(), None, "{b:?}: the GPU gave up for mango-sw");
+            let t = times.lock().unwrap().render_gpu;
+            Some((hash, on, t))
+        };
+        let Some((plain, off, untimed)) = run(false) else {
+            continue;
+        };
+        assert!(!off && untimed.is_zero(), "{b:?}: timed without MANGO_GPU_TIMESTAMPS ({untimed:?})");
+        let (timed, on, t) = run(true).unwrap();
+        assert_eq!(timed, plain, "{b:?}: the frame changed with the timestamps");
+        assert_eq!(on, !t.is_zero(), "{b:?}: timestamps {on}, render passes {t:?}");
+        println!("{b:?}: timestamp queries {on}; gxtest3's 30 fields' render passes {t:?}");
+    }
+}
+
 /// Nothing depends on when a GPU completes a map: with every map (copies, frames, synchronous
 /// reads) held for a seeded random number of checks after its callback, as on a GPU that maps late
 /// (PowerVR), each of the last fields' frames and the final state (RAM and the renderer's part)

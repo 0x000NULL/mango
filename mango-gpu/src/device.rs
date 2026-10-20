@@ -149,6 +149,11 @@ pub fn missing_limit(l: &wgpu::Limits, flags: wgpu::DownlevelFlags, uniform_byte
     .next()
 }
 
+/// MANGO_GPU_TIMESTAMPS=1: time every EFB render pass on the GPU (Times::render_gpu).
+pub fn timestamps_asked() -> bool {
+    std::env::var("MANGO_GPU_TIMESTAMPS").as_deref() == Ok("1")
+}
+
 /// The backends a name list asks for: a comma list of vulkan, dx12, metal and gl (any case;
 /// MANGO_GPU_BACKENDS). Unknown names are an error.
 pub fn parse_backends(list: &str) -> Result<Backends, String> {
@@ -208,8 +213,11 @@ pub fn open_with(uniform_bytes: u64, asked: Option<Backends>) -> Result<Gpu, Str
         });
         adapters.sort_by_key(|a| rank(a.get_info().device_type));
         for adapter in adapters {
-            // The driver's pipeline cache where the adapter has one (Vulkan).
-            let required_features = adapter.features() & wgpu::Features::PIPELINE_CACHE;
+            // The driver's pipeline cache where the adapter has one (Vulkan); timestamp queries
+            // when MANGO_GPU_TIMESTAMPS is set and the adapter has them (diagnostics:
+            // Times::render_gpu), else nothing changes.
+            let timestamps = if timestamps_asked() { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() };
+            let required_features = adapter.features() & (wgpu::Features::PIPELINE_CACHE | timestamps);
             let limits = adapter.limits();
             if let Some(why) = missing_limit(&limits, adapter.get_downlevel_capabilities().flags, uniform_bytes) {
                 seen.push(format!("  (not enough for mango-gpu: {why})"));

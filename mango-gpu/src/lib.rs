@@ -1145,6 +1145,40 @@ impl GpuRenderer {
         self.gpu.max_scale
     }
 
+    /// Whether the EFB render passes are timed on the GPU (MANGO_GPU_TIMESTAMPS=1 and an adapter
+    /// with timestamp queries): Times::render_gpu.
+    pub fn timestamps(&self) -> bool {
+        self.gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY)
+    }
+
+    /// The render passes the recorded commands make: one per run of draws and clears between
+    /// snapshots.
+    fn render_passes(&self) -> u32 {
+        self.cmds
+            .iter()
+            .enumerate()
+            .filter(|&(i, c)| !matches!(c, Cmd::Snapshot { .. }) && (i == 0 || matches!(self.cmds[i - 1], Cmd::Snapshot { .. })))
+            .count() as u32
+    }
+
+    /// Adds a flush's resolved timestamp pairs to Times::render_gpu, waiting for them (by the
+    /// clock, as every readback). A pair that does not map is left out, with a note.
+    fn add_render_times(&self, read: &wgpu::Buffer) {
+        let flag = MapFlag::map(read, 0);
+        if !self.wait_maps(&[&flag]) {
+            eprintln!("mango-gpu: the render pass times did not map; left out");
+            return;
+        }
+        let ticks: u64 = {
+            let view = read.slice(..).get_mapped_range().unwrap();
+            let stamps: Vec<u64> = view.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+            stamps.chunks(2).map(|p| p[1].saturating_sub(p[0])).sum()
+        };
+        read.unmap();
+        let ns = ticks as f64 * self.gpu.queue.get_timestamp_period() as f64;
+        self.times.lock().unwrap().render_gpu += std::time::Duration::from_nanos(ns as u64);
+    }
+
     /// Why the GPU was given up for mango-sw, once it has been.
     pub fn lost(&self) -> Option<String> {
         self.lost.lock().unwrap().clone()
@@ -1634,6 +1668,11 @@ impl GpuRenderer {
                 self.tex_groups.insert(ids, g);
             }
         }
+        // Diagnostics (MANGO_GPU_TIMESTAMPS): a query pair around each render pass.
+        let ts = self.timestamps().then(|| self.render_passes()).filter(|&n| n > 0).map(|n| {
+            (dev.create_query_set(&wgpu::QuerySetDescriptor { label: Some("render passes"), ty: wgpu::QueryType::Timestamp, count: 2 * n }), n)
+        });
+        let mut qi = 0u32;
         let mut enc = dev.create_command_encoder(&Default::default());
         if !self.cmds.is_empty() {
             let ubuf = self.ubuf.as_ref().unwrap();
@@ -1684,10 +1723,15 @@ impl GpuRenderer {
                         depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
                         stencil_ops: None,
                     }),
-                    timestamp_writes: None,
+                    timestamp_writes: ts.as_ref().map(|(q, _)| wgpu::RenderPassTimestampWrites {
+                        query_set: q,
+                        beginning_of_pass_write_index: Some(qi),
+                        end_of_pass_write_index: Some(qi + 1),
+                    }),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
+                qi += 2;
                 if let Some(v) = self.vbuf.as_ref() {
                     pass.set_vertex_buffer(0, v.slice(..));
                 }
@@ -1739,14 +1783,21 @@ impl GpuRenderer {
                     _ => t.draw_calls += 1,
                 }
             }
-            t.passes += self
-                .cmds
-                .iter()
-                .enumerate()
-                .filter(|&(i, c)| !matches!(c, Cmd::Snapshot { .. }) && (i == 0 || matches!(self.cmds[i - 1], Cmd::Snapshot { .. })))
-                .count() as u64;
+            t.passes += self.render_passes() as u64;
         }
+        let ts_read = ts.as_ref().map(|(q, n)| {
+            let bytes = 2 * *n as u64 * 8;
+            let buffer = |usage| dev.create_buffer(&wgpu::BufferDescriptor { label: Some("render pass times"), size: bytes, usage, mapped_at_creation: false });
+            let resolved = buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
+            let read = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+            enc.resolve_query_set(q, 0..2 * n, &resolved, 0);
+            enc.copy_buffer_to_buffer(&resolved, 0, &read, 0, bytes);
+            read
+        });
         timed!(self.submit, queue.submit([enc.finish()]));
+        if let Some(read) = ts_read {
+            self.add_render_times(&read);
+        }
         self.verts.clear();
         self.planes.clear();
         self.uniforms.clear();
@@ -2955,6 +3006,9 @@ pub struct Times {
     /// Within flush: the queue's submit, and the counts of what it encoded.
     pub submit: std::time::Duration,
     pub passes: u64,
+    /// The GPU's own time in the EFB render passes, from timestamp queries: only with
+    /// MANGO_GPU_TIMESTAMPS=1 on an adapter that has them (`GpuRenderer::timestamps`), else zero.
+    pub render_gpu: std::time::Duration,
     pub draw_calls: u64,
     pub snapshots: u64,
     /// Start-up: opening the device, the rest of `new` (shader modules, fixed pipelines,
