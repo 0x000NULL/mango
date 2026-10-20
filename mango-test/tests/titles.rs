@@ -154,3 +154,12 @@ fn luigis_mansion_opening_sound() {
         assert_eq!(got, ("af1f8c9786f9e9c0".into(), "218a4097603a8b37".into()));
     }
 }
+
+/// M5's listening batch 3, approved on 2026-10-19: Metroid Prime's
+/// opening and title music, fields 0-2400 with no input (the AX HLE with its studio submixes).
+#[test]
+fn metroid_prime_opening_sound() {
+    if let Some(got) = frame_and_sound("Metroid Prime (v1.00)/Metroid Prime (v1.00).iso", 2400) {
+        assert_eq!(got, ("72468cc5d5de5f6c".into(), "6b8e5ab967de6121".into()));
+    }
+}
