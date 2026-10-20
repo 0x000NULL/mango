@@ -209,6 +209,7 @@ impl Gamecube {
         }
         self.bus.after_load();
         self.fast.clear();
+        self.cpu.clear_fetch_line();
         if let Some(j) = &mut self.jit {
             j.flush(&mut self.bus);
         }
@@ -218,5 +219,25 @@ impl Gamecube {
     /// The text our own test programs print (see `tty`).
     pub fn tty(&self) -> String {
         tty::read(&self.bus)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A state load empties the CPU's fetch-line cache: the loaded IBATs and MSR may translate the
+    /// line differently.
+    #[test]
+    fn loading_a_state_empties_the_fetch_line() {
+        let mut gc = Gamecube::new(Cpu::new(), Bus::new(), BootInfo::default());
+        boot::ipl_cpu_state(&mut gc.cpu);
+        gc.bus.ram_write32(0x3100, 0x3860_0001); // li r3,1
+        gc.cpu.pc = 0x8000_3100;
+        let state = gc.save_state().unwrap();
+        gc.cpu.step(&mut gc.bus).unwrap();
+        assert!(!gc.cpu.fetch_line_is_empty());
+        gc.load_state(&state).unwrap();
+        assert!(gc.cpu.fetch_line_is_empty());
     }
 }

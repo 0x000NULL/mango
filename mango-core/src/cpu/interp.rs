@@ -532,11 +532,13 @@ impl Cpu {
             210 => {
                 if self.supervisor(pc) {
                     self.sr[(op >> 16) as usize & 15] = s;
+                    self.clear_fetch_line();
                 }
             }
             242 => {
                 if self.supervisor(pc) {
                     self.sr[(self.gpr[b] >> 28) as usize] = s;
+                    self.clear_fetch_line();
                 }
             }
             284 => logic(self, !(s ^ self.gpr[b])),
@@ -600,7 +602,10 @@ impl Cpu {
             954 => logic(self, s as i8 as i32 as u32),
             // Cache and ordering instructions: the caches are not modelled yet (M1 models the
             // locked data cache; dcbz and dcbi act on memory).
-            54 | 86 | 246 | 278 | 598 | 854 | 982 => {}
+            54 | 86 | 246 | 278 | 598 | 854 => {}
+            // icbi: the instruction cache is not modelled yet (docs/M6-ICACHE.md); the fetch-line
+            // cache is emptied, as the cache model will need.
+            982 => self.clear_fetch_line(),
             470 => {
                 // dcbi: supervisor only; invalidating an uncached model is a no-op
                 self.supervisor(pc);
@@ -899,7 +904,10 @@ impl Cpu {
                 let tb = self.time_base();
                 self.set_time_base((tb & 0xFFFF_FFFF) | (v as u64) << 32);
             }
-            528..=535 => self.ibat[spr as usize - 528] = v,
+            528..=535 => {
+                self.ibat[spr as usize - 528] = v;
+                self.clear_fetch_line();
+            }
             536..=543 => self.dbat[spr as usize - 536] = v,
             912..=919 => self.gqr[spr as usize - 912] = v,
             // DMAQL (bits 4-7) is read only, and our queue is always empty.
@@ -917,7 +925,10 @@ impl Cpu {
             957 => self.pmc[2] = v,
             958 => self.pmc[3] = v,
             955 => self.sia = v,
-            1008 => self.hid0 = v,
+            1008 => {
+                self.hid0 = v;
+                self.clear_fetch_line();
+            }
             1009 => {} // HID1 is read-only (PLL configuration)
             1010 => self.iabr = v,
             1013 => self.dabr = v,

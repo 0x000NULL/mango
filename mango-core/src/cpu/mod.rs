@@ -143,6 +143,17 @@ pub struct Cpu {
     /// When set, every exception taken as (cycle, vector, SRR0): the engines' equality test
     /// compares them (not state; boxed to keep the register file small).
     pub exception_log: Option<Box<Vec<(u64, u32, u32)>>>,
+    /// `step`'s fetch-line cache (not state; docs/M6-ICACHE.md): the 32-byte line the last fetch
+    /// translated in real mode or through an IBAT (EA and PA, low bits clear) and MSR[IR,PR]
+    /// then. While the PC stays in it under the same IR and PR, the translation is the same.
+    /// `fetch_ea` is `u32::MAX` when empty; IBAT, SR and HID0 writes, `icbi` and a state load
+    /// empty it (`clear_fetch_line`). Page-table fetches never enter it. `fetch_prev` holds the
+    /// line before (EA, PA, MSR bits): run_fast steps only the instruction after each poll, and
+    /// a polling loop across two lines (mrt's `vi_wait_field`) alternates between them.
+    fetch_ea: u32,
+    fetch_pa: u32,
+    fetch_msr: u32,
+    fetch_prev: (u32, u32, u32),
 }
 
 /// The time base and decrementer tick at a quarter of the 162 MHz bus clock (Gekko manual 2.1.2.4:
@@ -242,6 +253,10 @@ impl Cpu {
             dec_event: u64::MAX,
             external_pending: false,
             exception_log: None,
+            fetch_ea: u32::MAX,
+            fetch_pa: 0,
+            fetch_msr: 0,
+            fetch_prev: (u32::MAX, 0, 0),
         }
     }
 
@@ -622,11 +637,18 @@ impl Cpu {
         self.external_pending = bus.interrupt_line();
         self.check_interrupts();
         let pc = self.pc;
-        let pa = match self.translate_fetch(bus, pc) {
-            Ok(pa) => pa,
-            Err(Fault) => {
-                self.cycles += 1;
-                return Ok(());
+        let (line, bits) = (pc & !31, self.msr & (msr::IR | msr::PR));
+        let pa = if line == self.fetch_ea && bits == self.fetch_msr {
+            self.fetch_pa | (pc & 31)
+        } else if line == self.fetch_prev.0 && bits == self.fetch_prev.2 {
+            self.fetch_prev.1 | (pc & 31)
+        } else {
+            match self.fetch_line(bus, pc) {
+                Ok(pa) => pa,
+                Err(Fault) => {
+                    self.cycles += 1;
+                    return Ok(());
+                }
             }
         };
         if !bus.is_memory(pa) {
@@ -636,6 +658,30 @@ impl Cpu {
         self.pc = pc.wrapping_add(4);
         self.cycles += 1;
         self.execute(bus, pc, op)
+    }
+
+    /// A fetch from neither cached line: `translate_fetch`, and the line is kept (the current one
+    /// becoming the line before) when real mode or an IBAT translated it (a pure function of
+    /// MSR[IR,PR] and the IBATs).
+    #[inline(never)]
+    fn fetch_line(&mut self, bus: &mut Bus, ea: u32) -> Result<u32, Fault> {
+        let pa = self.translate_fetch(bus, ea)?;
+        if self.msr & msr::IR == 0 || Self::bat_translate(&self.ibat, self.msr & msr::PR != 0, ea).is_some() {
+            self.fetch_prev = (self.fetch_ea, self.fetch_pa, self.fetch_msr);
+            (self.fetch_ea, self.fetch_pa, self.fetch_msr) = (ea & !31, pa & !31, self.msr & (msr::IR | msr::PR));
+        }
+        Ok(pa)
+    }
+
+    /// Empty the fetch-line cache (see `fetch_ea`).
+    pub fn clear_fetch_line(&mut self) {
+        self.fetch_ea = u32::MAX;
+        self.fetch_prev.0 = u32::MAX;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fetch_line_is_empty(&self) -> bool {
+        self.fetch_ea == u32::MAX && self.fetch_prev.0 == u32::MAX
     }
 }
 

@@ -669,3 +669,117 @@ fn run_fast_does_not_skip_a_loop_that_changes() {
     assert!(f.idle_seen.is_empty());
     assert_eq!(m.cpu.cycles, 5_000);
 }
+
+// ---- the fetch-line cache (docs/M6-ICACHE.md): every event that must empty or bypass it ------
+
+fn mtmsr(rs: u32) -> u32 {
+    x_form(rs, 0, 0, 146, false)
+}
+
+const RFI: u32 = (19 << 26) | (50 << 1);
+
+/// mtspr IBAT inside the line being executed: the next instruction of the same line is fetched
+/// through the new BAT.
+#[test]
+fn the_fetch_line_follows_an_ibat_write() {
+    let mut m = machine(&[mtspr(528, 5), mtspr(529, 4), addi(3, 0, 1)]);
+    m.bus.ram_write32(0x10_3108, addi(3, 0, 2));
+    // IBAT0 shrinks to 128 KB (the same mapping for this line), then moves to 100000h.
+    m.cpu.gpr[5] = 0x8000_0002;
+    m.cpu.gpr[4] = 0x0010_0002;
+    m.steps(3);
+    assert_eq!(m.cpu.gpr[3], 2);
+}
+
+/// mtmsr turning translation on inside a real-mode line: the cache is keyed by MSR[IR].
+#[test]
+fn the_fetch_line_follows_mtmsr() {
+    let mut m = machine(&[mtmsr(6), addi(3, 0, 1)]);
+    m.bus.ram_write32(0x10_3104, addi(3, 0, 2));
+    // IBAT1: EA 0-1FFFFh onto 100000h.
+    m.cpu.ibat[2] = 0x0000_0002;
+    m.cpu.ibat[3] = 0x0010_0002;
+    m.cpu.msr &= !msr::IR;
+    m.cpu.pc = 0x3100;
+    m.cpu.gpr[6] = m.cpu.msr | msr::IR;
+    m.steps(2);
+    assert_eq!(m.cpu.gpr[3], 2);
+}
+
+/// rfi into user mode within the same line: the cache is keyed by MSR[PR] (IBAT0 is valid for
+/// the supervisor only, IBAT1 for the user, onto another page).
+#[test]
+fn the_fetch_line_follows_rfi() {
+    let mut m = machine(&[RFI, 0x6000_0000, addi(3, 0, 1)]);
+    m.bus.ram_write32(0x10_3108, addi(3, 0, 2));
+    m.cpu.ibat[0] = 0x8000_1FFE;
+    m.cpu.ibat[2] = 0x8000_0001;
+    m.cpu.ibat[3] = 0x0010_0002;
+    m.cpu.srr0 = ORG + 8;
+    m.cpu.srr1 = m.cpu.msr | msr::PR;
+    m.steps(2);
+    assert_eq!(m.cpu.gpr[3], 2);
+}
+
+/// An exception whose vector is the line being executed under translation: the handler is
+/// fetched in real mode.
+#[test]
+fn the_fetch_line_follows_an_exception() {
+    let mut m = machine(&[]);
+    // IBAT1: EA 0-1FFFFh onto 100000h; `sc` there, the handler at C00h in real mode.
+    m.cpu.ibat[2] = 0x0000_0002;
+    m.cpu.ibat[3] = 0x0010_0002;
+    m.bus.ram_write32(0x10_0C00, (17 << 26) | 2);
+    m.bus.ram_write32(0xC00, addi(3, 0, 7));
+    m.cpu.msr &= !msr::IP;
+    m.cpu.pc = 0xC00;
+    m.steps(2);
+    assert_eq!(m.cpu.gpr[3], 7);
+}
+
+/// SR and HID0 writes and icbi do not change a BAT or real-mode translation, but each empties the
+/// cache (the instruction cache model will need it).
+#[test]
+fn the_fetch_line_is_emptied_by_sr_hid0_and_icbi() {
+    let mtsr = (31 << 26) | (5 << 21) | (3 << 16) | (210 << 1);
+    let icbi = x_form(0, 0, 4, 982, false);
+    for event in [mtsr, mtspr(1008, 6), icbi] {
+        let mut m = machine(&[addi(3, 0, 1), event, addi(3, 0, 2)]);
+        m.cpu.gpr[4] = ORG;
+        m.cpu.gpr[5] = m.cpu.sr[3];
+        m.cpu.gpr[6] = m.cpu.hid0;
+        m.steps(1);
+        assert!(!m.cpu.fetch_line_is_empty(), "{event:08x}: the line is cached");
+        m.steps(1);
+        assert!(m.cpu.fetch_line_is_empty(), "{event:08x} empties it");
+        m.steps(1);
+        assert_eq!(m.cpu.gpr[3], 2);
+    }
+}
+
+/// A page-table fetch never enters the cache.
+#[test]
+fn a_page_table_fetch_is_not_cached() {
+    let mut m = machine(&[addi(3, 0, 1)]);
+    m.cpu.ibat = [0; 8];
+    m.steps(1);
+    assert!(m.cpu.fetch_line_is_empty());
+}
+
+/// The line before is remembered too: an IBAT write must forget it as well. Start in line A,
+/// branch back into line B (A becomes the line before), and let B's last instruction remap the
+/// IBAT so execution falls through into A, which must be fetched through the new mapping.
+#[test]
+fn the_line_before_follows_an_ibat_write() {
+    let nop = 0x6000_0000;
+    let b_back = (18 << 26) | (-8i32 as u32 & 0x03FF_FFFC);
+    let mut m = machine(&[nop, nop, nop, nop, nop, nop, nop, mtspr(529, 4), b_back]);
+    m.bus.ram_write32(0x10_3120, addi(3, 0, 2));
+    // IBAT0 as a 128 KB block onto 0, so one IBAT0L write moves it to 100000h.
+    m.cpu.ibat[0] = 0x8000_0002;
+    m.cpu.ibat[1] = 0x0000_0002;
+    m.cpu.gpr[4] = 0x0010_0002;
+    m.cpu.pc = ORG + 0x20;
+    m.steps(4);
+    assert_eq!(m.cpu.gpr[3], 2);
+}
