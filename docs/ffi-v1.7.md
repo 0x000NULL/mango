@@ -42,7 +42,7 @@ and all of v1.7 (part 2).
 | `card_*` | slot 0 = **memory card A**, slot 1 = **B**: a Memory Card 2043 image, exactly **16 MiB** (16777216) each. Slot 0 is **not** `sram_*` (Starfruit's precedent, not Fig's). Default: A in (formatted blank, 0xFF, as a new card), B out. **One card per region** is the apps' rule: they key it on `fb_mango_region` (part 2, item 6), as consoles and the desktop do (`<region>-A.raw`) |
 | `sram_*` | the **console's SRAM**: exactly 64 bytes (language, sound mode, the clock's bias, the slots' flash IDs). **One per console, not per game**: the apps keep a single Mango SRAM file (the desktop's `sram.bin`) and restore it before every first frame. `sram_write` takes exactly 64 bytes before the first frame (`FB_ERR_SAVE` otherwise); `sram_dirty` after a game changes a setting or formats a card |
 | `audio_read` | 48 kHz stereo: the DSP's output and the DVD audio stream, mixed and resampled, paced by emulated time |
-| `state_*` | Mango's own format (`MNGOCORE`, its version, the disc's identity, the machine, the renderer's part). About 45 MB uncompressed (24 MB RAM, 16 MB ARAM, the rest; apps compress). **No disc, no cards, no SRAM**: a load keeps the live ones and never rolls a save back. Another identity or version, or garbage, is `FB_ERR_STATE` and changes nothing. A state loads into **either renderer** (saved on the GPU, loaded on mango-sw, and back). **New for `state_save`:** on a GPU renderer it reads the GPU back; if that read fails, `state_save` returns `FB_ERR_STATE` and writes nothing (the desktop's "Couldn't save state") |
+| `state_*` | Mango's own format (`MNGOCORE`, its version, the disc's identity, the machine, the renderer's part). About 45 MB uncompressed at 1x (24 MB RAM, 16 MB ARAM, the rest); **the apps compress it** (lz4 or zstd, as every fruit's StateStore). The scale and states: rule (i). **No disc, no cards, no SRAM**: a load keeps the live ones and never rolls a save back. Another identity or version, or garbage, is `FB_ERR_STATE` and changes nothing. A state loads into **either renderer** (saved on the GPU, loaded on mango-sw, and back). **New for `state_save`:** on a GPU renderer it reads the GPU back; if that read fails, `state_save` returns `FB_ERR_STATE` and writes nothing (the desktop's "Couldn't save state") |
 | `reset` | a power-on with the same disc; the cards, the SRAM, the renderer choice, the scale, the JIT setting and the host inputs stay |
 
 ## 2. v1.7
@@ -180,6 +180,8 @@ FbStatus fb_mango_probe(const FbFile* file, char* id, size_t id_cap,
     App Store rule.
   - Every engine gives the same machine; `set_jit` is for comparison and a way out if a device
     misbehaves. Android's Settings may show it under Advanced.
+  - **Checked on a device before the freeze**, not only argued: the apps' device
+    test below, on the Pixel 10 Pro (Android 17, the `untrusted_app` SELinux domain).
 - **(f) `game_id`** is ASCII `[a-z0-9_-]`, at most 32 bytes, stable across runs and devices:
   - a disc: the six-byte game code, lower case: The Wind Waker (USA) → "gzle01". **One id for both
     discs and every version** of a game, so its saves and settings follow it; states are refused
@@ -190,6 +192,14 @@ FbStatus fb_mango_probe(const FbFile* file, char* id, size_t id_cap,
 - **(h) Cards and SRAM.** Cards take exactly 16 MiB at any time (before the first frame, the boot
   restore; after it, a swap, which the game sees as a card pulled and inserted). The SRAM takes
   exactly 64 bytes before the first frame. A card image that is not 16 MiB is `FB_ERR_SAVE`.
+- **(i) States at a scale.** The machine part of a state (CPU, RAM, ARAM, every device) never
+  depends on the scale or the renderer. The renderer's part holds the EFB **reduced to 1x** and
+  the pending XFB pictures **at the scale they were drawn**, with that scale recorded. So:
+  a state saved at any scale loads at any scale and on mango-sw (an XFB picture of another scale
+  is resampled once, for the field it shows); two states of the same moment taken at different
+  scales differ only in the renderer's part; and a state taken at 4x is larger (each pending XFB
+  picture is 16 times the pixels: about 20 MB more for one, before compression). Nothing the game
+  computes after a load depends on the scale it was saved at.
 - **Not in v1.7:** the Game Boy Advance link cable, the microphone, the broadband adapter, the
   bongos and other accessories, Wii discs, `.rvz`, a native rewind.
 
@@ -201,9 +211,12 @@ FbStatus fb_mango_probe(const FbFile* file, char* id, size_t id_cap,
 - `renderer_status` with no GPU: AUTO falls back, `fell_back` 1, the note names why, the frames
   are mango-sw's (the fallback is never silent);
 - a forced device loss mid-run on a GPU (where one exists: the development PC, the Linux box, the nightly):
-  `fell_back` 1 and every later frame and the RAM equal to a mango-sw run's;
+  `fell_back` 1 and every later frame and the RAM equal to a mango-sw run's. **Twice:** once
+  between fields, and once with an EFB copy still in flight (recorded, its readback not yet
+  landed: the one-field lag), where the copy must still reach RAM as mango-sw writes it;
 - `set_render_scale` 2: `frame_size` doubles on a GPU, stays 1x on mango-sw; the pointer is
-  re-read; states saved at 2x load at 1x and on mango-sw;
+  re-read; states saved at 2x load at 1x and on mango-sw, and their machine part equals a 1x
+  state's of the same field (rule (i));
 - `set_jit` off and on: the RAM after 600 fields is identical (`JIT_CHECK`'s equality), and
   `set_jit(true)` is `FB_ERR_ARG` in an iOS-target build;
 - the triggers: an axis alone, the bit alone and both, read back through SI as the game sees them;
@@ -216,12 +229,22 @@ pictures are never hashed (two-renderer rule); the apps' device tests check `ren
 `fell_back` as the phone probe does. When Mango is pinned, fbcore adds the golden in
 `rust/fbcore/tests/golden.rs`, mirrored in `CoreTests.swift`.
 
+**The apps' device tests** (Android first; iOS when the Mac is back):
+- **The JIT's memory, before the freeze:** on the Pixel 10 Pro (Android 17, `untrusted_app`), an
+  anonymous mapping written then made executable (W→X: `mmap` RW, write a `ret`, `mprotect` RX,
+  call it) and, separately, an RWX mapping: which succeed. Mango's JIT needs only W→X. If neither
+  works, rule (e) changes before the freeze, not after.
+- `set_jit(true)` on Android: `fb_mango_jit` true and the golden's RAM equal to the interpreter's.
+- The renderer status, the note and the cache directory, as the probe reports them.
+
 ### Open questions for the review
 
-1. Z by position: R2 (bit 13, beside R as on the pad) or L2 (bit 12, Starfruit's Z)?
-2. `max_scale` on phones: the core allows up to the device's limit; the 2x for phones is the
-   apps' menu, not the core's cap. Agreed?
-3. The SRAM as one console-wide file is new for `sram_*` (every other core's is per game). If the
-   apps would rather not special-case it, the alternative is an `fb_mango_set_console` call
-   (language, sound mode) with `sram_*` size 0.
-4. Two-disc games: `set_disc` with the other disc of the same `game_id` only, or any disc?
+Positions (2026-10-20); the apps may argue:
+1. **Z on R2** (bit 13), by position: beside R, as on the pad. Starfruit's Z on L2 was an N64
+   layout choice, not a precedent.
+2. **The core allows up to `max_scale`; the apps' menus cap phones at 2x.**
+3. **`sram_*` stays the console's 64 bytes, one file per console:** it carries more than a
+   `set_console` call would (the clock's bias, the slots' flash IDs). The apps say if the special
+   case costs them more than that.
+4. **`set_disc` takes only a disc of the same `game_id`** (another is `FB_ERR_ROM`, as the
+   mapping says).
