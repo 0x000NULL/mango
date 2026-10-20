@@ -79,6 +79,8 @@ const RUNNING: u16 = 1;
 pub struct ListReport {
     pub voices: u32,
     pub unknown_command: Option<u16>,
+    /// Where it was: its byte offset in the list.
+    pub unknown_at: u32,
 }
 
 fn r16(ram: &[u8], a: usize) -> u16 {
@@ -178,6 +180,7 @@ pub fn run_list(list: u32, rev: Rev, ram: &mut [u8], aram: &[u8], written: &mut 
             0x0F => break,
             other => {
                 report.unknown_command = Some(other);
+                report.unknown_at = (at - 2 - phys(list)) as u32;
                 break;
             }
         }
@@ -424,7 +427,7 @@ mod tests {
         list(&mut ram, &[0x02, 0, 0x1000, 0x03, 0x0E, 0, 0x500, 0, OUT, 0x0F]);
         let mut written = Vec::new();
         let rep = run_list(0, Rev::Melee, &mut ram, &aram, &mut written);
-        assert_eq!(rep, ListReport { voices: 1, unknown_command: None });
+        assert_eq!(rep, ListReport { voices: 1, unknown_command: None, unknown_at: 0 });
         // At 1:1 the output runs three source samples behind (the cubic sits between the middle
         // two of the last four) and a straight line stays straight: out i = source i - 3.
         for i in 4..FRAME {
@@ -528,8 +531,9 @@ mod tests {
     #[test]
     fn an_unknown_command_stops_the_list() {
         let (mut ram, aram) = machine();
-        list(&mut ram, &[0x7777, 0x0E]);
-        assert_eq!(run_list(0, Rev::Melee, &mut ram, &aram, &mut Vec::new()).unknown_command, Some(0x7777));
+        list(&mut ram, &[0x03, 0x7777, 0x0E]);
+        let report = run_list(0, Rev::Melee, &mut ram, &aram, &mut Vec::new());
+        assert_eq!((report.unknown_command, report.unknown_at), (Some(0x7777), 2));
     }
 
     #[test]

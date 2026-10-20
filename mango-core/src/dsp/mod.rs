@@ -92,7 +92,7 @@ pub struct Dsp {
     /// RAM the HLE wrote since the bus last took them (for its page marks; not state).
     pub written: Vec<(u32, u32)>,
     /// The first unknown AX command met (logged once; not state).
-    pub ax_unknown: Option<u16>,
+    pub ax_unknown: Vec<u16>,
     /// An unknown microcode taken for AX (logged once; not state).
     pub ax_guessed: Option<u64>,
 }
@@ -231,7 +231,7 @@ impl Dsp {
             tm_pending: false,
             switch: None,
             card_cmd: false,
-            ax_unknown: None,
+            ax_unknown: Vec::new(),
             ax_guessed: None,
 
             task: Task::default(),
@@ -575,9 +575,10 @@ impl Dsp {
             0x8B => self.card_output(words[1], ram),
             0x80 => {}
             _ => {
-                if self.ax_unknown.is_none() {
+                let op = (words[0] >> 16) as u16;
+                if !self.ax_unknown.contains(&op) {
                     eprintln!("dsp: Pikmin's microcode: unknown command {:08x}", words[0]);
-                    self.ax_unknown = Some((words[0] >> 16) as u16);
+                    self.ax_unknown.push(op);
                 }
             }
         }
@@ -595,9 +596,14 @@ impl Dsp {
         if self.ax_header.take().is_some() {
             self.ax_lists += 1;
             let report = ax::run_list(mail, rev, ram, &self.aram, &mut self.written);
-            if let (Some(c), None) = (report.unknown_command, self.ax_unknown) {
-                eprintln!("dsp: AX list {mail:08x}: unknown command {c:04x}; the rest of the list is skipped");
-                self.ax_unknown = Some(c);
+            // Each unknown command once, with where it was (2026-10-19: the next
+            // title's gaps show the same way).
+            if let Some(c) = report.unknown_command.filter(|c| !self.ax_unknown.contains(c)) {
+                eprintln!(
+                    "dsp: AX list {mail:08x}: unknown command {c:04x} at +{:x}; the rest of the list is skipped",
+                    report.unknown_at
+                );
+                self.ax_unknown.push(c);
             }
             // A list ends at a yield, the task manager's chance to run another task (the card
             // unlock's); alone, it answers CDD10003h and calls the resume callback all the same.
