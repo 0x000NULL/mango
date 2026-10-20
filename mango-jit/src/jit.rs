@@ -17,7 +17,32 @@ use mango_core::bus::{Bus, RAM_SIZE};
 use mango_core::cpu::{Compiled, Cpu, Halt, Ran, msr};
 use mango_core::state::{Field, Writer};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
+
+/// The block maps' hasher: a multiply-rotate over the key's words. The keys are addresses, not
+/// anyone's input, and the default SipHash was a fifth of a JIT run's host instructions
+/// (callgrind, gxtest.iso).
+#[derive(Default)]
+struct AddrHasher(u64);
+
+impl Hasher for AddrHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(b as u32);
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.0 = (self.0.rotate_left(5) ^ n as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type Map<K, V> = HashMap<K, V, BuildHasherDefault<AddrHasher>>;
 
 /// The most instructions in a block.
 const BLOCK_MAX: u32 = 32;
@@ -181,9 +206,9 @@ pub struct Jit {
     isa: Arc<dyn cranelift_codegen::isa::TargetIsa>,
     arena: CodeArena,
     /// By (effective address, physical address).
-    blocks: HashMap<(u32, u32), Entry>,
+    blocks: Map<(u32, u32), Entry>,
     /// The blocks built from each 32-byte line of RAM (by physical address >> 5).
-    by_line: HashMap<u32, Vec<(u32, u32)>>,
+    by_line: Map<u32, Vec<(u32, u32)>>,
     ctx: cranelift_codegen::Context,
     fctx: FunctionBuilderContext,
     /// The data translation tables last used, most recent first.
@@ -208,8 +233,8 @@ impl Jit {
         Ok(Jit {
             isa: crate::host_isa()?,
             arena: CodeArena::new(ARENA).map_err(|e| e.to_string())?,
-            blocks: HashMap::new(),
-            by_line: HashMap::new(),
+            blocks: Map::default(),
+            by_line: Map::default(),
             ctx: cranelift_codegen::Context::new(),
             fctx: FunctionBuilderContext::new(),
             dmaps: Vec::new(),
