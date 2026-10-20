@@ -198,6 +198,9 @@ enum Entry {
         f: BlockFn,
         /// The block's instructions (JIT_CHECK runs them on the interpreter).
         ops: Vec<u32>,
+        /// Whether the next block may run straight after this one (`run`'s chaining): not after
+        /// `mtspr` to a DBAT, whose next access needs the data map chosen afresh.
+        chain: bool,
     },
 }
 
@@ -220,6 +223,8 @@ pub struct Jit {
     pub verified: u64,
     pub compiled: u64,
     pub runs: u64,
+    /// Block runs reached by chaining (part of `runs`).
+    pub chained: u64,
     pub dropped: u64,
     pub flushes: u64,
 }
@@ -243,6 +248,7 @@ impl Jit {
             verified: 0,
             compiled: 0,
             runs: 0,
+            chained: 0,
             dropped: 0,
             flushes: 0,
         })
@@ -386,13 +392,18 @@ impl Jit {
     }
 }
 
+/// Whether `op` is `mtspr` to a DBAT (DBAT0U..DBAT3L).
+fn writes_dbat(op: u32) -> bool {
+    op >> 26 == 31 && (op >> 1) & 0x3FF == 467 && (536..=543).contains(&(((op >> 16) & 0x1F) | ((op >> 6) & 0x3E0)))
+}
+
 /// Whether `op` ends a block: a branch (b, bc, bclr, bcctr) or a system call.
 fn ends_block(op: u32) -> bool {
     match op >> 26 {
         16..=18 => true,
         19 => matches!((op >> 1) & 0x3FF, 16 | 528),
         // mtspr DBAT0U..DBAT3L: the next access translates through the new BATs (`DMap`).
-        31 => (op >> 1) & 0x3FF == 467 && (536..=543).contains(&(((op >> 16) & 0x1F) | ((op >> 6) & 0x3E0))),
+        31 => writes_dbat(op),
         _ => false,
     }
 }
@@ -468,7 +479,7 @@ impl Compiled for Jit {
         let key = (cpu.pc, pa);
         let entry = self.blocks.entry(key).or_insert(Entry::Cold(0));
         let (f, len) = match entry {
-            Entry::Code { f, ops } => (*f, ops.len() as u32),
+            Entry::Code { f, ops, .. } => (*f, ops.len() as u32),
             Entry::Never => return Ok(Ran::Nothing),
             Entry::Cold(n) => {
                 *n += 1;
@@ -507,7 +518,8 @@ impl Compiled for Jit {
                 for line in pa >> 5..=(pa + 4 * len - 1) >> 5 {
                     self.by_line.entry(line).or_default().push(key);
                 }
-                self.blocks.insert(key, Entry::Code { f, ops });
+                let chain = !ops.last().is_some_and(|&op| writes_dbat(op));
+                self.blocks.insert(key, Entry::Code { f, ops, chain });
                 self.compiled += 1;
                 (f, len)
             }
@@ -539,7 +551,34 @@ impl Compiled for Jit {
             undo,
         };
         self.runs += 1;
-        let r = f(&mut ctx);
+        let mut r = f(&mut ctx);
+        // Chaining: while a block ends plainly (no poll, no exception, no code written, no
+        // DBAT write) and the next one is compiled, in the same 4 KB page (the same fetch
+        // translation: MSR and IBATs are unchanged inside an unpolled run) and within the
+        // horizon, run it straight away with the same context, rather than going back to the
+        // run loop for it. The CPU and bus are read through the block's pointers meanwhile.
+        // Not under JIT_CHECK, which checks each block run alone. Under Fast::check the chained
+        // blocks carry their own checks (compiled with them).
+        if before.is_none() {
+            let (page_ea, page_pa) = (key.0 & !0xFFF, pa & !0xFFF);
+            let mut chain = matches!(self.blocks.get(&key), Some(Entry::Code { chain: true, .. }));
+            while r == DONE && chain {
+                // SAFETY: as for the block: the raw pointers are the only access meanwhile.
+                let (pc, now_cycles, written) = unsafe { ((*cpu_p).pc, (*cpu_p).cycles, (*bus_p).code_written()) };
+                if pc & !0xFFF != page_ea || written {
+                    break;
+                }
+                let next = (pc, page_pa | (pc & 0xFFF));
+                let Some(Entry::Code { f: g, ops, chain: c }) = self.blocks.get(&next) else { break };
+                if now_cycles + ops.len() as u64 > horizon {
+                    break;
+                }
+                chain = *c;
+                self.runs += 1;
+                self.chained += 1;
+                r = g(&mut ctx);
+            }
+        }
         if r == BAIL && cpu.cycles == cycles {
             // JIT_CHECK: the first instruction needs the interpreter; the block ran nothing. Only
             // Fast::check's helper before it touched anything (Bus::now), so put that back and
@@ -598,7 +637,9 @@ mod tests {
         let run = |jit: &mut Jit, cpu: &mut Cpu, bus: &mut Bus| {
             cpu.pc = 0x3000;
             cpu.gpr[5] = 0;
-            jit.run(cpu, bus, 0x3000, u64::MAX, None).unwrap()
+            // One block run: the block branches to itself, and chaining would follow it to
+            // the horizon.
+            jit.run(cpu, bus, 0x3000, cpu.cycles + 2, None).unwrap()
         };
         // The first visit only counts (HOT); the second compiles and runs.
         assert!(matches!(run(&mut jit, &mut cpu, &mut bus), Ran::Nothing));
