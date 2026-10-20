@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 
 /// Bumped whenever any section's layout changes.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 9;
 pub const MAGIC: &[u8; 8] = b"MNGOCORE";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -47,9 +47,11 @@ Exclusions, each a place where the Gekko differs from IEEE/TestFloat by its manu
 
 ## Exit titles (`MANGO_ROMS`)
 
-Known limit (2026-10-19): DVD audio streaming (DI E1h-E4h) is modelled up to the format: the
-stream's sample format is in no source of ours, so a disc's stream is silent and ends at once
-(logged; CLEAN-ROOM "DVD audio streaming"). F-Zero GX sends E1010000h at field 199.
+Known limit (2026-10-19): **titles that stream music from the drive play it silent.** DVD audio
+streaming (DI E1h-E4h) is modelled up to the format, which is in no source of ours, so a disc's
+stream ends as it starts (logged; CLEAN-ROOM "DVD audio streaming"). None of the exit titles
+streams: F-Zero GX's only E1h (field 199) queues nothing (E1010000h, position 0, length 0), and the
+others' music is CPU- or DSP-decoded (.afc, .hps, .dsp, .adx/.ahx in their file tables).
 
 Known limit (2026-10-19): the IPL mask ROM holds only our substitute ANSI font (CLEAN-ROOM "The
 substitute IPL font"). Its SJIS font reads as zeros, so a Japanese disc that draws the system
