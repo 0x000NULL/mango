@@ -175,7 +175,9 @@ FbStatus fb_mango_probe(const FbFile* file, char* id, size_t id_cap,
     between threads between calls** (created on one, run on the emulation thread, as the apps
     do), never used from two at once; on GL too, which the apps' device tests check (review).
 - **(c) The pipeline cache.** A cold first draw compiles the ubershader (745 ms on the Pixel 10
-  Pro's PowerVR). Mango builds pipelines in the background from the moment the GPU opens (the
+  Pro's PowerVR). Measured there (Vulkan, PIPELINE_CACHE present; 2026-10-20): the first scene
+  692 ms cold, **20 ms warm** from the cache, and **28 ms cold when the GPU opens 1.5 s before
+  the first draw** (as during a disc boot: the builds finish meanwhile, 0.01 ms waited). Mango builds pipelines in the background from the moment the GPU opens (the
   first `run_frame`, rule (b)), with an exact stand-in path while they build, and keeps the driver's cache (Vulkan) in `set_cache_dir`'s
   directory. The apps pass **iOS `Library/Caches/Mango`** (Metal has no wgpu cache; the call is
   harmless) and **Android `cacheDir/mango`**. The directory is an optimisation only: deleting it
@@ -292,4 +294,6 @@ Android's answers (review, 2026-10-20): 2 agreed (min(2, `max_scale`) on every d
 there (a 45 MB state would not fit the 32 MB ring anyway). The JIT memory test (wgpu-probe
 e9db687: W→X, re-patch, RWX and a dual memfd mapping, with the SELinux domain): **the AVD passes
 all four** (CI run 39483255734; x86_64, API 35, `untrusted_app`), which does not settle rule (e)
-for the Pixel's arm64 on Android 17. **Pending: the Pixel**, by hand.
+for the Pixel's arm64 on Android 17. **The Pixel 10 Pro passes all four too** (
+2026-10-20; arm64, Android 17, `untrusted_app_34`, 0.5 ms): rule (e) holds as drafted. Only iOS's
+review remains before the freeze.
