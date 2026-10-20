@@ -1,0 +1,227 @@
+# mango-ffi: CORE-ABI mapping and v1.7
+
+**Status: DRAFT 2026-10-20, for review by the iOS and Android apps.**
+Nothing in `mango-ffi` changes until it is agreed. Any change after it freezes is a new CORE-ABI
+revision.
+
+Mango (GameCube, No. 6, `fb_mango_`) on fruit-basket-ios `docs/CORE-ABI.md` (v1.6). Part 1 is what
+the existing calls (v1.0, v1.1 and the v1.3 pieces a disc machine needs) mean on the GameCube.
+Part 2 is v1.7: the additive calls for what no earlier revision covers. Mango is the first core
+whose picture comes from a **GPU renderer** with a CPU fallback and a **render scale**, the first
+with **analog triggers** and a second stick used as itself, and the first allowed a **JIT on
+mobile** (Android only, decided 2026-10-16). What the phone probe taught (backend
+choice, a silent fallback, a cold shader compile, the cache) shaped part 2.
+
+## 1. Mapping onto v1.0, v1.1 and v1.3
+
+`abi_minor()` returns **7**. Mango implements all of v1.0 and v1.1, **none of v1.2** (one screen,
+no touch, no lid), **none of v1.4** (a game is one image), **none of v1.5** (no C-button bits,
+paks or expansion), **none of v1.6** (no memory stick), these v1.3 pieces:
+- the `FbFile` type, `create_disc`, `set_disc` and `disc_id`, with **v1.3's disc rules** (the
+  callbacks stay valid until `destroy` or a `set_disc` that replaces the disc returns: a 1.4 GB
+  image is streamed, never loaded whole);
+- `FB_DISPLAY_ASPECT_4_3`, `set_pad`, `set_axes`, `pad_analog`, `rumble`, and `card_*`;
+
+and all of v1.7 (part 2).
+
+| Call | Mango |
+|---|---|
+| `create` | a **DOL** in memory (homebrew), booted by HLE with the drive empty. `bios` is ignored: no IPL ever; pass NULL/0. Anything else is `FB_ERR_ROM`. Discs use `create_disc` |
+| `create_disc` | `files[0]` is a **GCM/ISO** or a **CISO**, told by content, never by name; `count` above 1 ignores the rest. Zip and `.rvz` are not read (unzipping is the app's job; `.rvz` is deferred). NULL and `FB_ERR_ROM` for anything without a GameCube disc header or apploader. The disc's apploader boots it (HLE) |
+| `set_disc` | the second disc of a two-disc game: v1.3's swap (the lid held open 60 fields, then closed on the new disc). `count` 0 opens the lid. A disc of another game or region is `FB_ERR_ROM` and changes nothing |
+| `disc_id` | the header's six-byte game code, the disc number and the version: `GZLE01-0-00`. "" for a DOL. Apps keep states per `disc_id` (v1.3) |
+| `FbInfo` | **640 × 480** (PAL 640 × 576), the field rate as `fps_num`/`fps_den` from the VI's timing (NTSC ≈ 59.94, PAL 50; the exact pairs are pinned at implementation), 48000 Hz, **4 ports** |
+| `FbDisplay` | base 640 × 480 (PAL 640 × 576), max **640·4 × 576·4**, `tv_par` 1/1, flags `FB_DISPLAY_VARIABLE_SIZE \| FB_DISPLAY_ASPECT_4_3`: every frame fills 4:3 at any size or scale |
+| `frame_size` | the VI's picture as the game programs it (up to 640 × 576 at 1x), **times the render scale** in effect (part 2, item 1) |
+| `framebuffer` | RGBA8888 of `frame_size`, A = 255. On a GPU renderer it is the **previous** field's picture (one field of latency, the async readback); on mango-sw the field just run. Valid until the next call that runs or loads; **the pointer may change only when the render scale changes** (v1.7 rule (a), a named exception to v1.1) |
+| input mask | ports 0-3, **by position** (Nintendo's layout): B (south, bit 1) = **A**; Y (west, 11) = **B**; A (east, 0) = **X**; X (north, 10) = **Y**; Start (3); the D-pad (4-7); R (8) = **R's click**; L (9) = **L's click**; R2 (bit 13) = **Z**. Select and bits 12, 14-20 are ignored. (Open: Z on R2 by position, the GameCube's Z sitting above R; Starfruit put its Z on L2) |
+| `set_axes` | **six axes**: LX, LY = the **main stick**; RX, RY = the **C-stick**; then **L, R = the analog triggers** (part 2, item 2). Sticks: -32768..32767, Y positive down, mapped to the pad's 0..255 with 128 at rest; no dead zone (the app's). `count` below 6 leaves the rest at rest |
+| `set_pad` | `FB_PAD_NONE` unplugs; any other kind plugs in a standard controller. Default: port 0 in, 1-3 out |
+| `pad_analog` | true for a plugged-in controller |
+| `rumble` | `out[0]` (small) 255 while that port's motor runs (the game's rumble command), else 0; `out[1]` always 0 |
+| `card_*` | slot 0 = **memory card A**, slot 1 = **B**: a Memory Card 2043 image, exactly **16 MiB** (16777216) each. Slot 0 is **not** `sram_*` (Starfruit's precedent, not Fig's). Default: A in (formatted blank, 0xFF, as a new card), B out. **One card per region** is the apps' rule: they key it on `fb_mango_region` (part 2, item 6), as consoles and the desktop do (`<region>-A.raw`) |
+| `sram_*` | the **console's SRAM**: exactly 64 bytes (language, sound mode, the clock's bias, the slots' flash IDs). **One per console, not per game**: the apps keep a single Mango SRAM file (the desktop's `sram.bin`) and restore it before every first frame. `sram_write` takes exactly 64 bytes before the first frame (`FB_ERR_SAVE` otherwise); `sram_dirty` after a game changes a setting or formats a card |
+| `audio_read` | 48 kHz stereo: the DSP's output and the DVD audio stream, mixed and resampled, paced by emulated time |
+| `state_*` | Mango's own format (`MNGOCORE`, its version, the disc's identity, the machine, the renderer's part). About 45 MB uncompressed (24 MB RAM, 16 MB ARAM, the rest; apps compress). **No disc, no cards, no SRAM**: a load keeps the live ones and never rolls a save back. Another identity or version, or garbage, is `FB_ERR_STATE` and changes nothing. A state loads into **either renderer** (saved on the GPU, loaded on mango-sw, and back). **New for `state_save`:** on a GPU renderer it reads the GPU back; if that read fails, `state_save` returns `FB_ERR_STATE` and writes nothing (the desktop's "Couldn't save state") |
+| `reset` | a power-on with the same disc; the cards, the SRAM, the renderer choice, the scale, the JIT setting and the host inputs stay |
+
+## 2. v1.7
+
+### Additions
+
+```c
+// ---- 1. The renderer and its scale --------------------------------------------------------
+
+typedef enum FbMangoRenderer {
+    FB_MANGO_RENDERER_AUTO     = 0,  // asked only: the GPU in Mango's order, else software
+    FB_MANGO_RENDERER_SOFTWARE = 1,  // mango-sw: the CPU reference, 1x, exact
+    FB_MANGO_RENDERER_VULKAN   = 2,
+    FB_MANGO_RENDERER_METAL    = 3,
+    FB_MANGO_RENDERER_GL       = 4,  // GLES 3.1+ (compute shaders)
+} FbMangoRenderer;
+
+// What draws. Applies at the next run_frame, the machine carried over exactly (the desktop's
+// renderer switch). Default AUTO. Unknown values: FB_ERR_ARG, nothing changes. NULL core:
+// FB_ERR_ARG. A GPU kind this build or device lacks is not an error here: it shows in status
+// (rule (b)).
+FbStatus fb_mango_set_renderer(FbCore* core, uint32_t renderer);
+
+// The render scale: 1-4 asked. Applies at the next run_frame; the scale in effect is
+// min(asked, the device's max_scale), and 1 on mango-sw (the asked value is kept for when a GPU
+// draws again). frame_size and the framebuffer pointer change with it (rule (a)). 0 or above 4:
+// FB_ERR_ARG. Default 1.
+FbStatus fb_mango_set_render_scale(FbCore* core, uint32_t scale);
+
+typedef struct FbMangoRendererStatus {
+    uint32_t asked;       // FbMangoRenderer as set
+    uint32_t active;      // FbMangoRenderer drawing now: SOFTWARE after a fallback; AUTO never
+    uint32_t fell_back;   // 1 if a GPU was asked for (or AUTO found one) and mango-sw draws instead
+    uint32_t scale;       // the render scale in effect
+    uint32_t asked_scale; // as set
+    uint32_t max_scale;   // the largest this device allows (texture size): 1-4; 1 on mango-sw
+} FbMangoRendererStatus;  // 24 bytes
+
+// As of the last run_frame (before the first: as of create, active SOFTWARE until a GPU opens).
+// NULL core or out: FB_ERR_ARG.
+FbStatus fb_mango_renderer_status(const FbCore* core, FbMangoRendererStatus* out);
+
+// One line for Settings and bug reports: the adapter in use ("Vulkan IntegratedGpu \"PowerVR
+// D-Series DXT-48-1536\" ..."), or after a fallback, why ("GPU backend not available: ...",
+// "a GPU error: Validation Error ..."). snprintf style, as Durian's game_id.
+size_t   fb_mango_renderer_note(const FbCore* core, char* out, size_t cap);
+
+// Where the driver's pipeline cache lives (rule (c)): a directory the app owns. NULL or "" = no
+// cache (the default). Applies when a GPU next opens. A directory that does not exist:
+// FB_ERR_ARG, nothing changes.
+FbStatus fb_mango_set_cache_dir(FbCore* core, const char* dir_utf8);
+
+// ---- 2. Analog triggers (no new call) -------------------------------------------------------
+// set_axes' axes 4 and 5 are L and R: 0 released .. 32767 fully down (negative counts as 0).
+// Rule (d) says how they combine with mask bits 9 and 8.
+
+// ---- 3. The C-stick (no new call) -----------------------------------------------------------
+// set_axes' RX, RY are the C-stick itself (not C buttons, unlike Starfruit).
+
+// ---- 4. The JIT ------------------------------------------------------------------------------
+
+// Whether the CPU runs on the Cranelift JIT (rule (e)). Applies at the next run_frame; the
+// machine is the same on every engine. Default on where the build has a JIT (desktop, Android),
+// and there is none on iOS: set_jit(true) there is FB_ERR_ARG and changes nothing.
+FbStatus fb_mango_set_jit(FbCore* core, bool on);
+bool     fb_mango_jit(const FbCore* core);         // in effect now; false on iOS, NULL core
+
+// ---- 5. Identity ----------------------------------------------------------------------------
+
+// snprintf style, as Durian's (full length returned, out may be NULL when cap is 0).
+size_t   fb_mango_game_id(const FbCore* core, char* out, size_t cap); // rule (f)
+size_t   fb_mango_title(const FbCore* core, char* out, size_t cap);   // the header's game name, UTF-8
+
+// ---- 6. Region ------------------------------------------------------------------------------
+
+typedef enum FbMangoRegion { FB_MANGO_REGION_USA = 0, FB_MANGO_REGION_EUR = 1, FB_MANGO_REGION_JPN = 2 } FbMangoRegion;
+uint32_t fb_mango_region(const FbCore* core);      // from the game code's fourth letter; USA for a DOL
+
+// ---- 7. Core-less probe for the library -----------------------------------------------------
+
+// Reads only the image's header (CISO's block map, then the header): game_id, title and region
+// as above. FB_OK; FB_ERR_ROM for anything create_disc would refuse; FB_ERR_ARG for a NULL file.
+// id and title may be NULL when their cap is 0; region may be NULL. Every read happens inside the
+// call and nothing is retained (v1.4's stricter FbFile rule).
+FbStatus fb_mango_probe(const FbFile* file, char* id, size_t id_cap,
+                        char* title, size_t title_cap, uint32_t* region);
+```
+
+**Shared types.** None new for other cores: `FbMangoRenderer`, `FbMangoRendererStatus` and
+`FbMangoRegion` are Mango's own (`gen-header.sh` emits them with `fb_mango_*`), and fbcore checks
+`FbMangoRendererStatus` at 24 bytes. v1.7 uses v1.3's `FbFile` and `FbPadKind`.
+
+### Rules
+
+- **(a) The picture at a scale.** `FbDisplay` is constant: base 640 × 480 (PAL 576) and max 4×.
+  The app always draws into the 4:3 rectangle of the base size (v1.3's rule), whatever
+  `frame_size` says, so a 2x frame is the same picture with more pixels. **The named exception
+  to v1.1:** the framebuffer is allocated at the scale in effect, not at max (4x is 24 MB of
+  RGBA, held for a scale few phones use), so the pointer changes when the scale does. The app re-reads `framebuffer` and
+  `frame_size` after every `run_frame` (it already re-reads `frame_size`). The scale never changes
+  emulation: states, saves and audio are the same at every scale. The defaults (2026-10-16):
+  1x by default; desktop offers 2x-4x, **phones 2x**. The apps offer only scales up to
+  `max_scale`.
+- **(b) The renderer and its fallback.**
+  - AUTO opens the first GPU backend in Mango's order that has a usable adapter (Metal on iOS;
+    Vulkan, then GL, on Android), else mango-sw. A specific kind opens only that backend.
+  - **A fallback is never silent.** When the asked GPU cannot open, or is lost while drawing (a
+    device loss, or a driver refusing a shader, as PowerVR's GLES did), mango-sw takes over at
+    once with the machine exact, `fell_back` becomes 1 and `renderer_note` says why. The game
+    goes on. The app shows it in Settings (and may tell the player once); it never retries on its
+    own. A `set_renderer` call is the only way back to a GPU.
+  - mango-sw's pictures are the reference: a GPU's are checked against them by PSNR, never by hash.
+  - **Threads.** A GPU renderer owns worker threads (pipeline builds) and its driver's. They never
+    call into the app and never touch the core's state; the core stays single-threaded as v1.0
+    says. On GL there are no build workers (one GLES context per adapter).
+- **(c) The pipeline cache.** A cold first draw compiles the ubershader (745 ms on the Pixel 10
+  Pro's PowerVR). Mango builds pipelines in the background from `create` on, with an exact
+  stand-in path while they build, and keeps the driver's cache (Vulkan) in `set_cache_dir`'s
+  directory. The apps pass **iOS `Library/Caches/Mango`** (Metal has no wgpu cache; the call is
+  harmless) and **Android `cacheDir/mango`**. The directory is an optimisation only: deleting it
+  changes timing, never pictures. Files are named by their key (wgpu version, adapter, driver,
+  shader hash), at most four are kept, and a corrupt one is ignored and rewritten. Call it
+  **before the first `run_frame`**: the GPU opens there.
+- **(d) Triggers.** The GameCube's L and R are analog with a click at the end of travel. The core
+  takes **analog = max(axis, full if the bit is set)** and **click = the bit**. Apps with analog
+  triggers (gamepads) send the axis and set the bit near the end of travel (the app's threshold);
+  on-screen buttons send the bit alone, which is full travel and the click. Releasing both is 0
+  and no click.
+- **(e) The JIT** (2026-10-16: Cranelift on desktop and Android; iOS runs the interpreter
+  with GPU rendering and is documented "runs slow").
+  - **A named exception to v1.5/v1.6 rule (e)** ("no JIT on mobile"), for Mango on Android only.
+    The JIT writes code into anonymous executable memory, which Android allows (W^X forbids
+    executing writable files in app storage, which the JIT never does).
+  - iOS builds compile no JIT at all (`mango-jit` is not linked): no runtime-generated code, the
+    App Store rule.
+  - Every engine gives the same machine; `set_jit` is for comparison and a way out if a device
+    misbehaves. Android's Settings may show it under Advanced.
+- **(f) `game_id`** is ASCII `[a-z0-9_-]`, at most 32 bytes, stable across runs and devices:
+  - a disc: the six-byte game code, lower case: The Wind Waker (USA) → "gzle01". **One id for both
+    discs and every version** of a game, so its saves and settings follow it; states are refused
+    across versions by their identity and kept per `disc_id`.
+  - a DOL: `gc-<FNV-1a 64 of the DOL, 16 hex>` (19 bytes).
+- **(g) Host inputs** (the masks, the axes, pad kinds, card insertion, the renderer, the scale, the
+  cache directory, the JIT setting) survive `reset` and `state_load`, as v1.2 rule (d).
+- **(h) Cards and SRAM.** Cards take exactly 16 MiB at any time (before the first frame, the boot
+  restore; after it, a swap, which the game sees as a card pulled and inserted). The SRAM takes
+  exactly 64 bytes before the first frame. A card image that is not 16 MiB is `FB_ERR_SAVE`.
+- **Not in v1.7:** the Game Boy Advance link cable, the microphone, the broadband adapter, the
+  bongos and other accessories, Wii discs, `.rvz`, a native rewind.
+
+### Tests
+
+`mango-ffi/tests/abi.rs` on Windows and Linux (CI, no GPU): the v1.0 list on `hello.dol` and
+`hello.iso` (Mango's MIT `tests/roms/bin`), on **mango-sw**, plus:
+- `create_disc` through a read callback on `hello.iso` and the CISO build of it: the same frame;
+- `renderer_status` with no GPU: AUTO falls back, `fell_back` 1, the note names why, the frames
+  are mango-sw's (the fallback is never silent);
+- a forced device loss mid-run on a GPU (where one exists: the development PC, the Linux box, the nightly):
+  `fell_back` 1 and every later frame and the RAM equal to a mango-sw run's;
+- `set_render_scale` 2: `frame_size` doubles on a GPU, stays 1x on mango-sw; the pointer is
+  re-read; states saved at 2x load at 1x and on mango-sw;
+- `set_jit` off and on: the RAM after 600 fields is identical (`JIT_CHECK`'s equality), and
+  `set_jit(true)` is `FB_ERR_ARG` in an iOS-target build;
+- the triggers: an axis alone, the bit alone and both, read back through SI as the game sees them;
+- `card_*` and `sram_*` sizes, refusals and dirty flags; a state never carrying either;
+- `game_id`, `title`, `region` and `probe` on our discs.
+
+The golden: **`hello.iso` through `create_disc`, after 60 frames with no input, on mango-sw:
+640 × 480, FNV-1a 64 pinned at implementation**, `game_id` and `disc_id` pinned with it. GPU
+pictures are never hashed (two-renderer rule); the apps' device tests check `renderedOnGpu` and
+`fell_back` as the phone probe does. When Mango is pinned, fbcore adds the golden in
+`rust/fbcore/tests/golden.rs`, mirrored in `CoreTests.swift`.
+
+### Open questions for the review
+
+1. Z by position: R2 (bit 13, beside R as on the pad) or L2 (bit 12, Starfruit's Z)?
+2. `max_scale` on phones: the core allows up to the device's limit; the 2x for phones is the
+   apps' menu, not the core's cap. Agreed?
+3. The SRAM as one console-wide file is new for `sram_*` (every other core's is per game). If the
+   apps would rather not special-case it, the alternative is an `fb_mango_set_console` call
+   (language, sound mode) with `sram_*` size 0.
+4. Two-disc games: `set_disc` with the other disc of the same `game_id` only, or any disc?
