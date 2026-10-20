@@ -34,7 +34,7 @@ and all of v1.7 (part 2).
 | `FbDisplay` | base 640 × 480 (PAL 640 × 576), max **640·4 × 576·4**, `tv_par` 1/1, flags `FB_DISPLAY_VARIABLE_SIZE \| FB_DISPLAY_ASPECT_4_3`: every frame fills 4:3 at any size or scale |
 | `frame_size` | the VI's picture as the game programs it (up to 640 × 576 at 1x), **times the render scale** in effect (part 2, item 1) |
 | `framebuffer` | RGBA8888 of `frame_size`, A = 255. On a GPU renderer it is the **previous** field's picture (one field of latency, the async readback); on mango-sw the field just run. Valid until the next call that runs or loads; **the pointer may change only when the render scale changes** (v1.7 rule (a), a named exception to v1.1) |
-| input mask | ports 0-3, **by position** (Nintendo's layout): B (south, bit 1) = **A**; Y (west, 11) = **B**; A (east, 0) = **X**; X (north, 10) = **Y**; Start (3); the D-pad (4-7); R (8) = **R's click**; L (9) = **L's click**; R2 (bit 13) = **Z**. Select and bits 12, 14-20 are ignored. (Open: Z on R2 by position, the GameCube's Z sitting above R; Starfruit put its Z on L2) |
+| input mask | ports 0-3, **by position** (Nintendo's layout): B (south, bit 1) = **A**; Y (west, 11) = **B**; A (east, 0) = **X**; X (north, 10) = **Y**; Start (3); the D-pad (4-7); R (8) = **R's click**; L (9) = **L's click**; bit 13 = **Z**. Select and bits 12, 14-20 are ignored. Which gamepad control feeds which bit is rule (d) (review: the bits alone read backwards on a pad) |
 | `set_axes` | **six axes**: LX, LY = the **main stick**; RX, RY = the **C-stick**; then **L, R = the analog triggers** (part 2, item 2). Sticks: -32768..32767, Y positive down, mapped to the pad's 0..255 with 128 at rest; no dead zone (the app's). `count` below 6 leaves the rest at rest |
 | `set_pad` | `FB_PAD_NONE` unplugs; any other kind plugs in a standard controller. Default: port 0 in, 1-3 out |
 | `pad_analog` | true for a plugged-in controller |
@@ -42,7 +42,7 @@ and all of v1.7 (part 2).
 | `card_*` | slot 0 = **memory card A**, slot 1 = **B**: a Memory Card 2043 image, exactly **16 MiB** (16777216) each. Slot 0 is **not** `sram_*` (Starfruit's precedent, not Fig's). Default: A in (formatted blank, 0xFF, as a new card), B out. **One card per region** is the apps' rule: they key it on `fb_mango_region` (part 2, item 6), as consoles and the desktop do (`<region>-A.raw`) |
 | `sram_*` | the **console's SRAM**: exactly 64 bytes (language, sound mode, the clock's bias, the slots' flash IDs). **One per console, not per game**: the apps keep a single Mango SRAM file (the desktop's `sram.bin`) and restore it before every first frame. `sram_write` takes exactly 64 bytes before the first frame (`FB_ERR_SAVE` otherwise); `sram_dirty` after a game changes a setting or formats a card |
 | `audio_read` | 48 kHz stereo: the DSP's output and the DVD audio stream, mixed and resampled, paced by emulated time |
-| `state_*` | Mango's own format (`MNGOCORE`, its version, the disc's identity, the machine, the renderer's part). About 45 MB uncompressed at 1x (24 MB RAM, 16 MB ARAM, the rest); **the apps compress it** (lz4 or zstd, as every fruit's StateStore). The scale and states: rule (i). **No disc, no cards, no SRAM**: a load keeps the live ones and never rolls a save back. Another identity or version, or garbage, is `FB_ERR_STATE` and changes nothing. A state loads into **either renderer** (saved on the GPU, loaded on mango-sw, and back). **New for `state_save`:** on a GPU renderer it reads the GPU back; if that read fails, `state_save` returns `FB_ERR_STATE` and writes nothing (the desktop's "Couldn't save state") |
+| `state_*` | Mango's own format (`MNGOCORE`, its version, the disc's identity, the machine, the renderer's part). About 45 MB uncompressed at 1x (24 MB RAM, 16 MB ARAM, the rest); **the apps compress it** (each app's own StateStore). The scale and states: rule (i). **No disc, no cards, no SRAM**: a load keeps the live ones and never rolls a save back. Another identity or version, or garbage, is `FB_ERR_STATE` and changes nothing. A state loads into **either renderer** (saved on the GPU, loaded on mango-sw, and back). **New for `state_save`:** on a GPU renderer it reads the GPU back; if that read fails, `state_save` returns `FB_ERR_STATE` and writes nothing (the desktop's "Couldn't save state") |
 | `reset` | a power-on with the same disc; the cards, the SRAM, the renderer choice, the scale, the JIT setting and the host inputs stay |
 
 ## 2. v1.7
@@ -75,7 +75,8 @@ FbStatus fb_mango_set_render_scale(FbCore* core, uint32_t scale);
 typedef struct FbMangoRendererStatus {
     uint32_t asked;       // FbMangoRenderer as set
     uint32_t active;      // FbMangoRenderer drawing now: SOFTWARE after a fallback; AUTO never
-    uint32_t fell_back;   // 1 if a GPU was asked for (or AUTO found one) and mango-sw draws instead
+    uint32_t fell_back;   // 1 whenever mango-sw draws but SOFTWARE was not asked (AUTO with no
+                          // hardware adapter included); the note says why
     uint32_t scale;       // the render scale in effect
     uint32_t asked_scale; // as set
     uint32_t max_scale;   // the largest this device allows (texture size): 1-4; 1 on mango-sw
@@ -147,30 +148,58 @@ FbStatus fb_mango_probe(const FbFile* file, char* id, size_t id_cap,
   1x by default; desktop offers 2x-4x, **phones 2x**. The apps offer only scales up to
   `max_scale`.
 - **(b) The renderer and its fallback.**
-  - AUTO opens the first GPU backend in Mango's order that has a usable adapter (Metal on iOS;
-    Vulkan, then GL, on Android), else mango-sw. A specific kind opens only that backend.
+  - AUTO opens the first GPU backend in Mango's order that has a usable **hardware** adapter
+    (Metal on iOS; Vulkan, then GL, on Android), else mango-sw. A software adapter (SwiftShader,
+    llvmpipe, an emulator's GLES translator: the AVD offers these) never counts, for AUTO or for a
+    specific kind: the ubershader on a CPU rasterizer is slower than mango-sw and no more exact,
+    so the note says "no hardware adapter" and mango-sw draws (review). A specific kind opens
+    only that backend.
+  - **The GPU opens at the first `run_frame`** (or the first after a `set_renderer`), not at
+    `create`, so the cache directory (rule (c)) is known before anything is built.
   - **A fallback is never silent.** When the asked GPU cannot open, or is lost while drawing (a
     device loss, or a driver refusing a shader, as PowerVR's GLES did), mango-sw takes over at
-    once with the machine exact, `fell_back` becomes 1 and `renderer_note` says why. The game
-    goes on. The app shows it in Settings (and may tell the player once); it never retries on its
+    once with the machine exact, `fell_back` becomes 1 and `renderer_note` says why. **The note
+    carries the driver's own words** when it gave any: wgpu's error alone is "Compile failed" on
+    PowerVR's GLES, and the reason is only in the driver's info log, which wgpu logs; mango-ffi
+    keeps the last error lines it logs (bounded: 2 KiB) and appends them (review). The game
+    goes on.
+  - **A slow GPU is not a lost one.** Every readback waits for its map callback, bounded by wall
+    time (2 s), never by a poll's result: PowerVR's poll returns Timeout at once on a healthy
+    device. Only wgpu's device-lost report, an error wgpu raises, or a readback that never maps
+    within the bound counts as a loss (review). The app shows it in Settings (and may tell the player once); it never retries on its
     own. A `set_renderer` call is the only way back to a GPU.
   - mango-sw's pictures are the reference: a GPU's are checked against them by PSNR, never by hash.
   - **Threads.** A GPU renderer owns worker threads (pipeline builds) and its driver's. They never
     call into the app and never touch the core's state; the core stays single-threaded as v1.0
-    says. On GL there are no build workers (one GLES context per adapter).
+    says. On GL there are no build workers (one GLES context per adapter). **The core may move
+    between threads between calls** (created on one, run on the emulation thread, as the apps
+    do), never used from two at once; on GL too, which the apps' device tests check (review).
 - **(c) The pipeline cache.** A cold first draw compiles the ubershader (745 ms on the Pixel 10
-  Pro's PowerVR). Mango builds pipelines in the background from `create` on, with an exact
-  stand-in path while they build, and keeps the driver's cache (Vulkan) in `set_cache_dir`'s
+  Pro's PowerVR). Mango builds pipelines in the background from the moment the GPU opens (the
+  first `run_frame`, rule (b)), with an exact stand-in path while they build, and keeps the driver's cache (Vulkan) in `set_cache_dir`'s
   directory. The apps pass **iOS `Library/Caches/Mango`** (Metal has no wgpu cache; the call is
   harmless) and **Android `cacheDir/mango`**. The directory is an optimisation only: deleting it
   changes timing, never pictures. Files are named by their key (wgpu version, adapter, driver,
   shader hash), at most four are kept, and a corrupt one is ignored and rewritten. Call it
-  **before the first `run_frame`**: the GPU opens there.
-- **(d) Triggers.** The GameCube's L and R are analog with a click at the end of travel. The core
-  takes **analog = max(axis, full if the bit is set)** and **click = the bit**. Apps with analog
-  triggers (gamepads) send the axis and set the bit near the end of travel (the app's threshold);
-  on-screen buttons send the bit alone, which is full travel and the click. Releasing both is 0
-  and no click.
+  **before the first `run_frame`**: the GPU opens there. The system may clear it (Android's
+  low-storage purge, "Clear cache"; iOS's Caches), so the cold path happens in the field, not
+  only at install: it is the case the stand-ins exist for.
+- **(d) Triggers, Z, and which control feeds which.** The GameCube's L and R are analog with a
+  click at the end of travel; Z is a button above R. The core takes **analog = max(axis, full if
+  the bit is set)** and **click = the bit**. The apps map **physical controls** (review: Android's
+  pad layer puts bumpers on bits 9/8 and triggers on 12/13, which read by bit alone would make the
+  right trigger Z):
+
+  | Gamepad control | Feeds |
+  |---|---|
+  | left / right **trigger** (analog) | axis 4 / 5, and bit 9 / 8 (L / R's click) past the app's threshold near the end of travel |
+  | **right bumper** (R1) | bit 13 = **Z** |
+  | left bumper (L1) | nothing (the app may offer it as a second Z) |
+  | a pad with digital triggers only | bit 9 / 8 alone (full travel and the click) |
+  | on-screen L, R, Z | bit 9, 8, 13 |
+
+  Releasing a trigger's axis and bit is 0 and no click. Android's `set_axes` sends four axes
+  today; Mango needs six (a JNI and Kotlin change at the pin).
 - **(e) The JIT** (2026-10-16: Cranelift on desktop and Android; iOS runs the interpreter
   with GPU rendering and is documented "runs slow").
   - **A named exception to v1.5/v1.6 rule (e)** ("no JIT on mobile"), for Mango on Android only.
@@ -200,7 +229,9 @@ FbStatus fb_mango_probe(const FbFile* file, char* id, size_t id_cap,
   scales differ only in the renderer's part; and a state taken at 4x is larger (each pending XFB
   picture is 16 times the pixels: about 20 MB more for one, before compression). Nothing the game
   computes after a load depends on the scale it was saved at.
-- **Not in v1.7:** the Game Boy Advance link cable, the microphone, the broadband adapter, the
+- **Not in v1.7:** a zero-copy picture path (review: at 2x a field is 4.9 MB, read back from
+  the GPU, copied into the app's buffer and uploaded again, about 300 MB/s at 60 fields; fine
+  for v1.7, worth a look later); the Game Boy Advance link cable, the microphone, the broadband adapter, the
   bongos and other accessories, Wii discs, `.rvz`, a native rewind.
 
 ### Tests
@@ -236,15 +267,26 @@ pictures are never hashed (two-renderer rule); the apps' device tests check `ren
   works, rule (e) changes before the freeze, not after.
 - `set_jit(true)` on Android: `fb_mango_jit` true and the golden's RAM equal to the interpreter's.
 - The renderer status, the note and the cache directory, as the probe reports them.
+- **Created on one thread, run on another**, on Vulkan and on GL (the apps' EmulationLoop): the
+  golden's frames and `fell_back` 0.
+- AUTO on the AVD (software adapters only): mango-sw draws, `fell_back` 1, the note says "no
+  hardware adapter".
 
 ### Open questions for the review
 
 Positions (2026-10-20); the apps may argue:
-1. **Z on R2** (bit 13), by position: beside R, as on the pad. Starfruit's Z on L2 was an N64
-   layout choice, not a precedent.
+1. **Z is bit 13, fed by the right bumper**; the triggers feed the analog axes and L/R's clicks
+   (rule (d)). The earlier "Z on R2 by position" stands for the bit; Android's review
+   showed the bit alone reads as the trigger, so the doc now names the physical controls.
 2. **The core allows up to `max_scale`; the apps' menus cap phones at 2x.**
 3. **`sram_*` stays the console's 64 bytes, one file per console:** it carries more than a
    `set_console` call would (the clock's bias, the slots' flash IDs). The apps say if the special
    case costs them more than that.
 4. **`set_disc` takes only a disc of the same `game_id`** (another is `FB_ERR_ROM`, as the
-   mapping says).
+   mapping says). Android: agreed; its disc menu lists only those.
+
+Android's answers (review, 2026-10-20): 2 agreed (min(2, `max_scale`) on every device), 3 agreed
+(one special path in GameStore), 4 agreed. Rewind: Android rewinds only the NES, so Mango has none
+there (a 45 MB state would not fit the 32 MB ring anyway). Pending: the JIT memory results
+(wgpu-probe e9db687: W→X, re-patch, RWX and a dual memfd mapping, with the SELinux domain), from
+the AVD in CI and the Pixel by hand.
