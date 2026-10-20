@@ -188,6 +188,7 @@ fn each_backend_asked_for_is_honoured() {
             Ok(r) => {
                 let a = r.adapter().clone();
                 assert!(b.contains(mango_gpu::Backends::from(a.backend)), "asked for {b:?}, opened {a}");
+                let loss = r.device_loss();
                 let mut gc = mango_test::boot(&path).unwrap();
                 gc.bus.gx.renderer = Box::new(r);
                 for _ in 0..30 {
@@ -195,6 +196,7 @@ fn each_backend_asked_for_is_honoured() {
                 }
                 let f = gpu_frame(&mut gc);
                 println!("{b:?}: {a}; gxtest3 at 30: {:016x}", frame_hash(&f));
+                assert_eq!(loss.why(), None, "{b:?}: the GPU gave up for mango-sw");
                 opened += 1;
             }
             Err(e) => {

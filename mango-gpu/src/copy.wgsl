@@ -21,7 +21,7 @@ struct Copy {
 
 @group(0) @binding(0) var<uniform> k: Copy;
 @group(0) @binding(1) var efb: texture_2d<f32>;
-@group(0) @binding(2) var efb_depth: texture_depth_2d;
+@group(0) @binding(2) var efb_depth: texture_2d<f32>; // Depth32Float as unfilterable float: GLSL has no texelFetch on a depth sampler
 @group(0) @binding(3) var xfb: texture_storage_2d<rgba8unorm, write>;
 // `stage_xfb`'s YCbYCr words at 1x, a row of pairs per output line.
 @group(0) @binding(4) var<storage, read_write> staged: array<u32>;
@@ -56,7 +56,7 @@ fn line(yy: i32) -> i32 {
 fn src_pixel(x: i32, y: i32) -> vec4<u32> {
     let at = vec2<i32>(min(x, 640 * sc() - 1), min(y, 528 * sc() - 1));
     if (k.flags.z != 0u) {
-        let z = u32(round(textureLoad(efb_depth, at, 0) * 16777216.0));
+        let z = u32(round(textureLoad(efb_depth, at, 0).x * 16777216.0));
         return vec4<u32>((z >> 16u) & 0xFFu, (z >> 8u) & 0xFFu, z & 0xFFu, 255u);
     }
     return vec4<u32>(round(textureLoad(efb, at, 0) * 255.0));
@@ -97,7 +97,7 @@ fn src_1x(x: i32, y: i32) -> vec4<u32> {
     let s = sc();
     let at = vec2<i32>(min(x, 639), min(y, 527)) * s;
     if (k.flags.z != 0u) {
-        let z = u32(round(textureLoad(efb_depth, at, 0) * 16777216.0));
+        let z = u32(round(textureLoad(efb_depth, at, 0).x * 16777216.0));
         return vec4<u32>((z >> 16u) & 0xFFu, (z >> 8u) & 0xFFu, z & 0xFFu, 255u);
     }
     var acc = vec4<u32>(0u);
