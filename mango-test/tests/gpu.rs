@@ -173,6 +173,39 @@ fn title_texture_copies_write_mango_sws_bytes() {
     }
 }
 
+/// A backend asked for is the backend opened, or the renderer says it is not available: Vulkan,
+/// DX12, Metal and GL each on its own (GL on Windows too, where it is not in our order). Each
+/// one that opens draws gxtest3's 30 fields.
+#[test]
+fn each_backend_asked_for_is_honoured() {
+    if !gpu() {
+        return;
+    }
+    let path = repo_root().join("tests/roms/bin/gxtest3.iso");
+    let mut opened = 0;
+    for b in [mango_gpu::Backends::VULKAN, mango_gpu::Backends::DX12, mango_gpu::Backends::METAL, mango_gpu::Backends::GL] {
+        match mango_gpu::GpuRenderer::with_backends(1, None, b) {
+            Ok(r) => {
+                let a = r.adapter().clone();
+                assert!(b.contains(mango_gpu::Backends::from(a.backend)), "asked for {b:?}, opened {a}");
+                let mut gc = mango_test::boot(&path).unwrap();
+                gc.bus.gx.renderer = Box::new(r);
+                for _ in 0..30 {
+                    run_field(&mut gc, &[]).unwrap();
+                }
+                let f = gpu_frame(&mut gc);
+                println!("{b:?}: {a}; gxtest3 at 30: {:016x}", frame_hash(&f));
+                opened += 1;
+            }
+            Err(e) => {
+                assert!(e.starts_with("GPU backend not available"), "{b:?}: an unclear error: {e}");
+                println!("{b:?}: {}", e.lines().next().unwrap_or(""));
+            }
+        }
+    }
+    assert!(opened > 0, "no backend opened at all");
+}
+
 /// Nothing depends on when a GPU completes a map: with every map (copies, frames, synchronous
 /// reads) held for a seeded random number of checks after its callback, as on a GPU that maps late
 /// (PowerVR), each of the last fields' frames and the final state (RAM and the renderer's part)

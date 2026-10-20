@@ -16,6 +16,8 @@ mod cache;
 pub mod device;
 
 pub use cache::{clear as clear_cache, user_dir as cache_dir};
+/// The backends `GpuRenderer::with_backends` takes (wgpu's), for callers without wgpu.
+pub use wgpu::Backends;
 
 use mango_core::gx::vertex::Vertex;
 use mango_core::gx::{GxState, Primitive, Renderer};
@@ -721,13 +723,25 @@ impl GpuRenderer {
 
     /// `with_scale`, keeping the driver's pipeline cache in `cache_dir` (the frontend's per-user
     /// cache directory) where the backend has one (Vulkan). Deleting it changes only how long
-    /// pipelines take to build.
+    /// pipelines take to build. The backends are MANGO_GPU_BACKENDS's when it is set (a comma
+    /// list: vulkan, dx12, metal, gl), else our order (`device::backend_order`).
     pub fn with_options(scale: u32, cache_dir: Option<&std::path::Path>) -> Result<GpuRenderer, String> {
+        Self::open(scale, cache_dir, device::backends_from_env()?)
+    }
+
+    /// `with_options` on the given backends only (the apps' choice, CORE-ABI v1.7: GL where a
+    /// phone's Vulkan falls short). Fails, starting "GPU backend not available", when none of them
+    /// has a usable adapter.
+    pub fn with_backends(scale: u32, cache_dir: Option<&std::path::Path>, backends: wgpu::Backends) -> Result<GpuRenderer, String> {
+        Self::open(scale, cache_dir, Some(backends))
+    }
+
+    fn open(scale: u32, cache_dir: Option<&std::path::Path>, backends: Option<wgpu::Backends>) -> Result<GpuRenderer, String> {
         if !(1..=4).contains(&scale) {
             return Err(format!("render scale {scale}: 1 to 4"));
         }
         let t_open = std::time::Instant::now();
-        let gpu = device::open(DRAW_BYTES)?;
+        let gpu = device::open_with(DRAW_BYTES, backends)?;
         // A scale whose EFB the adapter's textures cannot hold: the largest that fits.
         let wanted = scale;
         let scale = scale.min(gpu.max_scale);
@@ -3087,6 +3101,24 @@ impl Renderer for GpuRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A poll that returns at once (PowerVR's Timeout) is polled again until the callback comes,
+    /// and the bound is wall time: a callback on the 50th poll is waited for, one that never
+    /// comes gives up after the limit however fast the polls return.
+    #[test]
+    fn readbacks_wait_by_the_clock_not_by_polls() {
+        use std::cell::Cell;
+        let polls = Cell::new(0u32);
+        let ok = wait_until(std::time::Duration::from_secs(2), || polls.get() >= 50, || polls.set(polls.get() + 1));
+        assert!(ok);
+        assert_eq!(polls.get(), 50);
+        let polls = Cell::new(0u32);
+        let t = std::time::Instant::now();
+        let ok = wait_until(std::time::Duration::from_millis(100), || false, || polls.set(polls.get() + 1));
+        assert!(!ok);
+        assert!(t.elapsed() >= std::time::Duration::from_millis(100), "{:?}", t.elapsed());
+        assert!(polls.get() > 1, "polled again after each early return");
+    }
 
     /// Every shader parses and validates with naga (no GPU needed: CI's Linux runner has none).
     #[test]

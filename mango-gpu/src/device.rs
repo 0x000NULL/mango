@@ -149,9 +149,43 @@ pub fn missing_limit(l: &wgpu::Limits, flags: wgpu::DownlevelFlags, uniform_byte
     .next()
 }
 
+/// The backends a name list asks for: a comma list of vulkan, dx12, metal and gl (any case;
+/// MANGO_GPU_BACKENDS). Unknown names are an error.
+pub fn parse_backends(list: &str) -> Result<Backends, String> {
+    let mut b = Backends::empty();
+    for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        b |= match name.to_ascii_lowercase().as_str() {
+            "vulkan" => Backends::VULKAN,
+            "dx12" => Backends::DX12,
+            "metal" => Backends::METAL,
+            "gl" | "gles" => Backends::GL,
+            other => return Err(format!("unknown GPU backend \"{other}\" (vulkan, dx12, metal, gl)")),
+        };
+    }
+    if b.is_empty() {
+        return Err("no GPU backend named".into());
+    }
+    Ok(b)
+}
+
+/// MANGO_GPU_BACKENDS, when set (desktop debugging: GL on the Linux box, say): None when unset.
+pub fn backends_from_env() -> Result<Option<Backends>, String> {
+    match std::env::var("MANGO_GPU_BACKENDS") {
+        Ok(v) => parse_backends(&v).map(Some),
+        Err(_) => Ok(None),
+    }
+}
+
 /// Opens the best adapter: the first backend in our order that has a usable one, a discrete GPU
 /// before an integrated one before anything else. `uniform_bytes`: the largest uniform binding.
 pub fn open(uniform_bytes: u64) -> Result<Gpu, String> {
+    open_with(uniform_bytes, None)
+}
+
+/// `open` on the backends asked for only (each one tried, in our order of preference among them,
+/// whatever platform: GL on Windows too), or our order when None. When none of the asked-for
+/// backends has a usable adapter, the error starts "GPU backend not available".
+pub fn open_with(uniform_bytes: u64, asked: Option<Backends>) -> Result<Gpu, String> {
     let rank = |t: DeviceType| match t {
         DeviceType::DiscreteGpu => 0,
         DeviceType::IntegratedGpu => 1,
@@ -160,7 +194,12 @@ pub fn open(uniform_bytes: u64) -> Result<Gpu, String> {
         DeviceType::Cpu => 4,
     };
     let mut seen = Vec::new();
-    for &b in backend_order() {
+    let all = [Backends::VULKAN, Backends::DX12, Backends::METAL, Backends::GL];
+    let order: Vec<Backends> = match asked {
+        None => backend_order().to_vec(),
+        Some(a) => all.into_iter().filter(|&b| a.contains(b)).collect(),
+    };
+    for b in order {
         let mut adapters = pollster::block_on(instance(b).enumerate_adapters(b));
         adapters.retain(|a| {
             let info = a.get_info();
@@ -187,7 +226,12 @@ pub fn open(uniform_bytes: u64) -> Result<Gpu, String> {
             }
         }
     }
-    Err(if seen.is_empty() { "no GPU adapters".to_string() } else { format!("no usable hardware adapter among:\n  {}", seen.join("\n  ")) })
+    let found = if seen.is_empty() { "no adapters".to_string() } else { format!("among:\n  {}", seen.join("\n  ")) };
+    Err(match asked {
+        Some(a) => format!("GPU backend not available: no usable {a:?} adapter, {found}"),
+        None if seen.is_empty() => "no GPU adapters".to_string(),
+        None => format!("no usable hardware adapter {found}"),
+    })
 }
 
 #[cfg(test)]
@@ -209,6 +253,15 @@ mod tests {
             transient_saves_memory: None,
             limit_bucket: None,
         }
+    }
+
+    #[test]
+    fn backend_names() {
+        assert_eq!(parse_backends("gl").unwrap(), Backends::GL);
+        assert_eq!(parse_backends(" Vulkan , GL ").unwrap(), Backends::VULKAN | Backends::GL);
+        assert_eq!(parse_backends("metal,dx12").unwrap(), Backends::METAL | Backends::DX12);
+        assert!(parse_backends("webgpu").unwrap_err().contains("unknown GPU backend"));
+        assert!(parse_backends(" , ").is_err());
     }
 
     #[test]
