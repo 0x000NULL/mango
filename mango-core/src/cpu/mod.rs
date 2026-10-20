@@ -390,7 +390,7 @@ impl Cpu {
 
     /// Block address translation (PEM 7.4). `Some((pa, attrs))` if a valid BAT maps `ea`;
     /// `attrs` holds the lower BAT's WIMG (bits 3-6) and PP (bits 0-1), as a PTE's word 1 does.
-    fn bat_translate(bats: &[u32; 8], problem: bool, ea: u32) -> Option<(u32, u32)> {
+    pub fn bat_translate(bats: &[u32; 8], problem: bool, ea: u32) -> Option<(u32, u32)> {
         for i in 0..4 {
             let u = bats[2 * i];
             let l = bats[2 * i + 1];

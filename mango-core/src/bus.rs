@@ -31,9 +31,17 @@ pub const LOCKED_SIZE: u32 = 0x4000;
 const WRITTEN_PAGES: usize = 8192;
 /// `store_flags` bits: the page is in `written` (told to the renderer at its next run), and the
 /// page holds compiled code (the JIT's; then `code_lines` says which 32-byte lines).
-const WRITTEN: u8 = 1;
+pub const WRITTEN: u8 = 1;
 const CODE: u8 = 2;
 const CODE_LINE_SHIFT: u32 = 5;
+
+/// `Bus::jit_view`.
+#[derive(Clone, Copy)]
+pub struct JitView {
+    pub ram: *mut u8,
+    pub ram_fast: *const usize,
+    pub store_flags: *const u8,
+}
 
 pub struct Bus {
     pub ram: Vec<u8>,
@@ -261,6 +269,22 @@ impl Bus {
     }
 
     // ---- compiled code (the JIT, M6) -------------------------------------------------------------
+
+    /// Raw views for compiled code's loads and stores (M6 step 4d), taken afresh for every block
+    /// run. Compiled code uses them only as `read*`/`write*`'s fast paths do: RAM below
+    /// `*ram_fast` (RAM_SIZE, or 0 while a GPU copy is pending), and a store only to a page whose
+    /// `store_flags` byte is exactly `WRITTEN` (so `mark` would do nothing); everything else goes
+    /// through the interpreter.
+    ///
+    /// SAFETY (for the caller): the pointers are derived from this `&mut Bus` and are valid only
+    /// until the next reference to the Bus or its RAM is made. Compiled code takes the view, runs
+    /// one block, and hands control back to anything holding `&mut Bus` only after the block
+    /// returns; a helper the block calls that makes a `&mut Bus` (the interpreter's fallback)
+    /// takes a fresh view from it before returning, and the block re-reads the pointers from its
+    /// context at every access.
+    pub fn jit_view(&mut self) -> JitView {
+        JitView { ram: self.ram.as_mut_ptr(), ram_fast: &self.ram_fast, store_flags: self.store_flags.as_ptr() }
+    }
 
     /// Compiled code was built from `pa..pa + len`: writes there are recorded from now on. The
     /// page before is marked too, so a write that starts there and runs into this one is seen.

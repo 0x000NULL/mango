@@ -2,16 +2,19 @@
 //! runs them inside `run_fast`'s unpolled runs, and drops them when RAM under them is written.
 //!
 //! Instructions in `emit::native` compile to native code (step 4c); every other one is a call of
-//! `step_one`, which runs it exactly as the unpolled loop does. With `JIT_CHECK=1` blocks are
-//! native only, and every run of one is checked against the interpreter (`verify`).
+//! `step_one`, which runs it exactly as the unpolled loop does. Integer loads and stores (step
+//! 4d) are native on RAM that a DBAT (or real mode) maps (`DMap`), and call `step_one` for
+//! everything else. With `JIT_CHECK=1` blocks are native only, a load or store that would need
+//! the interpreter ends the block before it, and every run is checked against the interpreter
+//! (`verify`), its stores undone first.
 
 use crate::emit::{Emit, native};
 use crate::exec::CodeArena;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::{AbiParam, InstBuilder, Signature, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use mango_core::bus::Bus;
-use mango_core::cpu::{Compiled, Cpu, Halt, Ran};
+use mango_core::bus::{Bus, RAM_SIZE};
+use mango_core::cpu::{Compiled, Cpu, Halt, Ran, msr};
 use mango_core::state::{Field, Writer};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -34,6 +37,75 @@ pub struct Ctx {
     /// `Fast::check`: the sources to hold, or None.
     check: Option<u32>,
     halt: Option<Halt>,
+    /// The data translation for loads and stores (`DMap::table`).
+    pub(crate) dmap: *const u32,
+    /// `Bus::jit_view`.
+    pub(crate) ram: *mut u8,
+    pub(crate) ram_fast: *const usize,
+    pub(crate) store_flags: *const u8,
+    /// JIT_CHECK: the bytes each store replaced (physical address, size, old big-endian value).
+    pub(crate) undo: *mut Vec<(u32, u32, u64)>,
+}
+
+/// `DMap::table` entries: the page's physical address, and whether compiled code may read or
+/// write it directly (0: always the interpreter).
+pub(crate) const MAP_READ: u32 = 1;
+pub(crate) const MAP_WRITE: u32 = 2;
+
+/// Compiled loads and stores translate through a table of 2^20 entries, one per 4 KB of
+/// effective address, built from the MSR's DR and PR and the DBATs exactly as
+/// `Cpu::translate_data` would translate (real mode, or a BAT hit with its PP bits). Only pages
+/// wholly in RAM are mapped; the page table's pages are always the interpreter's (it searches
+/// the table afresh on every access). A block run picks the table for the CPU's state then; a
+/// block ends after `mtspr` to a DBAT, so no block runs on with a stale one.
+struct DMap {
+    key: (u32, [u32; 8]),
+    table: Vec<u32>,
+}
+
+impl DMap {
+    fn key(cpu: &Cpu) -> (u32, [u32; 8]) {
+        (cpu.msr & (msr::DR | msr::PR), cpu.dbat)
+    }
+
+    fn build(key: (u32, [u32; 8])) -> DMap {
+        let mut table = vec![0u32; 1 << 20];
+        let (bits, dbat) = key;
+        if bits & msr::DR == 0 {
+            for p in 0..RAM_SIZE >> 12 {
+                table[p] = (p << 12) as u32 | MAP_READ | MAP_WRITE;
+            }
+        } else {
+            let problem = bits & msr::PR != 0;
+            for i in 0..4 {
+                // Every page a BAT can cover; `bat_translate` decides (the first valid match).
+                let bl = (dbat[2 * i] >> 2) & 0x7FF;
+                let start = (dbat[2 * i] & !(bl << 17) & 0xFFFE_0000) as u64;
+                for ea in (start..start + (((bl as u64) + 1) << 17)).step_by(0x1000) {
+                    let ea = ea as u32;
+                    if let Some((pa, attrs)) = Cpu::bat_translate(&dbat, problem, ea) {
+                        // Table 7-10: 00 no access, x1 read only, 10 read/write.
+                        let pp = attrs & 3;
+                        if pp != 0 && pa as usize + 0x1000 <= RAM_SIZE {
+                            table[(ea >> 12) as usize] = pa | MAP_READ | if pp == 2 { MAP_WRITE } else { 0 };
+                        }
+                    }
+                }
+            }
+        }
+        DMap { key, table }
+    }
+}
+
+/// JIT_CHECK: record the bytes a compiled store is about to replace.
+extern "C" fn log_store(ctx: *mut Ctx, pa: u32, size: u32) {
+    // SAFETY: as in `step_one`; `ram` covers RAM_SIZE bytes and the store is within it.
+    let ctx = unsafe { &mut *ctx };
+    let mut old = 0u64;
+    for k in 0..size {
+        old = old << 8 | unsafe { *ctx.ram.add((pa + k) as usize) } as u64;
+    }
+    unsafe { (*ctx.undo).push((pa, size, old)) };
 }
 
 /// Block exits (the function's return value).
@@ -42,10 +114,21 @@ const DONE: u32 = 0;
 const LEFT: u32 = 1;
 const POLL: u32 = 2;
 const HALT: u32 = 3;
+/// JIT_CHECK: a load or store needs the interpreter; the block stopped before it.
+pub(crate) const BAIL: u32 = 4;
+
+impl Ctx {
+    /// After a helper made a `&mut Bus`: the RAM and flag pointers derived before it are stale
+    /// (`Bus::jit_view`'s SAFETY), so the block gets fresh ones from that reference.
+    fn renew_view(&mut self, bus: &mut Bus) {
+        let v = bus.jit_view();
+        (self.ram, self.ram_fast, self.store_flags) = (v.ram, v.ram_fast, v.store_flags);
+    }
+}
 
 /// One instruction as the unpolled loop runs it, then whether the block may go on.
 extern "C" fn step_one(ctx: *mut Ctx, op: u32) -> u32 {
-    // SAFETY: `run` builds the context from live references for the duration of the call, and
+    // SAFETY: `run` builds the context from raw pointers for the duration of the call, and
     // nothing else touches the CPU or the bus meanwhile.
     let ctx = unsafe { &mut *ctx };
     let (cpu, bus) = unsafe { (&mut *ctx.cpu, &mut *ctx.bus) };
@@ -53,7 +136,9 @@ extern "C" fn step_one(ctx: *mut Ctx, op: u32) -> u32 {
         cpu.check_unpolled(bus, sources);
     }
     let next = cpu.pc.wrapping_add(4);
-    match cpu.step_unpolled(bus, op, ctx.msr) {
+    let r = cpu.step_unpolled(bus, op, ctx.msr);
+    ctx.renew_view(bus);
+    match r {
         Ok(true) => POLL,
         Ok(false) if cpu.pc != next || bus.code_written() => LEFT,
         Ok(false) => DONE,
@@ -73,6 +158,7 @@ extern "C" fn check_one(ctx: *mut Ctx, cycles: u64) {
     if let Some(sources) = ctx.check {
         cpu.check_unpolled(bus, sources);
     }
+    ctx.renew_view(bus);
 }
 
 type BlockFn = extern "C" fn(*mut Ctx) -> u32;
@@ -100,6 +186,9 @@ pub struct Jit {
     by_line: HashMap<u32, Vec<(u32, u32)>>,
     ctx: cranelift_codegen::Context,
     fctx: FunctionBuilderContext,
+    /// The data translation tables last used, most recent first.
+    dmaps: Vec<DMap>,
+    undo: Vec<(u32, u32, u64)>,
     /// JIT_CHECK=1: native-only blocks, each run checked against the interpreter.
     pub verify: bool,
     /// Diagnostics.
@@ -123,6 +212,8 @@ impl Jit {
             by_line: HashMap::new(),
             ctx: cranelift_codegen::Context::new(),
             fctx: FunctionBuilderContext::new(),
+            dmaps: Vec::new(),
+            undo: Vec::new(),
             verify: std::env::var("JIT_CHECK").is_ok_and(|v| v == "1"),
             verified: 0,
             compiled: 0,
@@ -143,6 +234,22 @@ impl Jit {
                 }
             }
         }
+    }
+
+    /// The data translation table for the CPU as it is (kept for up to four states: real mode
+    /// in exception handlers and translated code alternate).
+    fn dmap(&mut self, cpu: &Cpu) -> *const u32 {
+        let key = DMap::key(cpu);
+        if let Some(i) = self.dmaps.iter().position(|m| m.key == key) {
+            if i != 0 {
+                let m = self.dmaps.remove(i);
+                self.dmaps.insert(0, m);
+            }
+        } else {
+            self.dmaps.insert(0, DMap::build(key));
+            self.dmaps.truncate(4);
+        }
+        self.dmaps[0].table.as_ptr()
     }
 
     fn flush_all(&mut self, bus: &mut Bus) {
@@ -199,6 +306,7 @@ impl Jit {
         let ctx = b.block_params(entry)[0];
         {
             let mut e = Emit::new(&mut b, ptr, ctx);
+            let verify = self.verify;
             let mut branch_pc = None;
             for (i, &op) in ops.iter().enumerate() {
                 let (i, pc) = (i as u32, ea.wrapping_add(4 * i as u32));
@@ -206,7 +314,9 @@ impl Jit {
                     if check {
                         e.call_with_cycles(check_sig, check_one as *const () as usize, i);
                     }
-                    if let Some(next) = e.insn(pc, op) {
+                    if crate::emit::memory(op) {
+                        e.memory(pc, op, i, sig, step_one as *const () as usize, exit, verify.then_some(log_store as *const () as usize));
+                    } else if let Some(next) = e.insn(pc, op) {
                         branch_pc = Some(next);
                     }
                 } else {
@@ -256,6 +366,8 @@ fn ends_block(op: u32) -> bool {
     match op >> 26 {
         16..=18 => true,
         19 => matches!((op >> 1) & 0x3FF, 16 | 528),
+        // mtspr DBAT0U..DBAT3L: the next access translates through the new BATs (`DMap`).
+        31 => (op >> 1) & 0x3FF == 467 && (536..=543).contains(&(((op >> 16) & 0x1F) | ((op >> 6) & 0x3E0))),
         _ => false,
     }
 }
@@ -267,22 +379,38 @@ fn cpu_bytes(cpu: &Cpu) -> Vec<u8> {
     w.buf
 }
 
-/// JIT_CHECK: the block just ran from `before`; run the same instructions on the interpreter from
-/// there and require the same CPU and `Bus::now`. The interpreter's result stands.
-fn verify(cpu: &mut Cpu, bus: &mut Bus, before: Cpu, now_before: u64, ops: &[u32], msr: u32) {
+fn ram_be(bus: &Bus, pa: u32, size: u32) -> u64 {
+    (0..size).fold(0, |v, k| v << 8 | bus.ram[(pa + k) as usize] as u64)
+}
+
+/// JIT_CHECK: the block just ran from `before` (one cycle an instruction, so `cycles` says how
+/// many ran: a block can stop before a load or store, BAIL). Undo its stores, run the same
+/// instructions on the interpreter from there, and require the same CPU, `Bus::now` and stored
+/// bytes. The interpreter's result stands.
+fn verify(cpu: &mut Cpu, bus: &mut Bus, before: Cpu, now_before: u64, undo: &[(u32, u32, u64)], ops: &[u32], msr: u32) {
     let (jit, jit_now) = (cpu.clone(), bus.now);
-    let block_pc = before.pc;
-    *cpu = before;
-    bus.now = now_before;
-    for &op in ops {
-        let next = cpu.pc.wrapping_add(4);
-        let poll = cpu.step_unpolled(bus, op, msr).expect("the interpreter halted where the JIT did not");
-        if poll || cpu.pc != next {
-            break;
+    let wrote: Vec<(u32, u32, u64)> = undo.iter().map(|&(pa, size, _)| (pa, size, ram_be(bus, pa, size))).collect();
+    for &(pa, size, old) in undo.iter().rev() {
+        for k in 0..size {
+            bus.ram[(pa + k) as usize] = (old >> (8 * (size - 1 - k))) as u8;
         }
     }
-    if cpu_bytes(&jit) != cpu_bytes(cpu) || jit_now != bus.now {
+    let block_pc = before.pc;
+    let n = (jit.cycles - before.cycles) as usize;
+    *cpu = before;
+    bus.now = now_before;
+    for &op in &ops[..n] {
+        cpu.step_unpolled(bus, op, msr).expect("the interpreter halted where the JIT did not");
+    }
+    let stores_differ = wrote.iter().any(|&(pa, size, v)| ram_be(bus, pa, size) != v);
+    if cpu_bytes(&jit) != cpu_bytes(cpu) || jit_now != bus.now || stores_differ {
         let mut diff = String::new();
+        for &(pa, size, v) in &wrote {
+            let i = ram_be(bus, pa, size);
+            if i != v {
+                diff += &format!(" [{pa:08x}:{size}] {v:x}/{i:x}");
+            }
+        }
         for r in 0..32 {
             if jit.gpr[r] != cpu.gpr[r] {
                 diff += &format!(" r{r} {:08x}/{:08x}", jit.gpr[r], cpu.gpr[r]);
@@ -352,14 +480,43 @@ impl Compiled for Jit {
         if cpu.cycles + len as u64 > horizon {
             return Ok(Ran::Nothing);
         }
-        let msr = cpu.msr;
+        let (msr, cycles) = (cpu.msr, cpu.cycles);
         let before = self.verify.then(|| (cpu.clone(), bus.now));
-        let mut ctx = Ctx { cpu: cpu as *mut Cpu, bus: bus as *mut Bus, msr, check, halt: None };
+        let dmap = self.dmap(cpu);
+        self.undo.clear();
+        let undo = if self.verify { &mut self.undo as *mut _ } else { std::ptr::null_mut() };
+        // The block sees the CPU and the bus only through these raw pointers, and the view is
+        // derived from the bus pointer; `cpu` and `bus` are not used again until it returns.
+        let (cpu_p, bus_p) = (cpu as *mut Cpu, bus as *mut Bus);
+        // SAFETY: `bus_p` comes from a live `&mut Bus`.
+        let view = unsafe { (*bus_p).jit_view() };
+        let mut ctx = Ctx {
+            cpu: cpu_p,
+            bus: bus_p,
+            msr,
+            check,
+            halt: None,
+            dmap,
+            ram: view.ram,
+            ram_fast: view.ram_fast,
+            store_flags: view.store_flags,
+            undo,
+        };
         self.runs += 1;
         let r = f(&mut ctx);
+        if r == BAIL && cpu.cycles == cycles {
+            // JIT_CHECK: the first instruction needs the interpreter; the block ran nothing. Only
+            // Fast::check's helper before it touched anything (Bus::now), so put that back and
+            // let the interpreter run the instruction (`Ran` would bring the loop straight back
+            // to this block, forever).
+            if let Some((_, now)) = before {
+                bus.now = now;
+            }
+            return Ok(Ran::Nothing);
+        }
         if let Some((before, now)) = before {
             let Some(Entry::Code { ops, .. }) = self.blocks.get(&key) else { unreachable!() };
-            verify(cpu, bus, before, now, ops, msr);
+            verify(cpu, bus, before, now, &self.undo, ops, msr);
             self.verified += 1;
         }
         match r {
@@ -375,5 +532,55 @@ impl Compiled for Jit {
 
     fn counts(&self) -> (u64, u64) {
         (self.compiled, self.runs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A data map is chosen by the CPU's state at every block run: remap a DBAT (or leave
+    /// translation) between two runs of the same compiled load, and the very next run reads the
+    /// new physical page.
+    #[test]
+    fn a_remapped_dbat_is_seen_by_the_next_block() {
+        let mut jit = Jit::new().unwrap();
+        let (mut cpu, mut bus) = (Cpu::new(), Bus::new());
+        // 3000h: lwz r5,0(r4); b 3000h (fetched in real mode: MSR[IR] off).
+        bus.ram_write32(0x3000, (32 << 26) | (5 << 21) | (4 << 16));
+        bus.ram_write32(0x3004, (18 << 26) | (-4i32 as u32 & 0x03FF_FFFC));
+        bus.ram_write32(0x10_0000, 0x1111_1111);
+        bus.ram_write32(0x20_0000, 0x2222_2222);
+        // DBAT0: EA 90000000h, 128 KB, supervisor-valid, read/write, onto `pa`.
+        let map = |cpu: &mut Cpu, pa: u32| {
+            cpu.dbat[0] = 0x9000_0000 | 2;
+            cpu.dbat[1] = pa | 2;
+        };
+        cpu.msr = msr::DR;
+        cpu.gpr[4] = 0x9000_0000;
+        map(&mut cpu, 0x10_0000);
+        let run = |jit: &mut Jit, cpu: &mut Cpu, bus: &mut Bus| {
+            cpu.pc = 0x3000;
+            cpu.gpr[5] = 0;
+            jit.run(cpu, bus, 0x3000, u64::MAX, None).unwrap()
+        };
+        // The first visit only counts (HOT); the second compiles and runs.
+        assert!(matches!(run(&mut jit, &mut cpu, &mut bus), Ran::Nothing));
+        assert!(matches!(run(&mut jit, &mut cpu, &mut bus), Ran::Ran));
+        assert_eq!(cpu.gpr[5], 0x1111_1111);
+        map(&mut cpu, 0x20_0000);
+        run(&mut jit, &mut cpu, &mut bus);
+        assert_eq!(cpu.gpr[5], 0x2222_2222, "the next block after a DBAT write");
+        // Real mode: EA is the physical address.
+        cpu.msr = 0;
+        cpu.gpr[4] = 0x10_0000;
+        run(&mut jit, &mut cpu, &mut bus);
+        assert_eq!(cpu.gpr[5], 0x1111_1111, "the next block after MSR[DR] went off");
+        // And back, with the BAT as it now is.
+        cpu.msr = msr::DR;
+        cpu.gpr[4] = 0x9000_0000;
+        run(&mut jit, &mut cpu, &mut bus);
+        assert_eq!(cpu.gpr[5], 0x2222_2222, "the next block after MSR[DR] came back");
+        assert_eq!(jit.compiled, 1, "one block, run under four translations");
     }
 }

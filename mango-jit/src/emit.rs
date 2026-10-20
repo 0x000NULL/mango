@@ -7,7 +7,7 @@
 //! count and `Bus::now` are written exactly as the interpreter leaves them.
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{InstBuilder, MemFlagsData, SigRef, Type, Value, types};
+use cranelift_codegen::ir::{AbiParam, Block, InstBuilder, MemFlagsData, SigRef, Signature, Type, Value, types};
 use cranelift_frontend::{FunctionBuilder, Variable};
 use mango_core::bus::Bus;
 use mango_core::cpu::Cpu;
@@ -40,8 +40,17 @@ enum St {
     Dirty,
 }
 
+/// Whether `op` is an integer load or store of the D form (lwz, lbz, lhz, lha, stw, stb, sth
+/// and their update forms), which `Emit::memory` compiles.
+pub fn memory(op: u32) -> bool {
+    (32..=45).contains(&(op >> 26))
+}
+
 /// Whether the native set covers `op` (else the block calls the interpreter for it).
 pub fn native(op: u32) -> bool {
+    if memory(op) {
+        return true;
+    }
     match op >> 26 {
         7 | 8 | 10..=16 | 18 | 20 | 21 | 23..=29 => true,
         19 => matches!((op >> 1) & 0x3FF, 0 | 16 | 33 | 129 | 150 | 193 | 225 | 257 | 289 | 417 | 449 | 528),
@@ -72,6 +81,8 @@ pub struct Emit<'a, 'b> {
     st: [St; NREGS],
     /// The cycle count at the block's start (I64).
     c0: Value,
+    /// `log_store`'s signature, once imported.
+    log_sig: Option<SigRef>,
 }
 
 impl<'a, 'b> Emit<'a, 'b> {
@@ -80,7 +91,7 @@ impl<'a, 'b> Emit<'a, 'b> {
         let cpu = b.ins().load(ptr, MemFlagsData::trusted(), ctx, offset_of!(crate::jit::Ctx, cpu) as i32);
         let bus = b.ins().load(ptr, MemFlagsData::trusted(), ctx, offset_of!(crate::jit::Ctx, bus) as i32);
         let c0 = b.ins().load(I64, MemFlagsData::trusted(), cpu, offset_of!(Cpu, cycles) as i32);
-        Emit { b, ptr, ctx, cpu, bus, vars, st: [St::Unloaded; NREGS], c0 }
+        Emit { b, ptr, ctx, cpu, bus, vars, st: [St::Unloaded; NREGS], c0, log_sig: None }
     }
 
     fn get(&mut self, r: usize) -> Value {
@@ -140,6 +151,164 @@ impl<'a, 'b> Emit<'a, 'b> {
         let c = self.b.ins().iadd_imm_s(self.c0, i as i64);
         let ctx = self.ctx;
         self.b.ins().call_indirect(sig, f, &[ctx, c]);
+    }
+
+    fn ctx_field(&mut self, offset: usize) -> Value {
+        let ctx = self.ctx;
+        self.b.ins().load(self.ptr, MemFlagsData::trusted(), ctx, offset as i32)
+    }
+
+    // ---- loads and stores --------------------------------------------------------------------
+
+    /// The integer load or store `op` at `pc`, instruction `i` of the block (`memory(op)`).
+    ///
+    /// Directly on RAM when the data map gives the page (`MAP_READ`/`MAP_WRITE`), the access
+    /// stays within it, no GPU copy is pending (`ram_fast`) and, for a store, the page's
+    /// `store_flags` byte is exactly WRITTEN (`Bus::mark` would do nothing: no compiled code
+    /// there, the page already reported). That is `Cpu::read*`/`write*` and the Bus fast paths,
+    /// with nothing to record. Otherwise `step_one` runs the instruction as the interpreter does
+    /// (the page table, hardware registers, faults, marking); with `log` (JIT_CHECK) the block
+    /// leaves before it instead (BAIL), and each direct store records what it replaces.
+    #[allow(clippy::too_many_arguments)]
+    pub fn memory(&mut self, pc: u32, op: u32, i: u32, sig: SigRef, step: usize, exit: Block, log: Option<usize>) {
+        let primary = op >> 26;
+        let (d, a) = (((op >> 21) & 31) as usize, ((op >> 16) & 31) as usize);
+        let simm = op as u16 as i16 as i64;
+        let update = primary & 1 == 1 && a != 0;
+        let store = matches!(primary, 36..=39 | 44 | 45);
+        let size: u32 = match primary {
+            32 | 33 | 36 | 37 => 4,
+            34 | 35 | 38 | 39 => 1,
+            _ => 2,
+        };
+        // Everything the instruction reads, before the paths part (both see it defined).
+        let base = self.base(a);
+        let ea = self.b.ins().iadd_imm_s(base, simm);
+        let src = store.then(|| self.get(d));
+        // The interpreter's path sees the CPU whole; on the direct path this costs the stores of
+        // the registers changed since the last flush.
+        self.flush();
+
+        let dmap = self.ctx_field(offset_of!(crate::jit::Ctx, dmap));
+        let page = self.b.ins().ushr_imm_u(ea, 12);
+        let page = self.b.ins().uextend(self.ptr, page);
+        let at = self.b.ins().ishl_imm_u(page, 2);
+        let at = self.b.ins().iadd(dmap, at);
+        let entry = self.b.ins().load(I32, MemFlagsData::trusted(), at, 0);
+        let need = if store { crate::jit::MAP_WRITE } else { crate::jit::MAP_READ };
+        let mapped = self.b.ins().band_imm_u(entry, need as i64);
+        let mapped = self.b.ins().icmp_imm_u(IntCC::NotEqual, mapped, 0);
+        let low = self.b.ins().band_imm_u(ea, 0xFFF);
+        let fits = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, low, (0x1000 - size) as i64);
+        let rfp = self.ctx_field(offset_of!(crate::jit::Ctx, ram_fast));
+        let rf = self.b.ins().load(self.ptr, MemFlagsData::trusted(), rfp, 0);
+        let quiet = self.b.ins().icmp_imm_u(IntCC::NotEqual, rf, 0);
+        let pa_page = self.b.ins().band_imm_u(entry, !0xFFFi64 & 0xFFFF_FFFF);
+        let pa = self.b.ins().bor(pa_page, low);
+        let ok = self.b.ins().band(mapped, fits);
+        let mut ok = self.b.ins().band(ok, quiet);
+        if store {
+            let flags = self.ctx_field(offset_of!(crate::jit::Ctx, store_flags));
+            let fpage = self.b.ins().ushr_imm_u(pa, 12);
+            let fpage = self.b.ins().uextend(self.ptr, fpage);
+            let fat = self.b.ins().iadd(flags, fpage);
+            let f = self.b.ins().uload8(I32, MemFlagsData::trusted(), fat, 0);
+            let plain = self.b.ins().icmp_imm_u(IntCC::Equal, f, mango_core::bus::WRITTEN as i64);
+            ok = self.b.ins().band(ok, plain);
+        }
+        let (direct, slow, merge) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(ok, direct, &[], slow, &[]);
+        self.b.seal_block(direct);
+        self.b.seal_block(slow);
+
+        // Directly on RAM.
+        self.b.switch_to_block(direct);
+        let ram = self.ctx_field(offset_of!(crate::jit::Ctx, ram));
+        let off = self.b.ins().uextend(self.ptr, pa);
+        let addr = self.b.ins().iadd(ram, off);
+        let flags = MemFlagsData::trusted();
+        if let Some(src) = src {
+            if let Some(log) = log {
+                let sig = match self.log_sig {
+                    Some(s) => s,
+                    None => {
+                        let mut s = Signature::new(self.b.func.signature.call_conv);
+                        s.params.extend([AbiParam::new(self.ptr), AbiParam::new(I32), AbiParam::new(I32)]);
+                        let s = self.b.import_signature(s);
+                        self.log_sig = Some(s);
+                        s
+                    }
+                };
+                let (f, n, ctx) = (self.b.ins().iconst(self.ptr, log as i64), self.k(size), self.ctx);
+                self.b.ins().call_indirect(sig, f, &[ctx, pa, n]);
+            }
+            match size {
+                4 => {
+                    let v = self.b.ins().bswap(src);
+                    self.b.ins().store(flags, v, addr, 0);
+                }
+                2 => {
+                    let h = self.b.ins().ireduce(types::I16, src);
+                    let v = self.b.ins().bswap(h);
+                    self.b.ins().store(flags, v, addr, 0);
+                }
+                _ => {
+                    self.b.ins().istore8(flags, src, addr, 0);
+                }
+            }
+        } else {
+            let v = match size {
+                4 => {
+                    let w = self.b.ins().load(I32, flags, addr, 0);
+                    self.b.ins().bswap(w)
+                }
+                2 => {
+                    let h = self.b.ins().load(types::I16, flags, addr, 0);
+                    let h = self.b.ins().bswap(h);
+                    if matches!(primary, 42 | 43) { self.b.ins().sextend(I32, h) } else { self.b.ins().uextend(I32, h) }
+                }
+                _ => self.b.ins().uload8(I32, flags, addr, 0),
+            };
+            self.b.def_var(self.vars[d], v);
+        }
+        if update {
+            self.b.def_var(self.vars[a], ea);
+        }
+        self.b.ins().jump(merge, &[]);
+
+        // The interpreter.
+        self.b.switch_to_block(slow);
+        self.store_pc_cycles_static(pc, i);
+        if log.is_some() {
+            let r = self.k(crate::jit::BAIL);
+            self.b.ins().jump(exit, &[r.into()]);
+        } else {
+            let (f, opv, ctx) = (self.b.ins().iconst(self.ptr, step as i64), self.k(op), self.ctx);
+            let call = self.b.ins().call_indirect(sig, f, &[ctx, opv]);
+            let r = self.b.inst_results(call)[0];
+            let go = self.b.create_block();
+            self.b.ins().brif(r, exit, &[r.into()], go, &[]);
+            self.b.seal_block(go);
+            self.b.switch_to_block(go);
+            // A load or store changes only rD and rA (with update); the rest is as flushed.
+            if !store {
+                let v = self.b.ins().load(I32, MemFlagsData::trusted(), self.cpu, reg_offset(d));
+                self.b.def_var(self.vars[d], v);
+            }
+            if update {
+                let v = self.b.ins().load(I32, MemFlagsData::trusted(), self.cpu, reg_offset(a));
+                self.b.def_var(self.vars[a], v);
+            }
+            self.b.ins().jump(merge, &[]);
+        }
+        self.b.seal_block(merge);
+        self.b.switch_to_block(merge);
+        if !store {
+            self.st[d] = St::Dirty;
+        }
+        if update {
+            self.st[a] = St::Dirty;
+        }
     }
 
     // ---- CR and XER --------------------------------------------------------------------------
