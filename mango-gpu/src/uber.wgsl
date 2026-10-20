@@ -118,7 +118,9 @@ struct In {
 };
 
 struct Varyings {
-    @builtin(position) clip: vec4<f32>,
+    // Invariant: the depth-equal color pass (after an early-z depth pass) must rasterize exactly
+    // the depth pass's fragments, which a tiler may not promise otherwise (wgpu warns).
+    @builtin(position) @invariant clip: vec4<f32>,
     @location(0) @interpolate(flat) tri: u32,
 };
 
