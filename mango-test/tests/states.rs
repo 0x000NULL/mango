@@ -129,6 +129,46 @@ fn melee_resumes_with_presses() {
     resumed_runs_match_the_continuous_one(&dir.join(melee), &presses, &[1900, 2255, 2600], 2800);
 }
 
+/// The nightly soak (MANGO_SOAK=1, the Linux box): resumed runs at many more checkpoints than the
+/// gate's, one test per title so each runs in its own title slot.
+fn soak(disc: &str, presses: &[&str], every: u64, to: u64) {
+    if std::env::var("MANGO_SOAK").as_deref() != Ok("1") {
+        eprintln!("MANGO_SOAK is not 1: skipping the soak");
+        return;
+    }
+    let Some(dir) = roms_dir() else {
+        eprintln!("MANGO_ROMS is unset: skipping the soak");
+        return;
+    };
+    let stops: Vec<u64> = (1..).map(|i| i * every).take_while(|&f| f < to).collect();
+    resumed_runs_match_the_continuous_one(&dir.join(disc), presses, &stops, to);
+}
+
+/// Melee's whole M4 run to its match, resumed every 250 fields.
+#[test]
+fn soak_melee_to_its_match() {
+    let presses = [
+        "400:A", "700:A", "1300:START", "1950:START", "2250:START:12", "2500:START:12", "2750:A:12", "3050:A:12",
+        "3310:SUP+SRIGHT:30", "3340:SUP:9", "3340:SRIGHT:5", "3370:A:8", "3420:START:8", "3760:SRIGHT:60",
+    ];
+    soak("Super Smash Bros. Melee (v1.00)/Super Smash Bros. Melee (v1.00).iso", &presses, 250, 3900);
+}
+
+#[test]
+fn soak_wind_waker_title() {
+    soak("Legend of Zelda, The - The Wind Waker/Legend of Zelda, The - The Wind Waker.iso", &[], 100, 1200);
+}
+
+#[test]
+fn soak_pikmin_attract() {
+    soak("Pikmin/Pikmin.iso", &[], 200, 2400);
+}
+
+#[test]
+fn soak_luigis_mansion_opening() {
+    soak("Luigi's Mansion/Luigi's Mansion.iso", &[], 200, 2400);
+}
+
 #[test]
 fn the_titles_round_trip() {
     let Some(dir) = roms_dir() else {
