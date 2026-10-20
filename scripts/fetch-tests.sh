@@ -1,7 +1,9 @@
 #!/bin/sh
 # Fetches and builds the pinned test suites (scripts/tests-pin.txt) into TESTS_DIR, which becomes
 # MANGO_TESTS_DIR. Today: Berkeley TestFloat 3e (BSD-3-Clause) on SoftFloat 3e, built with the host
-# C compiler; testfloat_gen writes the FPU vectors mango-test/tests/testfloat.rs checks.
+# C compiler; testfloat_gen writes the FPU vectors mango-test/tests/testfloat.rs checks. And
+# Khronos's glslang, prebuilt for Linux and Windows (both, so a Windows box can use what the
+# container fetched), which mango-gpu's shaders_write_valid_glsl_es runs over the shaders' GLSL ES.
 #
 # Linux (CI runs it natively: needs curl, unzip, make, gcc). On Windows run
 # scripts/fetch-tests-docker.sh, which runs this in a container.
@@ -14,13 +16,6 @@ DIR="${1:-${MANGO_TESTS_DIR:-$ROOT/tools/tests}}"
 mkdir -p "$DIR"
 DIR="$(cd "$DIR" && pwd)"
 PIN="$ROOT/scripts/tests-pin.txt"
-STAMP="$DIR/testfloat/STAMP"
-WANT="$(cat "$PIN" "$0" | sha256sum | cut -d' ' -f1)"
-if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$WANT" ]; then
-    echo "testfloat: vectors current ($DIR/testfloat)"
-    exit 0
-fi
-
 SRC="$DIR/src"
 mkdir -p "$SRC"
 fetch() {
@@ -40,6 +35,31 @@ fetch() {
     fi
     echo "$file"
 }
+
+# glslang: each zip's bin/glslang(.exe) into glslang/<os>/bin, current when its STAMP matches.
+GL_STAMP="$DIR/glslang/STAMP"
+GL_WANT="$(grep '^glslang-' "$PIN" | sha256sum | cut -d' ' -f1)"
+if [ -f "$GL_STAMP" ] && [ "$(cat "$GL_STAMP")" = "$GL_WANT" ]; then
+    echo "glslang: current ($DIR/glslang)"
+else
+    rm -rf "$DIR/glslang"
+    for os in linux windows; do
+        zip="$(fetch "glslang-$os")"
+        mkdir -p "$DIR/glslang/$os"
+        (cd "$DIR/glslang/$os" && unzip -q "$zip" 'bin/glslang' 'bin/glslang.exe' 2>/dev/null || true)
+    done
+    chmod +x "$DIR/glslang/linux/bin/glslang"
+    test -f "$DIR/glslang/windows/bin/glslang.exe"
+    echo "$GL_WANT" > "$GL_STAMP"
+    echo "glslang: $("$DIR/glslang/linux/bin/glslang" --version 2>/dev/null | head -1 || echo fetched)"
+fi
+
+STAMP="$DIR/testfloat/STAMP"
+WANT="$(grep -v '^glslang-' "$PIN" | cat - "$0" | sha256sum | cut -d' ' -f1)"
+if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$WANT" ]; then
+    echo "testfloat: vectors current ($DIR/testfloat)"
+    exit 0
+fi
 SF_ZIP="$(fetch softfloat)"
 TF_ZIP="$(fetch testfloat)"
 

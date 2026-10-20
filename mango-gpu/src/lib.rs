@@ -3320,12 +3320,24 @@ mod tests {
     /// write it for a phone's driver: it must be written, and must keep GLSL ES's rules that
     /// naga does not check for us. `invariant` only on outputs: naga writes `invariant
     /// gl_FragCoord` for a fragment input from an @invariant position, which every conformant
-    /// GLES driver refuses (ef107ab; gfx-rs/wgpu#4481). With MANGO_GLSLANG naming a
-    /// glslangValidator, each is also compiled by Khronos's reference compiler.
+    /// GLES driver refuses (ef107ab; gfx-rs/wgpu#4481). Each is also compiled by Khronos's
+    /// reference compiler, glslang (MANGO_GLSLANG, else MANGO_TESTS_DIR's from
+    /// scripts/fetch-tests.sh); required under MANGO_TESTS_REQUIRED=1, as every pinned suite.
     #[test]
     fn shaders_write_valid_glsl_es() {
         use naga::back::glsl;
-        let glslang = std::env::var_os("MANGO_GLSLANG").map(std::path::PathBuf::from);
+        let glslang = std::env::var_os("MANGO_GLSLANG").map(std::path::PathBuf::from).or_else(|| {
+            let os = if cfg!(windows) { "windows/bin/glslang.exe" } else { "linux/bin/glslang" };
+            let p = std::path::PathBuf::from(std::env::var_os("MANGO_TESTS_DIR")?).join("glslang").join(os);
+            p.exists().then_some(p)
+        });
+        if glslang.is_none() {
+            assert!(
+                std::env::var("MANGO_TESTS_REQUIRED").as_deref() != Ok("1"),
+                "glslang is missing: run scripts/fetch-tests.sh (MANGO_TESTS_DIR/glslang) or set MANGO_GLSLANG"
+            );
+            eprintln!("glslang not found (MANGO_GLSLANG, MANGO_TESTS_DIR): naga's checks only");
+        }
         let dir = std::env::temp_dir().join(format!("mango-glsl-{}", std::process::id()));
         if glslang.is_some() {
             std::fs::create_dir_all(&dir).unwrap();

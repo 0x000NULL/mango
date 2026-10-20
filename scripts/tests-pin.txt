@@ -2,3 +2,6 @@
 # name  url  sha256
 softfloat  http://www.jhauser.us/arithmetic/SoftFloat-3e.zip  21130ce885d35c1fe73fc1e1bf2244178167e05c6747cad5f450cc991714c746
 testfloat  http://www.jhauser.us/arithmetic/TestFloat-3e.zip  6d4bdf0096b48a653aa59fc203a9e5fe18b5a58d7a1b715107c7146776a0aad6
+# Khronos's reference GLSL compiler, prebuilt (run only, never linked or shipped; 2026-10-20).
+glslang-linux  https://github.com/KhronosGroup/glslang/releases/download/16.6.0/glslang-16.6.0-linux-x86_64-release.zip  a3fc4f083b1793eb53e55fa3577ac9649ffbe0340715e30d116290fb5382393f
+glslang-windows  https://github.com/KhronosGroup/glslang/releases/download/16.6.0/glslang-16.6.0-windows-x86_64-release.zip  82bf434e69b9bb4829de7e2b4bc2c5e7a7861e53d66cf75e5cc70f5f694a8d9b
