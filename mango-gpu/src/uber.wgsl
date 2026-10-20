@@ -124,6 +124,13 @@ struct Varyings {
     @location(0) @interpolate(flat) tri: u32,
 };
 
+// The fragment stage's view of Varyings, without @invariant: GLSL allows `invariant` only on
+// outputs, and naga would write it on gl_FragCoord too (glslang refuses that).
+struct FragIn {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(flat) tri: u32,
+};
+
 @vertex
 fn vs(v: In) -> Varyings {
     var o: Varyings;
@@ -599,7 +606,7 @@ fn uv(base: u32, c: u32, fx: f32, fy: f32) -> vec2<f32> {
 }
 
 @fragment
-fn fs(v: Varyings) -> Out {
+fn fs(v: FragIn) -> Out {
     let base = v.tri * PLANES;
     // The pixel centre in EFB pixels (at 1x, px + 0.5 exactly).
     let sc = d.screen.z;
