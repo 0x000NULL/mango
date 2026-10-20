@@ -24,7 +24,7 @@ use mango_sw::geom;
 use mango_sw::tex::TexMap;
 use mango_sw::{EFB_HEIGHT, EFB_WIDTH, Fog, Shadow};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Whether the GPU renderer can be used here: a hardware adapter opens.
@@ -422,31 +422,39 @@ struct PendingCopy {
 /// A buffer's map for reading, as its callback reports it: waiting, mapped or failed. A map is
 /// done only when its callback says so (a backend may map well after the queue's work: PowerVR's
 /// Vulkan did), so readers check this, never a poll's return.
+/// `hold` makes a completed map read as waiting for that many more checks (`map_delay`).
 #[derive(Clone)]
-struct MapFlag(Arc<AtomicU8>);
+struct MapFlag {
+    state: Arc<AtomicU8>,
+    hold: Arc<AtomicU32>,
+}
 
 impl MapFlag {
     const WAITING: u8 = 0;
     const MAPPED: u8 = 1;
     const FAILED: u8 = 2;
 
-    /// Start mapping `buf`.
-    fn map(buf: &wgpu::Buffer) -> MapFlag {
-        let f = MapFlag(Arc::new(AtomicU8::new(Self::WAITING)));
-        let g = f.clone();
-        buf.slice(..).map_async(wgpu::MapMode::Read, move |r| g.0.store(if r.is_ok() { Self::MAPPED } else { Self::FAILED }, Ordering::Release));
+    /// Start mapping `buf`; once done it still reads as waiting for `hold` checks.
+    fn map(buf: &wgpu::Buffer, hold: u32) -> MapFlag {
+        let f = MapFlag { state: Arc::new(AtomicU8::new(Self::WAITING)), hold: Arc::new(AtomicU32::new(hold)) };
+        let g = f.state.clone();
+        buf.slice(..).map_async(wgpu::MapMode::Read, move |r| g.store(if r.is_ok() { Self::MAPPED } else { Self::FAILED }, Ordering::Release));
         f
     }
 
     /// A map that will never complete (the device-lost tests' held copies, `fail_maps`).
     fn failed() -> MapFlag {
-        MapFlag(Arc::new(AtomicU8::new(Self::FAILED)))
+        MapFlag { state: Arc::new(AtomicU8::new(Self::FAILED)), hold: Arc::default() }
     }
 
-    /// None while waiting, else whether it mapped.
+    /// None while waiting (or held), else whether it mapped.
     fn mapped(&self) -> Option<bool> {
-        match self.0.load(Ordering::Acquire) {
+        match self.state.load(Ordering::Acquire) {
             Self::WAITING => None,
+            _ if self.hold.load(Ordering::Relaxed) > 0 => {
+                self.hold.fetch_sub(1, Ordering::Relaxed);
+                None
+            }
             v => Some(v == Self::MAPPED),
         }
     }
@@ -625,6 +633,11 @@ pub struct GpuRenderer {
     /// Tests of a failed readback: every synchronous map fails, as a map that errs or never
     /// completes does.
     pub fail_maps: bool,
+    /// Tests of determinism: with a seed, every map (copies, frames, synchronous reads) still
+    /// reads as waiting for a seeded random 0-8 checks after its callback, as on a GPU that maps
+    /// late (PowerVR). Nothing the machine computes may change.
+    pub map_delay: Option<u64>,
+    delay_rng: AtomicU64,
 }
 
 /// Whether a texture of the copy's size in its texture format reads the copy's tiles as the copy
@@ -1079,6 +1092,8 @@ impl GpuRenderer {
             dropped: Arc::default(),
             hold_copy_bytes: false,
             fail_maps: false,
+            map_delay: None,
+            delay_rng: AtomicU64::new(0),
         };
         // Id 0: what an unused map binds (never sampled).
         let white = r.upload(1, 1, &[vec![255; 4]]);
@@ -1817,7 +1832,7 @@ impl GpuRenderer {
             }
         }));
         if let Some(back) = back {
-            let done = if self.hold_copy_bytes { MapFlag::failed() } else { MapFlag::map(&back) };
+            let done = if self.hold_copy_bytes { MapFlag::failed() } else { self.map_flag(&back) };
             self.pending.push_back(PendingCopy { copy: Target::Xfb { dest, stride, pairs, height: out_h }, id: 0, back, done });
             self.times.lock().unwrap().copies_recorded += 1;
         }
@@ -1922,7 +1937,7 @@ impl GpuRenderer {
             }
             enc.copy_buffer_to_buffer(&staged, 0, &back, 0, n * 4);
         }));
-        let done = if self.hold_copy_bytes { MapFlag::failed() } else { MapFlag::map(&back) };
+        let done = if self.hold_copy_bytes { MapFlag::failed() } else { self.map_flag(&back) };
         Some((back, done, out_view))
     }
 
@@ -2075,6 +2090,25 @@ impl GpuRenderer {
         }
     }
 
+    /// Start mapping `buf` (held per `map_delay`).
+    fn map_flag(&self, buf: &wgpu::Buffer) -> MapFlag {
+        let hold = match self.map_delay {
+            None => 0,
+            Some(seed) => {
+                let mut x = self.delay_rng.load(Ordering::Relaxed);
+                if x == 0 {
+                    x = seed | 1;
+                }
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.delay_rng.store(x, Ordering::Relaxed);
+                (x % 9) as u32
+            }
+        };
+        MapFlag::map(buf, hold)
+    }
+
     /// Wait until each of `flags` has reported (mapped or failed): a blocking poll, then polls
     /// a millisecond apart for up to two seconds, since a callback may come after the queue's
     /// work is done. True when all mapped; a failure, a lost device or a callback that never
@@ -2095,7 +2129,7 @@ impl GpuRenderer {
 
     /// Map `bufs` for reading and wait for them (`wait_maps`); true when all mapped.
     fn map_all(&self, bufs: &[&wgpu::Buffer]) -> bool {
-        let flags: Vec<MapFlag> = bufs.iter().map(|b| if self.fail_maps { MapFlag::failed() } else { MapFlag::map(b) }).collect();
+        let flags: Vec<MapFlag> = bufs.iter().map(|b| if self.fail_maps { MapFlag::failed() } else { self.map_flag(b) }).collect();
         self.wait_maps(&flags.iter().collect::<Vec<_>>())
     }
 
@@ -2219,7 +2253,7 @@ impl GpuRenderer {
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         self.gpu.queue.submit([enc.finish()]);
-        let done = MapFlag::map(&buf);
+        let done = self.map_flag(&buf);
         *back = Readback::Flight(buf, row, w, h, done);
     }
 
@@ -2841,8 +2875,25 @@ impl GpuRenderer {
             }
             self.jobs.push(FrameJob { width: layout.width, height: layout.height, lines });
         }
-        let poll = if self.sync_frames { wgpu::PollType::wait_indefinitely() } else { wgpu::PollType::Poll };
-        let _ = self.gpu.device.poll(poll);
+        if self.sync_frames {
+            // Synced: wait for every readback's callback (one blocking poll is not enough where
+            // maps come late), so the picture is this field's.
+            let flags: Vec<MapFlag> = self
+                .jobs
+                .iter()
+                .flat_map(|j| j.lines.iter())
+                .filter_map(|l| match l {
+                    LineSource::Pool(back, ..) => match &*back.lock().unwrap() {
+                        Readback::Flight(.., done) => Some(done.clone()),
+                        _ => None,
+                    },
+                    LineSource::Ram(_) => None,
+                })
+                .collect();
+            self.wait_maps(&flags.iter().collect::<Vec<_>>());
+        } else {
+            let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+        }
         // The newest job whose entries are all back is the picture; older ones are dropped.
         let ready = self.jobs.iter().rposition(|j| {
             j.lines.iter().all(|l| match l {

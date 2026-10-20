@@ -173,6 +173,65 @@ fn title_texture_copies_write_mango_sws_bytes() {
     }
 }
 
+/// Nothing depends on when a GPU completes a map: with every map (copies, frames, synchronous
+/// reads) held for a seeded random number of checks after its callback, as on a GPU that maps late
+/// (PowerVR), each of the last fields' frames and the final state (RAM and the renderer's part)
+/// are those of the undelayed run. Our programs at 1x and 4x; Wind Waker's title and Melee's
+/// match at 4x when MANGO_ROMS is set.
+#[test]
+fn frames_do_not_depend_on_when_maps_complete() {
+    if !gpu() {
+        return;
+    }
+    let run = |path: &Path, to: u64, last: u64, scale: u32, presses: &[Press], delay: Option<u64>| -> (Vec<u64>, u64) {
+        let mut gc = mango_test::boot(path).unwrap();
+        let mut r = mango_gpu::GpuRenderer::with_scale(scale).unwrap();
+        r.sync_frames = true;
+        r.sync_pipelines = true;
+        r.map_delay = delay;
+        gc.bus.gx.renderer = Box::new(r);
+        let mut frames = Vec::new();
+        while gc.fields < to {
+            run_field(&mut gc, presses).unwrap();
+            let f = gpu_frame(&mut gc);
+            if gc.fields > to - last {
+                frames.push(frame_hash(&f));
+            }
+        }
+        (frames, xxhash_rust::xxh3::xxh3_64(&gc.save_state().unwrap()))
+    };
+    let bin = repo_root().join("tests/roms/bin");
+    let mut cases: Vec<(std::path::PathBuf, u64, u64, u32, Vec<Press>)> = Vec::new();
+    for name in ["gxtest2.iso", "gxtest3.iso", "gxtest4.iso", "gxtest6.iso"] {
+        for scale in [1, 4] {
+            cases.push((bin.join(name), 30, 30, scale, vec![]));
+        }
+    }
+    if let Some(dir) = roms_dir() {
+        let melee: Vec<Press> = [
+            "400:A", "700:A", "1300:START", "1950:START", "2250:START:12", "2500:START:12", "2750:A:12", "3050:A:12",
+            "3310:SUP+SRIGHT:30", "3340:SUP:9", "3340:SRIGHT:5", "3370:A:8", "3420:START:8", "3760:SRIGHT:60",
+        ]
+        .iter()
+        .map(|p| p.parse().unwrap())
+        .collect();
+        cases.push((dir.join("Legend of Zelda, The - The Wind Waker/Legend of Zelda, The - The Wind Waker.iso"), 1200, 50, 4, vec![]));
+        cases.push((dir.join("Super Smash Bros. Melee (v1.00)/Super Smash Bros. Melee (v1.00).iso"), 3900, 50, 4, melee));
+    } else {
+        eprintln!("MANGO_ROMS is unset: our programs only");
+    }
+    for (path, to, last, scale, presses) in &cases {
+        let plain = run(path, *to, *last, *scale, presses, None);
+        for seed in [7, 0x2545_F491] {
+            let held = run(path, *to, *last, *scale, presses, Some(seed));
+            let name = path.file_name().unwrap().to_string_lossy();
+            assert_eq!(held.0, plain.0, "{name} at {scale}x, seed {seed}: frames differ when maps complete late");
+            assert_eq!(held.1, plain.1, "{name} at {scale}x, seed {seed}: the state differs when maps complete late");
+        }
+        println!("{} at {scale}x: {} frames and the state equal under delayed maps", path.display(), plain.0.len());
+    }
+}
+
 /// What the tee cannot see: pending copies and their forced landing. gxtest4 reads a copy
 /// straight back on the CPU, overwrites another before drawing with it, and makes two that
 /// overlap. With mango-gpu alone its text (the CPU's checksums) and the buffers' RAM must be
