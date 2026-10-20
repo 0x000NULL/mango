@@ -208,6 +208,57 @@ fn each_backend_asked_for_is_honoured() {
     assert!(opened > 0, "no backend opened at all");
 }
 
+/// A plane buffer held under a limit (flushed early, a draw bigger than a whole buffer cut)
+/// changes nothing: every frame and the RAM are those of the run without the limit. Our programs
+/// with room for one triangle (every draw cut, so it must split) and 64 KiB, and Wind Waker's title (MANGO_ROMS) at the least limit a
+/// device may have (32 MiB; its peak need is under it, so it may split nothing) and at half of
+/// it, which must split.
+#[test]
+fn plane_buffer_limits_change_nothing() {
+    if !gpu() {
+        return;
+    }
+    let run = |path: &Path, fields: u64, cap: Option<u64>| -> (Vec<u64>, u64, u64) {
+        let mut r = mango_gpu::GpuRenderer::with_scale(1).unwrap();
+        r.sync_frames = true;
+        r.sync_pipelines = true;
+        if let Some(bytes) = cap {
+            r.cap_planes(bytes);
+        }
+        let times = r.times.clone();
+        let mut gc = mango_test::boot(path).unwrap();
+        gc.bus.gx.renderer = Box::new(r);
+        let mut frames = Vec::new();
+        while gc.fields < fields {
+            run_field(&mut gc, &[]).unwrap();
+            frames.push(frame_hash(&gpu_frame(&mut gc)));
+        }
+        let ram = xxhash_rust::xxh3::xxh3_64(&gc.bus.ram);
+        let splits = times.lock().unwrap().plane_splits;
+        (frames, ram, splits)
+    };
+    let check = |path: &Path, fields: u64, caps: &[(u64, bool)]| {
+        let name = path.file_name().unwrap().to_string_lossy();
+        let (frames, ram, splits) = run(path, fields, None);
+        assert_eq!(splits, 0, "{name}: split without a limit");
+        for &(bytes, must_split) in caps {
+            let (f, r, s) = run(path, fields, Some(bytes));
+            assert!(s > 0 || !must_split, "{name}: nothing split at {bytes} bytes");
+            assert!(f == frames, "{name}: a frame changed with planes held to {bytes} bytes");
+            assert_eq!(r, ram, "{name}: RAM changed with planes held to {bytes} bytes");
+            println!("{name}: {fields} fields equal with planes held to {bytes} bytes ({s} early flushes)");
+        }
+    };
+    let bin = repo_root().join("tests/roms/bin");
+    for name in ["gxtest.iso", "gxtest2.iso", "gxtest3.iso", "gxtest4.iso", "gxtest5.iso", "gxtest6.iso"] {
+        check(&bin.join(name), 30, &[(1, true), (64 << 10, false)]);
+    }
+    if let Some(dir) = roms_dir() {
+        let ww = "Legend of Zelda, The - The Wind Waker/Legend of Zelda, The - The Wind Waker.iso";
+        check(&dir.join(ww), 1200, &[(32 << 20, false), (16 << 20, true)]);
+    }
+}
+
 /// MANGO_GPU_TIMESTAMPS is diagnostics only: on each backend that opens here, the frames are the
 /// same with it as without, Times::render_gpu is zero without it, and with it the render passes
 /// are timed where the adapter has timestamp queries; where it has none, nothing is timed and

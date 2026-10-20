@@ -105,7 +105,7 @@ pub struct Gpu {
 /// pass it: then the flush should split by the device's limit (owed, M9).
 const EFB: (u32, u32) = (640, 528);
 const GAME_TEXTURE: u32 = 1024;
-const STORAGE_BINDING: u64 = 32 << 20;
+pub(crate) const STORAGE_BINDING: u64 = 32 << 20;
 
 /// The largest render scale (1-4) whose EFB, and the textures copied from it, fit in textures
 /// `max_2d` texels across.

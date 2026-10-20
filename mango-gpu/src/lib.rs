@@ -587,6 +587,9 @@ pub struct GpuRenderer {
     /// Vertex words (f32 x and y, u32 triangle) and the triangles' planes.
     verts: Vec<u32>,
     planes: Vec<f32>,
+    /// The most triangles one flush's plane buffer may hold: the device's storage binding
+    /// limit (32 MiB at least), or less for tests (`cap_planes`).
+    plane_cap: usize,
     /// A draw's triangles, the buffer kept between draws.
     tris: Vec<[geom::ScreenVertex; 3]>,
     /// Where the last block pushed to `uniforms` starts.
@@ -693,6 +696,37 @@ fn align(n: u64, to: u64) -> u64 {
     n.div_ceil(to) * to
 }
 
+/// Bytes of planes one triangle takes.
+const TRI_PLANE_BYTES: u64 = 16 * PLANES as u64;
+
+/// The largest plane buffer a device can bind: its storage binding limit, within its buffer limit.
+fn plane_limit(l: &wgpu::Limits) -> u64 {
+    l.max_storage_buffer_binding_size.min(l.max_buffer_size)
+}
+
+/// The triangles whose planes fit in `bytes` (at least one).
+fn plane_cap(bytes: u64) -> usize {
+    (bytes / TRI_PLANE_BYTES).max(1) as usize
+}
+
+/// A buffer for `need` bytes: grown in powers of two (64 KiB at least) so it is rarely made
+/// again, but never past `most` (a binding limit), which `need` never passes.
+fn buffer_size(need: u64, most: u64) -> u64 {
+    debug_assert!(need <= most);
+    align(need.max(1 << 16), 1 << 16).next_power_of_two().min(most)
+}
+
+/// How a draw of `n` triangles goes into plane buffers of `cap` triangles when `used` are taken
+/// in the open one: whether to flush first (it does not fit in what is left, and something is
+/// there), then the pieces it is drawn in, a flush between each two. A draw is cut only when it
+/// alone is more than a whole buffer: otherwise it stays one draw (its early-z depth pass then
+/// its color pass, as without the limit).
+fn plane_pieces(used: usize, n: usize, cap: usize) -> (bool, Vec<std::ops::Range<usize>>) {
+    let flush = used > 0 && used + n > cap;
+    let pieces = (0..n).step_by(cap).map(|at| at..(at + cap).min(n)).collect();
+    (flush, pieces)
+}
+
 fn words(v: &[u32]) -> Vec<u8> {
     v.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
@@ -748,6 +782,7 @@ impl GpuRenderer {
         }
         let t_open = std::time::Instant::now();
         let gpu = device::open_with(DRAW_BYTES, backends)?;
+        let plane_cap = plane_cap(plane_limit(&gpu.device.limits()));
         // A scale whose EFB the adapter's textures cannot hold: the largest that fits.
         let wanted = scale;
         let scale = scale.min(gpu.max_scale);
@@ -1079,6 +1114,7 @@ impl GpuRenderer {
             copy_check: Arc::default(),
             verts: Vec::new(),
             planes: Vec::new(),
+            plane_cap,
             tris: Vec::new(),
             last_uniform: 0,
             restore: None,
@@ -1143,6 +1179,13 @@ impl GpuRenderer {
     /// The largest render scale this adapter's textures fit (1-4): the scales to offer.
     pub fn max_scale(&self) -> u32 {
         self.gpu.max_scale
+    }
+
+    /// Holds each flush's plane buffer to at most `bytes`, but room for one triangle at least
+    /// (tests: the split path at any size; the device's own limit stays the most).
+    pub fn cap_planes(&mut self, bytes: u64) {
+        self.flush(None);
+        self.plane_cap = plane_cap(bytes.min(plane_limit(&self.gpu.device.limits())));
     }
 
     /// Whether the EFB render passes are timed on the GPU (MANGO_GPU_TIMESTAMPS=1 and an adapter
@@ -1615,11 +1658,12 @@ impl GpuRenderer {
     fn flush_untimed(&mut self, then: Option<&dyn Fn(&GpuRenderer, &mut wgpu::CommandEncoder)>) {
         let dev = self.gpu.device.clone();
         let queue = self.gpu.queue.clone();
-        let grow = |buf: &mut Option<wgpu::Buffer>, need: u64, usage: wgpu::BufferUsages, label: &str| {
+        let plane_bytes = self.plane_cap as u64 * TRI_PLANE_BYTES;
+        let grow = |buf: &mut Option<wgpu::Buffer>, need: u64, most: u64, usage: wgpu::BufferUsages, label: &str| {
             if buf.as_ref().is_none_or(|b| b.size() < need) {
                 *buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(label),
-                    size: align(need.max(1 << 16), 1 << 16).next_power_of_two(),
+                    size: buffer_size(need, most),
                     usage: usage | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }));
@@ -1630,9 +1674,10 @@ impl GpuRenderer {
             let pbytes: Vec<u8> = self.planes.iter().flat_map(|f| f.to_le_bytes()).collect();
             // Room for one more block past the last offset, as the binding size demands.
             self.uniforms.resize(self.uniforms.len() + DRAW_BYTES as usize, 0);
-            grow(&mut self.vbuf, vbytes.len() as u64, wgpu::BufferUsages::VERTEX, "vertices");
-            grow(&mut self.ubuf, self.uniforms.len() as u64, wgpu::BufferUsages::UNIFORM, "uniforms");
-            grow(&mut self.pbuf, pbytes.len().max(16) as u64, wgpu::BufferUsages::STORAGE, "planes");
+            grow(&mut self.vbuf, vbytes.len() as u64, u64::MAX, wgpu::BufferUsages::VERTEX, "vertices");
+            grow(&mut self.ubuf, self.uniforms.len() as u64, u64::MAX, wgpu::BufferUsages::UNIFORM, "uniforms");
+            // Bound whole, so never past the binding limit (`plane_pieces` keeps the planes within).
+            grow(&mut self.pbuf, pbytes.len().max(16) as u64, plane_bytes.max(16), wgpu::BufferUsages::STORAGE, "planes");
             {
                 let mut t = self.times.lock().unwrap();
                 t.planes_peak = t.planes_peak.max(self.pbuf.as_ref().unwrap().size());
@@ -2707,7 +2752,23 @@ impl GpuRenderer {
         self.tris = tris;
     }
 
+    /// A draw's triangles, within the plane buffer's limit (`plane_pieces`).
     fn gpu_draw_triangles(&mut self, state: &GxState, ram: &mut [u8], tris: &[[geom::ScreenVertex; 3]]) {
+        let (flush, pieces) = plane_pieces(self.planes.len() / (4 * PLANES), tris.len(), self.plane_cap);
+        if flush {
+            self.times.lock().unwrap().plane_splits += 1;
+            self.flush(None);
+        }
+        for (i, r) in pieces.into_iter().enumerate() {
+            if i > 0 {
+                self.times.lock().unwrap().plane_splits += 1;
+                self.flush(None);
+            }
+            self.gpu_draw_piece(state, ram, &tris[r]);
+        }
+    }
+
+    fn gpu_draw_piece(&mut self, state: &GxState, ram: &mut [u8], tris: &[[geom::ScreenVertex; 3]]) {
         let (s0, s1) = (state.bp[0x20], state.bp[0x21]);
         let sc =
             [((s0 >> 12) & 0x7FF) as i32 - 342, (s0 & 0x7FF) as i32 - 342, ((s1 >> 12) & 0x7FF) as i32 - 342, (s1 & 0x7FF) as i32 - 342];
@@ -3006,6 +3067,8 @@ pub struct Times {
     /// Within flush: the queue's submit, and the counts of what it encoded.
     pub submit: std::time::Duration,
     pub passes: u64,
+    /// Flushes made early so a plane buffer stays within its limit (`plane_pieces`).
+    pub plane_splits: u64,
     /// The GPU's own time in the EFB render passes, from timestamp queries: only with
     /// MANGO_GPU_TIMESTAMPS=1 on an adapter that has them (`GpuRenderer::timestamps`), else zero.
     pub render_gpu: std::time::Duration,
@@ -3160,6 +3223,64 @@ impl Renderer for GpuRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The plane buffer's split, as `gpu_draw_triangles` and `flush` use it, over a stream of
+    /// draws like a title's (mostly small, some large, a few larger than a whole buffer), at the
+    /// least limit a device may have (STORAGE_BINDING) and at half of it, and at a tiny one: every
+    /// flush's planes fit the limit and its buffer, every draw's triangles go in once and in
+    /// order, and a draw is cut only when it alone is more than a buffer.
+    #[test]
+    fn plane_buffers_split_within_the_limit() {
+        assert_eq!(plane_pieces(0, 10, 4), (false, vec![0..4, 4..8, 8..10]));
+        assert_eq!(plane_pieces(3, 1, 4), (false, vec![0..1]));
+        assert_eq!(plane_pieces(3, 2, 4), (true, vec![0..2]));
+        assert_eq!(plane_pieces(0, 0, 4), (false, vec![]));
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for bytes in [device::STORAGE_BINDING, device::STORAGE_BINDING / 2, 64 << 10] {
+            let cap = plane_cap(bytes);
+            let most = cap as u64 * TRI_PLANE_BYTES;
+            assert!(most <= bytes && most + TRI_PLANE_BYTES > bytes);
+            let draws: Vec<usize> = (0..4000)
+                .map(|i| match i % 500 {
+                    0 => cap + 1 + rnd(2 * cap as u64) as usize,
+                    1..=20 => rnd(cap as u64 / 2 + 1) as usize,
+                    _ => rnd(300) as usize,
+                })
+                .collect();
+            // Each flush's triangles, as (draw, first triangle) in the order recorded.
+            let (mut flushes, mut open): (Vec<Vec<(usize, usize)>>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
+            for (d, &n) in draws.iter().enumerate() {
+                let (flush, pieces) = plane_pieces(open.len(), n, cap);
+                if flush {
+                    flushes.push(std::mem::take(&mut open));
+                }
+                assert!(pieces.len() <= 1 || n > cap, "draw {d} of {n} cut under a cap of {cap}");
+                for (i, r) in pieces.into_iter().enumerate() {
+                    if i > 0 {
+                        flushes.push(std::mem::take(&mut open));
+                    }
+                    open.extend(r.map(|t| (d, t)));
+                }
+            }
+            flushes.push(open);
+            let mut all = Vec::new();
+            for f in &flushes {
+                assert!(f.len() <= cap, "a flush of {} triangles past a cap of {cap}", f.len());
+                let need = (f.len() as u64 * TRI_PLANE_BYTES).max(16);
+                let size = buffer_size(need, most.max(16));
+                assert!(need <= size && size <= bytes, "{need} bytes in a buffer of {size}, limit {bytes}");
+                all.extend_from_slice(f);
+            }
+            let want: Vec<(usize, usize)> = draws.iter().enumerate().flat_map(|(d, &n)| (0..n).map(move |t| (d, t))).collect();
+            assert!(all == want, "triangles lost, doubled or reordered at {bytes} bytes");
+        }
+    }
 
     /// A poll that returns at once (PowerVR's Timeout) is polled again until the callback comes,
     /// and the bound is wall time: a callback on the 50th poll is waited for, one that never
