@@ -276,7 +276,8 @@ struct BuildQueue {
 /// to wait for that no worker has taken yet is built by the waiter itself, so the one a draw
 /// needs never queues behind the others. With no workers (the GL backend, whose one context
 /// cannot be used from two threads at once: wgpu-hal times out "Could not lock adapter context"),
-/// each pipeline is built where it is first asked for.
+/// the queue only holds what was asked for, and each pipeline is built when a draw first needs
+/// it (`pipeline_ready`), never all at once at start-up.
 struct Builder {
     queue: Arc<(Mutex<BuildQueue>, std::sync::Condvar)>,
     source: PipeSource,
@@ -310,9 +311,6 @@ impl Builder {
     }
 
     fn push(&self, key: PipeKey, slot: Arc<PipeSlot>) {
-        if self.workers == 0 {
-            return self.source.build(key, &slot);
-        }
         self.queue.0.lock().unwrap().jobs.push_back((key, slot));
         self.queue.1.notify_one();
     }
@@ -1603,12 +1601,13 @@ impl GpuRenderer {
         self.building.insert(key, slot);
     }
 
-    /// Whether `key`'s pipeline is built (starting it if not). With `sync_pipelines`, it waits.
+    /// Whether `key`'s pipeline is built (starting it if not). With `sync_pipelines`, or with no
+    /// workers to build it meanwhile (GL: a stand-in would be built on this thread too), it waits.
     fn pipeline_ready(&mut self, key: PipeKey) -> bool {
         if self.pipelines.contains_key(&key) {
             return true;
         }
-        if self.sync_pipelines {
+        if self.sync_pipelines || self.builder.workers == 0 {
             self.wait_pipeline(key);
             return true;
         }
