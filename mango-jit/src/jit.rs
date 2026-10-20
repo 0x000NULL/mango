@@ -456,6 +456,13 @@ impl Compiled for Jit {
                 let idle = ops.last().is_some_and(|&op| ends_block(op)) && cpu.idle_shaped(bus, cpu.pc, tail);
                 if ops.is_empty() || idle {
                     self.blocks.insert(key, Entry::Never);
+                    // The whole loop stays the fast loop's: a block from inside it would run the
+                    // rest of each iteration, and the skip only sees iterations it steps itself.
+                    if idle {
+                        for k in 1..ops.len() as u32 {
+                            self.blocks.insert((cpu.pc.wrapping_add(4 * k), pa + 4 * k), Entry::Never);
+                        }
+                    }
                     return Ok(Ran::Nothing);
                 }
                 let f = match self.compile(cpu.pc, &ops, check.is_some()) {
@@ -582,5 +589,49 @@ mod tests {
         run(&mut jit, &mut cpu, &mut bus);
         assert_eq!(cpu.gpr[5], 0x2222_2222, "the next block after MSR[DR] came back");
         assert_eq!(jit.compiled, 1, "one block, run under four translations");
+    }
+
+    /// An idle loop is left to the fast loop's exact skip, the whole of it: a block compiled from
+    /// inside the loop would run each iteration's rest and hide it (the titles' lockstep found
+    /// no loop skipped under the JIT). The same machine as `run_fast`, cycle for cycle.
+    #[test]
+    fn an_idle_loop_is_left_to_the_fast_loop() {
+        use mango_core::cpu::Fast;
+        let d = |op: u32, t: u32, a: u32, imm: i32| (op << 26) | (t << 21) | (a << 16) | (imm as u32 & 0xFFFF);
+        let mtdec = (31 << 26) | (3 << 21) | (22 << 16) | (467 << 1);
+        let program = [
+            mtdec,                                        // mtdec r3
+            d(32, 0, 4, 0),                               // head: lwz r0,0(r4)
+            d(10, 0, 0, 0),                               // cmplwi r0,0
+            (16 << 26) | (12 << 21) | (2 << 16) | 0xFFF8, // beq head
+            d(14, 5, 5, 1),                               // addi r5,r5,1 (released)
+            18 << 26,                                     // b .
+        ];
+        // The decrementer's handler: li r6,1; stw r6,0(r7); rfi.
+        let handler = [d(14, 6, 0, 1), d(36, 6, 7, 0), (19 << 26) | (50 << 1)];
+        let run = |jit: Option<&mut Jit>| {
+            let (mut cpu, mut bus) = (Cpu::new(), Bus::new());
+            mango_core::boot::ipl_cpu_state(&mut cpu);
+            for (i, w) in program.iter().enumerate() {
+                bus.ram_write32(0x3100 + 4 * i as u32, *w);
+            }
+            for (i, w) in handler.iter().enumerate() {
+                bus.ram_write32(0x900 + 4 * i as u32, *w);
+            }
+            cpu.pc = 0x8000_3100;
+            cpu.msr |= msr::EE;
+            (cpu.gpr[3], cpu.gpr[4], cpu.gpr[7]) = (1000, 0x8020_0000, 0x0020_0000);
+            let mut fast = Fast::default();
+            match jit {
+                Some(j) => cpu.run_compiled(&mut bus, 30_000, &mut fast, Some(j)).unwrap(),
+                None => cpu.run_fast(&mut bus, 30_000, &mut fast).unwrap(),
+            }
+            (cpu.pc, cpu.cycles, cpu.gpr, cpu.msr, bus.now, fast.skipped)
+        };
+        let mut jit = Jit::new().unwrap();
+        let (with_jit, alone) = (run(Some(&mut jit)), run(None));
+        assert_eq!(with_jit.2[5], 1, "the loop ended");
+        assert!(with_jit.5 > 0, "the loop was skipped");
+        assert_eq!(with_jit, alone);
     }
 }
