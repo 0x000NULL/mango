@@ -274,18 +274,21 @@ struct BuildQueue {
 
 /// A few worker threads that build pipelines from a queue, oldest first. A pipeline someone has
 /// to wait for that no worker has taken yet is built by the waiter itself, so the one a draw
-/// needs never queues behind the others.
+/// needs never queues behind the others. With no workers (the GL backend, whose one context
+/// cannot be used from two threads at once: wgpu-hal times out "Could not lock adapter context"),
+/// each pipeline is built where it is first asked for.
 struct Builder {
     queue: Arc<(Mutex<BuildQueue>, std::sync::Condvar)>,
     source: PipeSource,
+    workers: usize,
 }
 
 impl Builder {
     const WORKERS: usize = 2;
 
-    fn new(source: PipeSource) -> Builder {
+    fn new(source: PipeSource, workers: usize) -> Builder {
         let queue: Arc<(Mutex<BuildQueue>, std::sync::Condvar)> = Arc::default();
-        for _ in 0..Self::WORKERS {
+        for _ in 0..workers {
             let (q, src) = (queue.clone(), source.clone());
             std::thread::spawn(move || {
                 loop {
@@ -303,10 +306,13 @@ impl Builder {
                 }
             });
         }
-        Builder { queue, source }
+        Builder { queue, source, workers }
     }
 
     fn push(&self, key: PipeKey, slot: Arc<PipeSlot>) {
+        if self.workers == 0 {
+            return self.source.build(key, &slot);
+        }
         self.queue.0.lock().unwrap().jobs.push_back((key, slot));
         self.queue.1.notify_one();
     }
@@ -1037,12 +1043,11 @@ impl GpuRenderer {
         };
         let (stage_pipeline, expand_pipeline) = (tex_copy_pipeline("stage"), tex_copy_pipeline("expand"));
 
-        let builder = Builder::new(PipeSource {
-            dev: gpu.device.clone(),
-            module: uber.clone(),
-            layout: draw_layout.clone(),
-            cache: pipeline_cache.clone(),
-        });
+        let workers = if gpu.info.backend == wgpu::Backend::Gl { 0 } else { Builder::WORKERS };
+        let builder = Builder::new(
+            PipeSource { dev: gpu.device.clone(), module: uber.clone(), layout: draw_layout.clone(), cache: pipeline_cache.clone() },
+            workers,
+        );
         let mut r = GpuRenderer {
             gpu,
             lost,
