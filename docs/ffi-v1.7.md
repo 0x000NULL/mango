@@ -289,6 +289,7 @@ Positions (2026-10-20); the apps may argue:
 
 Android's answers (review, 2026-10-20): 2 agreed (min(2, `max_scale`) on every device), 3 agreed
 (one special path in GameStore), 4 agreed. Rewind: Android rewinds only the NES, so Mango has none
-there (a 45 MB state would not fit the 32 MB ring anyway). Pending: the JIT memory results
-(wgpu-probe e9db687: W→X, re-patch, RWX and a dual memfd mapping, with the SELinux domain), from
-the AVD in CI and the Pixel by hand.
+there (a 45 MB state would not fit the 32 MB ring anyway). The JIT memory test (wgpu-probe
+e9db687: W→X, re-patch, RWX and a dual memfd mapping, with the SELinux domain): **the AVD passes
+all four** (CI run 39483255734; x86_64, API 35, `untrusted_app`), which does not settle rule (e)
+for the Pixel's arm64 on Android 17. **Pending: the Pixel**, by hand.
