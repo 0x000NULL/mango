@@ -34,7 +34,7 @@ and all of v1.7 (part 2).
 | `FbDisplay` | base 640 × 480 (PAL 640 × 576), max **640·4 × 576·4**, `tv_par` 1/1, flags `FB_DISPLAY_VARIABLE_SIZE \| FB_DISPLAY_ASPECT_4_3`: every frame fills 4:3 at any size or scale |
 | `frame_size` | the VI's picture as the game programs it (up to 640 × 576 at 1x), **times the render scale** in effect (part 2, item 1) |
 | `framebuffer` | RGBA8888 of `frame_size`, A = 255. On a GPU renderer it is the **previous** field's picture (one field of latency, the async readback); on mango-sw the field just run. Valid until the next call that runs or loads; **the pointer may change only when the render scale changes** (v1.7 rule (a), a named exception to v1.1) |
-| input mask | ports 0-3, **by position** (Nintendo's layout): B (south, bit 1) = **A**; Y (west, 11) = **B**; A (east, 0) = **X**; X (north, 10) = **Y**; Start (3); the D-pad (4-7); **R (bit 8) = Z**; **L2 (bit 12) = L's click**; **R2 (bit 13) = R's click**. Select, L (bit 9) and bits 14-20 are ignored. The bits are the ones the apps already send for these controls (bumpers 9/8, triggers 12/13), so no app remaps them: the right bumper is Z and the triggers are L and R, as on the pad. Rule (d) has the table |
+| input mask | ports 0-3, **by position** (Nintendo's layout): B (south, bit 1) = **A**; Y (west, 11) = **B**; A (east, 0) = **X**; X (north, 10) = **Y**; Start (3); the D-pad (4-7); **R (bit 8) = Z**; **L2 (bit 12) = L's click**; **R2 (bit 13) = R's click**. Select, L (bit 9) and bits 14-20 are ignored. The bits are the ones the apps already use for these controls (bumpers 9/8 for every fruit, triggers 12/13 as for the PS1), so the right bumper is Z and the triggers are L and R, as on the pad. Rule (d) has the table |
 | `set_axes` | **six axes**: LX, LY = the **main stick**; RX, RY = the **C-stick**; then **L, R = the analog triggers** (part 2, item 2). Sticks: -32768..32767, Y positive down, mapped to the pad's 0..255 with 128 at rest; no dead zone (the app's). `count` below 6 leaves the rest at rest |
 | `set_pad` | `FB_PAD_NONE` unplugs; any other kind plugs in a standard controller. Default: port 0 in, 1-3 out |
 | `pad_analog` | true for a plugged-in controller |
@@ -187,8 +187,9 @@ FbStatus fb_mango_probe(const FbFile* file, char* id, size_t id_cap,
 - **(d) Triggers, Z, and which control feeds which.** The GameCube's L and R are analog with a
   click at the end of travel; Z is a button above R. The core takes **analog = max(axis, full if
   the click bit is set)** and **click = the bit**. Mango's mask uses the bits the apps already
-  send for each physical control (v1.0's L/R for the bumpers, v1.3's L2/R2 for the triggers), so
-  the apps route nothing differently for Mango; only the trigger axes are new:
+  give each physical control (v1.0's L/R for the bumpers, v1.3's L2/R2 for the triggers). On
+  Android the triggers set L2/R2 only for the PS1 today, so Mango takes the PS1's branch (without
+  L3/R3), a few lines at the pin; the trigger axes are new (review):
 
   | Physical control | Bit or axis the apps send | Mango reads it as |
   |---|---|---|
