@@ -34,7 +34,7 @@ and all of v1.7 (part 2).
 | `FbDisplay` | base 640 × 480 (PAL 640 × 576), max **640·4 × 576·4**, `tv_par` 1/1, flags `FB_DISPLAY_VARIABLE_SIZE \| FB_DISPLAY_ASPECT_4_3`: every frame fills 4:3 at any size or scale |
 | `frame_size` | the VI's picture as the game programs it (up to 640 × 576 at 1x), **times the render scale** in effect (part 2, item 1) |
 | `framebuffer` | RGBA8888 of `frame_size`, A = 255. On a GPU renderer it is the **previous** field's picture (one field of latency, the async readback); on mango-sw the field just run. Valid until the next call that runs or loads; **the pointer may change only when the render scale changes** (v1.7 rule (a), a named exception to v1.1) |
-| input mask | ports 0-3, **by position** (Nintendo's layout): B (south, bit 1) = **A**; Y (west, 11) = **B**; A (east, 0) = **X**; X (north, 10) = **Y**; Start (3); the D-pad (4-7); R (8) = **R's click**; L (9) = **L's click**; bit 13 = **Z**. Select and bits 12, 14-20 are ignored. Which gamepad control feeds which bit is rule (d) (review: the bits alone read backwards on a pad) |
+| input mask | ports 0-3, **by position** (Nintendo's layout): B (south, bit 1) = **A**; Y (west, 11) = **B**; A (east, 0) = **X**; X (north, 10) = **Y**; Start (3); the D-pad (4-7); **R (bit 8) = Z**; **L2 (bit 12) = L's click**; **R2 (bit 13) = R's click**. Select, L (bit 9) and bits 14-20 are ignored. The bits are the ones the apps already send for these controls (bumpers 9/8, triggers 12/13), so no app remaps them: the right bumper is Z and the triggers are L and R, as on the pad. Rule (d) has the table |
 | `set_axes` | **six axes**: LX, LY = the **main stick**; RX, RY = the **C-stick**; then **L, R = the analog triggers** (part 2, item 2). Sticks: -32768..32767, Y positive down, mapped to the pad's 0..255 with 128 at rest; no dead zone (the app's). `count` below 6 leaves the rest at rest |
 | `set_pad` | `FB_PAD_NONE` unplugs; any other kind plugs in a standard controller. Default: port 0 in, 1-3 out |
 | `pad_analog` | true for a plugged-in controller |
@@ -98,7 +98,7 @@ FbStatus fb_mango_set_cache_dir(FbCore* core, const char* dir_utf8);
 
 // ---- 2. Analog triggers (no new call) -------------------------------------------------------
 // set_axes' axes 4 and 5 are L and R: 0 released .. 32767 fully down (negative counts as 0).
-// Rule (d) says how they combine with mask bits 9 and 8.
+// Rule (d) says how they combine with mask bits 12 and 13 (L2, R2: the triggers' clicks).
 
 // ---- 3. The C-stick (no new call) -----------------------------------------------------------
 // set_axes' RX, RY are the C-stick itself (not C buttons, unlike Starfruit).
@@ -186,20 +186,21 @@ FbStatus fb_mango_probe(const FbFile* file, char* id, size_t id_cap,
   only at install: it is the case the stand-ins exist for.
 - **(d) Triggers, Z, and which control feeds which.** The GameCube's L and R are analog with a
   click at the end of travel; Z is a button above R. The core takes **analog = max(axis, full if
-  the bit is set)** and **click = the bit**. The apps map **physical controls** (review: Android's
-  pad layer puts bumpers on bits 9/8 and triggers on 12/13, which read by bit alone would make the
-  right trigger Z):
+  the click bit is set)** and **click = the bit**. Mango's mask uses the bits the apps already
+  send for each physical control (v1.0's L/R for the bumpers, v1.3's L2/R2 for the triggers), so
+  the apps route nothing differently for Mango; only the trigger axes are new:
 
-  | Gamepad control | Feeds |
-  |---|---|
-  | left / right **trigger** (analog) | axis 4 / 5, and bit 9 / 8 (L / R's click) past the app's threshold near the end of travel |
-  | **right bumper** (R1) | bit 13 = **Z** |
-  | left bumper (L1) | nothing (the app may offer it as a second Z) |
-  | a pad with digital triggers only | bit 9 / 8 alone (full travel and the click) |
-  | on-screen L, R, Z | bit 9, 8, 13 |
+  | Physical control | Bit or axis the apps send | Mango reads it as |
+  |---|---|---|
+  | right bumper (R1) | bit 8 (R) | **Z** |
+  | left bumper (L1) | bit 9 (L) | nothing |
+  | left trigger, analog | axis 4, and bit 12 (L2) past the app's threshold near the end of travel | **L**: the axis is its travel, the bit its click |
+  | right trigger, analog | axis 5, and bit 13 (R2) likewise | **R** |
+  | a trigger with no analog | bit 12 / 13 alone | L / R at full travel with the click |
+  | on-screen L, R, Z | bits 12, 13, 8 | L, R (full, with the click), Z |
 
   Releasing a trigger's axis and bit is 0 and no click. Android's `set_axes` sends four axes
-  today; Mango needs six (a JNI and Kotlin change at the pin).
+  today; Mango needs six (a JNI and Kotlin change at the pin, review).
 - **(e) The JIT** (2026-10-16: Cranelift on desktop and Android; iOS runs the interpreter
   with GPU rendering and is documented "runs slow").
   - **A named exception to v1.5/v1.6 rule (e)** ("no JIT on mobile"), for Mango on Android only.
@@ -275,9 +276,9 @@ pictures are never hashed (two-renderer rule); the apps' device tests check `ren
 ### Open questions for the review
 
 Positions (2026-10-20); the apps may argue:
-1. **Z is bit 13, fed by the right bumper**; the triggers feed the analog axes and L/R's clicks
-   (rule (d)). The earlier "Z on R2 by position" stands for the bit; Android's review
-   showed the bit alone reads as the trigger, so the doc now names the physical controls.
+1. **Z is the right bumper, bit 8; L's and R's clicks are the triggers, bits 12/13; their
+   travel is axes 4/5** (rule (d)). Settled by Android's review: the physical result on a pad is
+   what counts, and these are the bits the apps already send for those controls.
 2. **The core allows up to `max_scale`; the apps' menus cap phones at 2x.**
 3. **`sram_*` stays the console's 64 bytes, one file per console:** it carries more than a
    `set_console` call would (the clock's bias, the slots' flash IDs). The apps say if the special
