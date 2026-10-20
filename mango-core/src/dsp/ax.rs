@@ -119,8 +119,9 @@ pub fn run_list(list: u32, rev: Rev, ram: &mut [u8], aram: &[u8], written: &mut 
         *at += 4;
         a
     };
-    // A list is at most 300h bytes (observed: Melee's two lists are 300h apart).
-    let end = at + 0x300;
+    // A list is at most 300h bytes (observed: Melee's two lists are 300h apart), or its chunk's
+    // length after a 0Dh.
+    let mut end = at + 0x300;
     while at < end {
         let cmd = r16(ram, at);
         at += 2;
@@ -173,6 +174,45 @@ pub fn run_list(list: u32, rev: Rev, ram: &mut [u8], aram: &[u8], written: &mut 
                     w16(ram, out + 4 * i + 2, r as u16);
                 }
                 written.push((out as u32, 4 * FRAME as u32));
+            }
+            // Metroid Prime's submixes ("studios", CLEAN-ROOM
+            // "AX"): 06h stores the main buses (three channels of 160 32-bit samples, 280h apart)
+            // to RAM and, as the next studio mixes afresh (inference), clears the buses; 09h adds
+            // such a buffer into main; 01h adds one at three volumes (v << 8 | v << 1 from a byte;
+            // 8000h = 1.0 is our reading).
+            0x06 => {
+                let to = phys(addr(ram, &mut at));
+                for ch in 0..3 {
+                    for (i, &v) in buses[ch].iter().enumerate() {
+                        w32(ram, to + 0x280 * ch + 4 * i, v as u32);
+                    }
+                }
+                written.push((to as u32, 0x780));
+                buses = [[0; FRAME]; BUSES];
+            }
+            0x09 | 0x01 => {
+                let from = phys(addr(ram, &mut at));
+                let vol: [i64; 3] = if cmd == 0x01 {
+                    core::array::from_fn(|k| r16(ram, at + 2 * k) as i64)
+                } else {
+                    [0x8000; 3]
+                };
+                if cmd == 0x01 {
+                    at += 6;
+                }
+                for ch in 0..3 {
+                    for i in 0..FRAME {
+                        let v = r32(ram, from + 0x280 * ch + 4 * i) as i32 as i64;
+                        buses[ch][i] = buses[ch][i].wrapping_add(((v * vol[ch]) >> 15) as i32);
+                    }
+                }
+            }
+            // The list goes on in another chunk (Metroid Prime), of the length given.
+            0x0D => {
+                let next = phys(addr(ram, &mut at));
+                let len = r16(ram, at) as usize;
+                at = next;
+                end = next + len.min(0x800);
             }
             // F-Zero GX's every frame: 8000h, 000Ah and a table's address (inference: a limiter's
             // curve). Not modelled: its words are skipped (our choice).
@@ -526,6 +566,24 @@ mod tests {
         assert_eq!(r32(&ram, 0x3000 + 4 * 100), 0, "AUX A L off");
         list(&mut ram, &words);
         assert_eq!(run_list(0, Rev::Melee, &mut ram, &aram, &mut Vec::new()).unknown_command, Some(0x12), "Melee's knows no 12h");
+    }
+
+    /// Metroid Prime's studio commands: 06h stores main and clears it, 09h adds it back, 01h
+    /// adds one at a volume, 0Dh continues the list elsewhere.
+    #[test]
+    fn studio_commands_store_add_and_chain() {
+        let (mut ram, aram) = machine();
+        // Click removal puts 1000 on main L; 06h stores it to 3000h and clears; 0Dh jumps to the
+        // chunk at 6000h, where 09h adds 3000h back and 01h adds it again at half volume.
+        w32(&mut ram, 0x5000, 1000);
+        list(&mut ram, &[0x00, 0, 0x5000, 0x06, 0, 0x3000, 0x0D, 0, 0x6000, 0x20]);
+        for (i, w) in [0x09u16, 0, 0x3000, 0x01, 0, 0x3000, 0x4000, 0x4000, 0x4000, 0x0E, 0, 0x500, 0, OUT, 0x0F].iter().enumerate() {
+            w16(&mut ram, 0x6000 + 2 * i, *w);
+        }
+        let report = run_list(0, Rev::Melee, &mut ram, &aram, &mut Vec::new());
+        assert_eq!(report.unknown_command, None);
+        assert_eq!(r32(&ram, 0x3000) as i32, 1000, "main L stored");
+        assert_eq!(out(&ram, 0).0, 1500, "added back, then again at half");
     }
 
     #[test]
