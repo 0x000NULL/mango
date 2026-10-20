@@ -3316,6 +3316,65 @@ mod tests {
         }
     }
 
+    /// Every entry point of every shader as GLSL ES 3.10 and 3.20, as wgpu's GL backend has naga
+    /// write it for a phone's driver: it must be written, and must keep GLSL ES's rules that
+    /// naga does not check for us. `invariant` only on outputs: naga writes `invariant
+    /// gl_FragCoord` for a fragment input from an @invariant position, which every conformant
+    /// GLES driver refuses (ef107ab; gfx-rs/wgpu#4481). With MANGO_GLSLANG naming a
+    /// glslangValidator, each is also compiled by Khronos's reference compiler.
+    #[test]
+    fn shaders_write_valid_glsl_es() {
+        use naga::back::glsl;
+        let glslang = std::env::var_os("MANGO_GLSLANG").map(std::path::PathBuf::from);
+        let dir = std::env::temp_dir().join(format!("mango-glsl-{}", std::process::id()));
+        if glslang.is_some() {
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+        let mut written = 0;
+        for (name, src) in [
+            ("uber", include_str!("uber.wgsl")),
+            ("clear", include_str!("clear.wgsl")),
+            ("copy", include_str!("copy.wgsl")),
+            ("copy_tex", include_str!("copy_tex.wgsl")),
+            ("restore", include_str!("restore.wgsl")),
+        ] {
+            let module = naga::front::wgsl::parse_str(src).unwrap();
+            let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap();
+            for ep in &module.entry_points {
+                for version in [310, 320] {
+                    let options = glsl::Options { version: glsl::Version::new_gles(version), ..Default::default() };
+                    let pipeline = glsl::PipelineOptions { shader_stage: ep.stage, entry_point: ep.name.clone(), multiview: None };
+                    let mut out = String::new();
+                    let what = format!("{name}.wgsl {} as GLSL ES {version}", ep.name);
+                    glsl::Writer::new(&mut out, &module, &info, &options, &pipeline, naga::proc::BoundsCheckPolicies::default())
+                        .and_then(|mut w| w.write())
+                        .unwrap_or_else(|e| panic!("{what}: {e}"));
+                    if ep.stage != naga::ShaderStage::Vertex {
+                        let bad: Vec<&str> = out.lines().filter(|l| l.trim_start().starts_with("invariant ")).collect();
+                        assert!(bad.is_empty(), "{what}: `invariant` outside a vertex output: {bad:?}");
+                    }
+                    if let Some(tool) = &glslang {
+                        let stage = match ep.stage {
+                            naga::ShaderStage::Vertex => "vert",
+                            naga::ShaderStage::Fragment => "frag",
+                            _ => "comp",
+                        };
+                        let file = dir.join(format!("{name}-{}-{version}.{stage}", ep.name));
+                        std::fs::write(&file, &out).unwrap();
+                        let run = std::process::Command::new(tool).arg(&file).output().unwrap();
+                        assert!(run.status.success(), "{what}: glslang refuses it:
+{}", String::from_utf8_lossy(&run.stdout));
+                    }
+                    written += 1;
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(written, 2 * 10, "every entry point, both versions");
+    }
+
     /// The Draw block's size matches uber.wgsl's struct (naga's layout of it).
     #[test]
     fn draw_block_matches_the_shader() {
