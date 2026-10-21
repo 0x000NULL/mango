@@ -227,6 +227,9 @@ pub struct FbCore {
     gpu: Option<Gpu>,
     /// Why the asked GPU is not drawing, when it did not open.
     note: String,
+    /// The status and note as of the last `run_frame` (v1.7: a loss reported later, as while
+    /// suspended, shows only after the next field runs in the foreground).
+    shown: (FbMangoRendererStatus, String),
     /// Between `fb_mango_suspend` and the next `run_frame`: no GPU call.
     suspended: bool,
     /// The CPU stopped (an instruction this build lacks): the machine runs no further.
@@ -248,6 +251,7 @@ impl FbCore {
             reopen: true,
             gpu: None,
             note: String::new(),
+            shown: (FbMangoRendererStatus::default(), String::new()),
             suspended: false,
             halted: false,
             rgba: Vec::with_capacity(frame_bytes(1)),
@@ -256,7 +260,12 @@ impl FbCore {
             sound: Vec::new(),
         };
         core.refresh_frame();
+        core.show_status();
         core
+    }
+
+    fn show_status(&mut self) {
+        self.shown = (self.status(), self.note());
     }
 
     fn scale(&self) -> u32 {
@@ -344,6 +353,7 @@ impl FbCore {
         let excess = self.audio.len().saturating_sub(AUDIO_CAP);
         self.audio.drain(..excess);
         self.refresh_frame();
+        self.show_status();
     }
 
     /// Power cycle: the same image booted afresh; the SRAM, the cards and the renderer choice
@@ -714,19 +724,21 @@ pub unsafe extern "C" fn fb_mango_set_renderer(core: *mut FbCore, renderer: u32)
         with_mut(core, dead, |c| {
             c.asked = renderer;
             c.reopen = true;
+            c.shown.0.asked = renderer;
             FbStatus::Ok
         })
     }
 }
 
-/// v1.7. As of the last `run_frame` (before the first: as of create, SOFTWARE active).
+/// v1.7. As of the last `run_frame` (before the first: as of create, SOFTWARE active); `asked`
+/// is always as set.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_mango_renderer_status(core: *const FbCore, out: *mut FbMangoRendererStatus) -> FbStatus {
     let dead = unsafe { dead_status(core) };
     let Some(out) = (unsafe { out.as_mut() }) else { return unsafe { bad_arg(core) } };
     unsafe {
         with_ref(core, dead, |c| {
-            *out = c.status();
+            *out = c.shown.0;
             FbStatus::Ok
         })
     }
@@ -735,7 +747,7 @@ pub unsafe extern "C" fn fb_mango_renderer_status(core: *const FbCore, out: *mut
 /// v1.7. The adapter in use, or after a fallback, why; snprintf style.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fb_mango_renderer_note(core: *const FbCore, out: *mut c_char, cap: usize) -> usize {
-    unsafe { with_ref(core, 0, |c| put_str(&c.note(), out, cap)) }
+    unsafe { with_ref(core, 0, |c| put_str(&c.shown.1, out, cap)) }
 }
 
 /// v1.7 rule (j). Before the app leaves the foreground: the GPU's work finishes and what a save

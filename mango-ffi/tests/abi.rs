@@ -185,8 +185,11 @@ fn states_round_trip_on_mango_sw() {
 
     let garbage = vec![0xA5u8; 4096];
     assert_eq!(unsafe { fb_mango_state_load(core, garbage.as_ptr(), garbage.len()) }, FbStatus::ErrState);
-    let other = image("gxtest2.iso");
-    let o = create(&other);
+    // Our discs share one game code; a DOL's state is another game's (no disc, zero ID).
+    let dol = program("gxtest3.dol");
+    let mut st = FbStatus::ErrPanic;
+    let o = unsafe { fb_mango_create(dol.as_ptr(), dol.len(), std::ptr::null(), 0, &mut st) };
+    assert_eq!(st, FbStatus::Ok);
     software(o);
     run(o, 5);
     let theirs = save(o);
@@ -248,6 +251,7 @@ fn gpu_suspend_makes_no_gpu_call() {
     assert_eq!(save(core), at10, "suspended: the loaded state");
     let s = status(core);
     assert_eq!(s.fell_back, 0, "nothing while suspended is a fallback");
+    assert_ne!(s.active, FB_MANGO_RENDERER_SOFTWARE);
     unsafe { fb_mango_destroy(core) };
 
     let fresh = create(&img);
