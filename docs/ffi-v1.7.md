@@ -35,7 +35,7 @@ and all of v1.7 (part 2).
 | `frame_size` | the VI's picture as the game programs it (up to 640 × 576 at 1x), **times the render scale** in effect (part 2, item 1) |
 | `framebuffer` | RGBA8888 of `frame_size`, A = 255. On a GPU renderer it is the **previous** field's picture (one field of latency, the async readback); on mango-sw the field just run. Valid until the next call that runs or loads; **the pointer may change only when the render scale changes** (v1.7 rule (a), a named exception to v1.1) |
 | input mask | ports 0-3, **by position** (Nintendo's layout): B (south, bit 1) = **A**; Y (west, 11) = **B**; A (east, 0) = **X**; X (north, 10) = **Y**; Start (3); the D-pad (4-7); **R (bit 8) = Z**; **L2 (bit 12) = L's click**; **R2 (bit 13) = R's click**. Select, L (bit 9) and bits 14-20 are ignored. The bits are the ones the apps already use for these controls (bumpers 9/8 for every fruit, triggers 12/13 as for the PS1), so the right bumper is Z and the triggers are L and R, as on the pad. Rule (d) has the table |
-| `set_axes` | **six axes**: LX, LY = the **main stick**; RX, RY = the **C-stick**; then **L, R = the analog triggers** (part 2, item 2). Sticks: -32768..32767, Y positive down, mapped to the pad's 0..255 with 128 at rest; no dead zone (the app's). `count` below 6 leaves the rest at rest |
+| `set_axes` | **six axes**: LX, LY = the **main stick**; RX, RY = the **C-stick**; then **L, R = the analog triggers** (part 2, item 2). Sticks: -32768..32767, Y positive down, mapped to the pad's 0..255 with 128 at rest; no dead zone (the app's). `count` below 6: the missing axes are at rest (sticks centred, triggers released) |
 | `set_pad` | `FB_PAD_NONE` unplugs; any other kind plugs in a standard controller. Default: port 0 in, 1-3 out |
 | `pad_analog` | true for a plugged-in controller |
 | `rumble` | `out[0]` (small) 255 while that port's motor runs (the game's rumble command), else 0; `out[1]` always 0 |
@@ -174,6 +174,15 @@ FbStatus fb_mango_probe(const FbFile* file, char* id, size_t id_cap,
     says. On GL there are no build workers (one GLES context per adapter). **The core may move
     between threads between calls** (created on one, run on the emulation thread, as the apps
     do), never used from two at once; on GL too, which the apps' device tests check (review).
+  - **How the picture reaches the app** (iOS review): as every core's, an **RGBA readback** into
+    the core's own buffer (`framebuffer`), never a GPU texture handed across. A GPU renderer
+    reads each field back asynchronously and the buffer holds the previous field's picture (one
+    field of latency); the app copies it after `run_frame` into its frame queue exactly as for
+    any other core. A zero-copy path (a Metal texture or an `AHardwareBuffer`) is "Not in v1.7".
+  - **The device and its threads.** The wgpu device is created inside the first `run_frame` on
+    the calling thread and is driven only from inside `fb_mango_` calls, on whatever thread
+    makes them (one at a time). Its own worker threads build pipelines; **on Apple platforms they
+    run at QoS user-interactive** (as Pear's), on Android at the default priority.
 - **(c) The pipeline cache.** A cold first draw compiles the ubershader (745 ms on the Pixel 10
   Pro's PowerVR). Measured there (Vulkan, PIPELINE_CACHE present; 2026-10-20): the first scene
   692 ms cold, **20 ms warm** from the cache, and **28 ms cold when the GPU opens 1.5 s before
@@ -182,7 +191,8 @@ FbStatus fb_mango_probe(const FbFile* file, char* id, size_t id_cap,
   directory. The apps pass **iOS `Library/Caches/Mango`** (Metal has no wgpu cache; the call is
   harmless) and **Android `cacheDir/mango`**. The directory is an optimisation only: deleting it
   changes timing, never pictures. Files are named by their key (wgpu version, adapter, driver,
-  shader hash), at most four are kept, and a corrupt one is ignored and rewritten. Call it
+  shader hash), at most four are kept, and a corrupt, partial or missing one is the cold path,
+  never an error: it is ignored and rewritten. Call it
   **before the first `run_frame`**: the GPU opens there. The system may clear it (Android's
   low-storage purge, "Clear cache"; iOS's Caches), so the cold path happens in the field, not
   only at install: it is the case the stand-ins exist for.
@@ -210,7 +220,8 @@ FbStatus fb_mango_probe(const FbFile* file, char* id, size_t id_cap,
     The JIT writes code into anonymous executable memory, which Android allows (W^X forbids
     executing writable files in app storage, which the JIT never does).
   - iOS builds compile no JIT at all (`mango-jit` is not linked): no runtime-generated code, the
-    App Store rule.
+    App Store rule. **iOS can never enable it:** there is no JIT in the binary, `set_jit(true)` is
+    `FB_ERR_ARG`, and no executable or `MAP_JIT` mapping is ever made (iOS review).
   - Every engine gives the same machine; `set_jit` is for comparison and a way out if a device
     misbehaves. Android's Settings may show it under Advanced.
   - **Checked on a device before the freeze**, not only argued: the apps' device
@@ -225,14 +236,17 @@ FbStatus fb_mango_probe(const FbFile* file, char* id, size_t id_cap,
 - **(h) Cards and SRAM.** Cards take exactly 16 MiB at any time (before the first frame, the boot
   restore; after it, a swap, which the game sees as a card pulled and inserted). The SRAM takes
   exactly 64 bytes before the first frame. A card image that is not 16 MiB is `FB_ERR_SAVE`.
-- **(i) States at a scale.** The machine part of a state (CPU, RAM, ARAM, every device) never
-  depends on the scale or the renderer. The renderer's part holds the EFB **reduced to 1x** and
+  The apps keep a backup of the card and SRAM files before each overwrite (iOS: a `.bak`).
+- **(i) States at a scale and on any renderer.** The machine part of a state (CPU, RAM, ARAM,
+  every device) never depends on the scale or the renderer: Metal, Vulkan, GL or mango-sw, a
+  fallback included (iOS review). The renderer's part holds the EFB **reduced to 1x** and
   the pending XFB pictures **at the scale they were drawn**, with that scale recorded. So:
   a state saved at any scale loads at any scale and on mango-sw (an XFB picture of another scale
   is resampled once, for the field it shows); two states of the same moment taken at different
   scales differ only in the renderer's part; and a state taken at 4x is larger (each pending XFB
   picture is 16 times the pixels: about 20 MB more for one, before compression). Nothing the game
-  computes after a load depends on the scale it was saved at.
+  computes after a load depends on the scale or the renderer it was saved on; a state saved on a
+  GPU loads on mango-sw and back.
 - **Not in v1.7:** a zero-copy picture path (review: at 2x a field is 4.9 MB, read back from
   the GPU, copied into the app's buffer and uploaded again, about 300 MB/s at 60 fields; fine
   for v1.7, worth a look later); the Game Boy Advance link cable, the microphone, the broadband adapter, the
