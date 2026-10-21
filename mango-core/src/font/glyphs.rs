@@ -52,10 +52,10 @@ pub fn parse_bdf(text: &str) -> Vec<Glyph> {
     glyphs
 }
 
-/// The ANSI font's layout. A title gives the decoded font 10120h bytes (determined by testing),
-/// so the texture is 10000h bytes after a 120h-byte head: one 512x256 I4 sheet. YAGCD 10.3.6.2's
-/// 512x512 sheet of 21 x 11 cells of 24x24 would not fit, so the cells are ours: 16x24, 32 a row,
-/// 7 rows. Also ours: font type 0, characters 20h-FFh, '?' for an invalid one, the baseline 18
+/// The ANSI font's layout. F-Zero GX gives the decoded font 10120h bytes (bounded by variation,
+/// CLEAN-ROOM "The substitute IPL font"), so the texture is 10000h bytes after a 120h-byte head:
+/// one 512x256 I4 sheet. YAGCD 10.3.6.2's 512x512 sheet of 21 x 11 cells of 24x24 would not fit,
+/// so the cells are ours: 16x24, 32 a row, 7 rows. Also ours: font type 0, characters 20h-FFh, '?' for an invalid one, the baseline 18
 /// pixels down the cell (ascent 18, descent 6), no leading, the widths table right after the
 /// 2Ch-byte header and the tiles at 120h.
 pub mod ansi {

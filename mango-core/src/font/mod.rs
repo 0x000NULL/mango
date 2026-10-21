@@ -1,7 +1,8 @@
 //! The substitute IPL font: what the IPL chip's mask ROM holds for a game that reads the system
-//! font from it (a title's loader needs "Yay0" there). We have no IPL, so the font
-//! is our own: public-domain glyphs (`font/ansi.bdf`) laid out as YAGCD 16.1.3 describes,
-//! compressed as Yay0 (YAGCD 16.1), built by `build.rs` (CLEAN-ROOM "The substitute IPL font").
+//! font from it (F-Zero GX reads 3000h bytes at 1FCF00h and needs a Yay0 image). We have no IPL,
+//! so the font is our own: public-domain glyphs (`font/ansi.bdf`) laid out as YAGCD 16.1.3
+//! describes, compressed as Yay0 (YAGCD 16.1), built by `build.rs` (CLEAN-ROOM "The substitute
+//! IPL font").
 //! Everything else in the ROM reads as zeros.
 
 #[allow(dead_code)]
@@ -42,7 +43,7 @@ mod tests {
         assert_eq!((r16(&f, 0x18), r16(&f, 0x1A), r16(&f, 0x1C), r16(&f, 0x1E), r16(&f, 0x20)), (0, 32, 7, 512, 256));
         assert_eq!(r16(&f, 0x22) as u32, ansi::WIDTHS);
         assert_eq!(u32::from_be_bytes(f[0x24..0x28].try_into().unwrap()), ansi::TILES);
-        // The buffer a title gives it.
+        // F-Zero GX's buffer for it (bounded by variation: CLEAN-ROOM, "The substitute IPL font").
         assert_eq!(f.len(), 0x10120);
         assert!(f[0x2C..0x2C + 224].iter().all(|&w| w == 10), "every width 10");
     }
