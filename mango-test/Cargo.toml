@@ -52,5 +52,9 @@ name = "audioprobe"
 path = "perf/audioprobe.rs"
 
 [[example]]
+name = "fontsize"
+path = "perf/fontsize.rs"
+
+[[example]]
 name = "lastpc"
 path = "perf/lastpc.rs"

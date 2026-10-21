@@ -73,6 +73,9 @@ pub struct Exi {
     pub cards: [Option<crate::card::CardImage>; 2],
     /// Each slot's command in progress.
     pub card_bus: [crate::card::CardBus; 2],
+    /// A probe's own ROM font image in place of ours (perf/fontsize.rs; the emulator never sets
+    /// it, and it is not in save states).
+    pub rom_font: Option<Vec<u8>>,
 }
 
 impl Default for Exi {
@@ -91,6 +94,7 @@ impl Exi {
             uart: Vec::new(),
             cards: [None, None],
             card_bus: [crate::card::CardBus::new(), crate::card::CardBus::new()],
+            rom_font: None,
         }
     }
 
@@ -268,7 +272,13 @@ impl Exi {
         if address < ROM_SIZE {
             // The mask ROM: no IPL is ever loaded (CLEAN-ROOM), so it reads as zeros, except
             // where the system font lies: our substitute font (`font`).
-            return crate::font::rom_byte(address + i);
+            return match &self.rom_font {
+                Some(f) => {
+                    let at = (address + i).checked_sub(crate::font::ANSI_ADDRESS);
+                    at.and_then(|j| f.get(j as usize)).copied().unwrap_or(0)
+                }
+                None => crate::font::rom_byte(address + i),
+            };
         }
         if address == RTC_ADDRESS {
             let rtc = self.rtc_base.wrapping_add(seconds).to_be_bytes();
