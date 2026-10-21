@@ -108,10 +108,11 @@ fn not_a_gamecube_disc() {
 /// Pikmin's and Luigi's Mansion's apploader (2001/08/09) stores through r13 in its Init before
 /// anything sets it (observed: a DSI on a store, DAR = r13 - 7FF4h). The boot gives the apploader
 /// calls an r13 pointing at memory unused during boot, so such a store lands harmlessly. The
-/// apploader below is our own code reproducing that fault, not a copy of theirs.
+/// apploader below is our own: a store through r13 before anything sets it, with a register and
+/// a displacement of our choosing (encoded from the PEM), so the same kind of fault follows.
 #[test]
 fn an_apploader_may_store_through_r13() {
-    let words: [(usize, u32); 15] = [
+    let words: [(usize, u32); 16] = [
         // Entry: hand back Init (81200040h), Main (81200060h) and Close (81200080h).
         (0x00, 0x3CC0_8120), // lis r6, 8120h
         (0x04, 0x60C7_0040), // ori r7, r6, 40h
@@ -121,9 +122,10 @@ fn an_apploader_may_store_through_r13() {
         (0x14, 0x60C7_0080), // ori r7, r6, 80h
         (0x18, 0x90E5_0000), // stw r7, 0(r5)
         (0x1C, 0x4E80_0020), // blr
-        // Init: a word store through r13 at -7FF4h, the observed fault.
-        (0x40, 0x906D_800C), // stw r3, -7FF4h(r13)
-        (0x44, 0x4E80_0020),
+        // Init: a word store through r13, which nothing has set.
+        (0x40, 0x3900_0007), // li r8, 7
+        (0x44, 0x910D_A100), // stw r8, -5F00h(r13)
+        (0x48, 0x4E80_0020),
         // Main: nothing to read.
         (0x60, 0x3860_0000), // li r3, 0
         (0x64, 0x4E80_0020),
@@ -148,5 +150,5 @@ fn an_apploader_may_store_through_r13() {
     let gc = mango_core::Gamecube::with_disc(mango_test::disc_from_bytes(img).unwrap()).unwrap();
     assert_eq!(gc.boot.entry, 0x8000_3100);
     // The store landed below the base the boot chose (CLEAN-ROOM: 81400000h).
-    assert_ne!(gc.bus.ram_read32(0x0140_0000 - 0x7FF4), 0);
+    assert_eq!(gc.bus.ram_read32(0x0140_0000 - 0x5F00), 7);
 }
