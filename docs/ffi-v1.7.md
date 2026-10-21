@@ -28,7 +28,7 @@ and all of v1.7 (part 2).
 | Call | Mango |
 |---|---|
 | `create` | a **DOL** in memory (homebrew), booted by HLE with the drive empty. `bios` is ignored: no IPL ever; pass NULL/0. Anything else is `FB_ERR_ROM`. Discs use `create_disc` |
-| `create_disc` | `files[0]` is a **GCM/ISO** or a **CISO**, told by content, never by name; `count` above 1 ignores the rest. Zip and `.rvz` are not read (unzipping is the app's job; `.rvz` is deferred). NULL and `FB_ERR_ROM` for anything without a GameCube disc header or apploader; NULL and **`FB_ERR_IO`** (7, v1.8's code, adopted here: the apps pin v1.7 and v1.8 together) for an image that is truncated or cannot be read (a `read` callback's error, or a file shorter than its header says). The disc's apploader boots it (HLE). A read error during play is a disc error to the game, never a crash (v1.3) |
+| `create_disc` | `files[0]` is a **GCM/ISO** or a **CISO**, told by content, never by name; `count` above 1 ignores the rest. Zip and `.rvz` are not read (unzipping is the app's job; `.rvz` is deferred). NULL and `FB_ERR_ROM` for anything without a GameCube disc header or apploader; NULL and **`FB_ERR_IO`** (7, v1.8's code, adopted here; each app's header takes it from whichever core it pins first) for an image that is truncated or cannot be read (a `read` callback's error, or a file shorter than its header says). The disc's apploader boots it (HLE). A read error during play is a disc error to the game, never a crash (v1.3) |
 | `set_disc` | the second disc of a two-disc game: v1.3's swap (the lid held open 60 fields, then closed on the new disc). `count` 0 opens the lid. A disc of another game or region is `FB_ERR_ROM` and changes nothing |
 | `disc_id` | the header's six-byte game code, the disc number and the version, **lower case**, ASCII `[a-z0-9-]`, at most 16 bytes: `gzle01-0-00`. "" for a DOL. Apps keep states per `disc_id` (v1.3) |
 | `FbInfo` | **640 × 480** (PAL 640 × 576), the field rate as `fps_num`/`fps_den` from the VI's timing (NTSC ≈ 59.94, PAL 50; the exact pairs are pinned at implementation), 48000 Hz, **4 ports** |
@@ -277,12 +277,20 @@ FbStatus fb_mango_probe(const FbFile* file, char* id, size_t id_cap,
     other call **make no GPU call**. iOS calls it at `.inactive` (scenePhase) or
     `willResignActive`, then writes `auto.state` in `.background` as now; Android calls it in
     `onPause`. That is the app change iOS anticipated, kept to one call.
+  - **Calls that change the machine while suspended are CPU-only too** (iOS review): `state_load`,
+    `reset`, `set_disc`, `set_renderer` and `set_render_scale` take effect in CPU memory, and any
+    GPU work they imply (uploading a loaded EFB, opening a new device, a target at a new scale) is
+    deferred to the next `run_frame`. A `state_save` after one of them saves **the machine as it
+    now is** (the newly loaded state, the reset machine) from CPU memory, never the pre-suspend
+    copy: load a slot from the Pause sheet, background before resuming, and `auto.state` is that
+    slot.
   - A save without suspend still works in the foreground (it reads the GPU then). In the
     background without suspend it fails with `FB_ERR_STATE` and is never a loss (rule (b)).
-  - **The apps' device test, before the freeze** (the Mac or an iPhone, on Metal): run, suspend,
-    background the app, save a state from a background task; the save succeeds, `fell_back`
-    stays 0, the state loads on mango-sw and on the GPU to the same machine, and the next
-    foreground `run_frame` draws on the GPU.
+  - **The apps' device test, before the freeze** (a real iPhone, on Metal; the Simulator proves
+    little): run, suspend, background the app, save a state from a background task; the save
+    succeeds, `fell_back` stays 0, the state loads on mango-sw and on the GPU to the same machine,
+    and the next foreground `run_frame` draws on the GPU. And again with a `state_load` between
+    suspend and the save: the save is the loaded slot's machine.
 - **(k) The region** keys the card file (`<region>-A.raw`) and must never change for a disc. The
   game code's fourth letter (YAGCD 18.3.1): **E** is USA, **J** is JPN, **P** and **U** are EUR
   (U: a European release, 18.3.1's example). **Any other letter** (K included) is **USA**, as is a
