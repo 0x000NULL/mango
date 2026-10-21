@@ -6,4 +6,6 @@ testfloat  http://www.jhauser.us/arithmetic/TestFloat-3e.zip  6d4bdf0096b48a653a
 # Linux built from the release's source tarball with the host toolchain (the prebuilt Linux binary
 # needs GLIBC 2.34, which the CI container lacks), on Windows the prebuilt release.
 glslang-src  https://github.com/KhronosGroup/glslang/archive/refs/tags/16.6.0.tar.gz  9c09b901149c729df745057dafa815278aaa101b84d2b6e14f16a42de52f97f2
+# Kitware's prebuilt CMake, to build glslang (it needs 3.22+; the CI container's is 3.16). Build tool only.
+glslang-cmake  https://github.com/Kitware/CMake/releases/download/v3.31.8/cmake-3.31.8-linux-x86_64.tar.gz  630615d8e98ac33eba7fbe472626dff5c899c85af3c024585ae109166a6909d0
 glslang-windows  https://github.com/KhronosGroup/glslang/releases/download/16.6.0/glslang-16.6.0-windows-x86_64-release.zip  82bf434e69b9bb4829de7e2b4bc2c5e7a7861e53d66cf75e5cc70f5f694a8d9b

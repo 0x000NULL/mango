@@ -6,7 +6,8 @@
 # for Linux built from its source tarball with the host toolchain (any glibc), for Windows the
 # prebuilt release (both, so a Windows box can use what the container fetched).
 #
-# Linux (CI runs it natively: needs curl, unzip, make, gcc, g++, cmake, python3). On Windows run
+# Linux x86_64 (CI runs it natively: needs curl, unzip, make, gcc, g++, python3; CMake is fetched,
+# pinned). On Windows run
 # scripts/fetch-tests-docker.sh, which runs this in a container.
 #
 # usage: scripts/fetch-tests.sh [TESTS_DIR]
@@ -46,14 +47,17 @@ if [ -f "$GL_STAMP" ] && [ "$(cat "$GL_STAMP")" = "$GL_WANT" ]; then
 else
     rm -rf "$DIR/glslang"
     GL_TAR="$(fetch glslang-src)"
+    GL_CMAKE_TAR="$(fetch glslang-cmake)"
     GL_WORK="$DIR/glslang-build"
     rm -rf "$GL_WORK"
-    mkdir -p "$GL_WORK" "$DIR/glslang/linux/bin" "$DIR/glslang/windows"
+    mkdir -p "$GL_WORK/cmake" "$DIR/glslang/linux/bin" "$DIR/glslang/windows"
     tar xzf "$GL_TAR" -C "$GL_WORK"
-    cmake -S "$GL_WORK"/glslang-* -B "$GL_WORK/build" -DCMAKE_BUILD_TYPE=Release -DENABLE_OPT=OFF \
+    tar xzf "$GL_CMAKE_TAR" -C "$GL_WORK/cmake" --strip-components=1
+    CMAKE="$GL_WORK/cmake/bin/cmake"
+    "$CMAKE" -S "$GL_WORK"/glslang-[0-9]* -B "$GL_WORK/build" -DCMAKE_BUILD_TYPE=Release -DENABLE_OPT=OFF \
         -DGLSLANG_TESTS=OFF -DENABLE_HLSL=OFF -DBUILD_EXTERNAL=OFF -DGLSLANG_ENABLE_INSTALL=OFF \
         -DBUILD_SHARED_LIBS=OFF >/dev/null
-    cmake --build "$GL_WORK/build" -j4 --target glslang-standalone >/dev/null
+    "$CMAKE" --build "$GL_WORK/build" -j4 --target glslang-standalone >/dev/null
     cp "$GL_WORK/build/StandAlone/glslang" "$DIR/glslang/linux/bin/glslang"
     rm -rf "$GL_WORK"
     zip="$(fetch glslang-windows)"
