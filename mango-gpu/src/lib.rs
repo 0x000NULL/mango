@@ -3338,7 +3338,9 @@ mod tests {
             );
             eprintln!("glslang not found (MANGO_GLSLANG, MANGO_TESTS_DIR): naga's checks only");
         }
-        let dir = std::env::temp_dir().join(format!("mango-glsl-{}", std::process::id()));
+        // Unique per run: CI's containers share /tmp and reuse process IDs.
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("mango-glsl-{}-{nanos}", std::process::id()));
         if glslang.is_some() {
             std::fs::create_dir_all(&dir).unwrap();
         }
@@ -3376,8 +3378,14 @@ mod tests {
                         let file = dir.join(format!("{name}-{}-{version}.{stage}", ep.name));
                         std::fs::write(&file, &out).unwrap();
                         let run = std::process::Command::new(tool).arg(&file).output().unwrap();
-                        assert!(run.status.success(), "{what}: glslang refuses it:
-{}", String::from_utf8_lossy(&run.stdout));
+                        assert!(
+                            run.status.success(),
+                            "{what}: glslang refuses it ({}):
+{}{}",
+                            run.status,
+                            String::from_utf8_lossy(&run.stdout),
+                            String::from_utf8_lossy(&run.stderr)
+                        );
                     }
                     written += 1;
                 }
