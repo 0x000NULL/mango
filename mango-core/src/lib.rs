@@ -171,6 +171,15 @@ impl Gamecube {
         Ok(w.buf)
     }
 
+    /// Before the app goes to the background (CORE-ABI v1.7 rule (j)): pending copies land and
+    /// the renderer keeps in CPU memory what a save needs, so that until the next field runs,
+    /// `save_state` and `load_state` never touch a GPU. An error when the GPU could not be read
+    /// (a save would fail too); it is never a device loss.
+    pub fn suspend(&mut self) -> Result<(), state::StateError> {
+        self.bus.land_all();
+        self.bus.gx.renderer.suspend().map_err(state::StateError::Renderer)
+    }
+
     /// Load a save state. One for another version or game, or that does not parse whole, is
     /// refused and the machine left as it was.
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), state::StateError> {

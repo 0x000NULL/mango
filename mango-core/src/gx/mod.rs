@@ -150,6 +150,14 @@ pub trait Renderer: Send {
     fn load_state(&mut self, _data: &[u8], _ram: &[u8]) -> Result<(), String> {
         Ok(())
     }
+    /// Before the app goes to the background (CORE-ABI v1.7 rule (j)): finish the device's work
+    /// and keep in CPU memory what `save_state` needs, so that until the GP next runs no call
+    /// touches the device (`save_state` and `load_state` included). Called with no copies
+    /// pending (`Gamecube::suspend` lands them first). An error when the device could not be
+    /// read; that is never a device loss.
+    fn suspend(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// The renderer that draws nothing.

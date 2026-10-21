@@ -626,6 +626,11 @@ pub struct GpuRenderer {
     pub sync_frames: bool,
     jobs: Vec<FrameJob>,
     last_frame: Option<(u32, u32, Vec<u8>)>,
+    /// Suspended (`Renderer::suspend`): the renderer's state in CPU memory, as `gpu_save_state`
+    /// wrote it, until the GP next runs; and whether a load replaced it (then the device takes
+    /// it when the GP runs again).
+    suspended: Option<Vec<u8>>,
+    reload: bool,
     /// Diagnostics.
     pub draws: u64,
     pub texture_uploads: u64,
@@ -1137,6 +1142,8 @@ impl GpuRenderer {
             sync_frames: false,
             jobs: Vec::new(),
             last_frame: None,
+            suspended: None,
+            reload: false,
             draws: 0,
             texture_uploads: 0,
             copies: 0,
@@ -2539,6 +2546,24 @@ impl GpuRenderer {
         .to_bytes())
     }
 
+    /// Whether the renderer is suspended (`Renderer::suspend`): no call touches the device
+    /// until the GP next runs.
+    pub fn is_suspended(&self) -> bool {
+        self.suspended.is_some()
+    }
+
+    /// The GP runs again after `suspend`: the device takes a state loaded meanwhile (its upload
+    /// was deferred); otherwise the device still holds what it had. A load the device cannot
+    /// take is reported and leaves the device's own state.
+    fn wake(&mut self, ram: &[u8]) {
+        let Some(state) = self.suspended.take() else { return };
+        if std::mem::take(&mut self.reload)
+            && let Err(e) = self.gpu_load_state(&state, ram)
+        {
+            eprintln!("mango-gpu: the state loaded while suspended did not reach the device: {e}");
+        }
+    }
+
     /// `gpu_save_state`'s bytes back: the EFB drawn from them at the render scale, the side
     /// state, and the XFB pool rebuilt from the pictures (resampled to this scale), each entry
     /// checked against the loaded RAM as a copy is. Nothing recorded before survives.
@@ -3130,6 +3155,7 @@ impl Renderer for GpuRenderer {
     }
 
     fn land(&mut self, ram: &mut [u8], from: u32, len: u32) {
+        self.wake(ram);
         if self.lost().is_some() {
             return self.settle(ram);
         }
@@ -3137,6 +3163,7 @@ impl Renderer for GpuRenderer {
     }
 
     fn end_field(&mut self, ram: &mut [u8]) {
+        self.wake(ram);
         if self.lost().is_some() {
             return self.settle(ram);
         }
@@ -3146,6 +3173,7 @@ impl Renderer for GpuRenderer {
     }
 
     fn draw(&mut self, state: &GxState, ram: &mut [u8], prim: Primitive, vertices: &[Vertex]) {
+        self.wake(ram);
         if self.lost().is_some() && !self.pending.is_empty() {
             self.settle(ram);
         }
@@ -3156,6 +3184,7 @@ impl Renderer for GpuRenderer {
     }
 
     fn efb_copy(&mut self, state: &GxState, ram: &mut [u8]) {
+        self.wake(ram);
         if self.lost().is_some() && !self.pending.is_empty() {
             self.settle(ram);
         }
@@ -3170,6 +3199,9 @@ impl Renderer for GpuRenderer {
     }
 
     fn save_state(&mut self) -> Result<Vec<u8>, String> {
+        if let Some(s) = &self.suspended {
+            return Ok(s.clone());
+        }
         if let Some(sw) = self.fallen_back() {
             return sw.save_state();
         }
@@ -3177,10 +3209,29 @@ impl Renderer for GpuRenderer {
     }
 
     fn load_state(&mut self, data: &[u8], ram: &[u8]) -> Result<(), String> {
+        if self.suspended.is_some() {
+            // Checked now, taken by the device when the GP runs again (`wake`).
+            if !data.is_empty() {
+                mango_core::gx::rstate::RendererState::from_bytes(data, EFB_WIDTH as u32, EFB_HEIGHT as u32).map_err(|e| e.to_string())?;
+            }
+            self.suspended = Some(data.to_vec());
+            self.reload = true;
+            return Ok(());
+        }
         if let Some(sw) = self.fallen_back() {
             return sw.load_state(data, ram);
         }
         self.gpu_load_state(data, ram)
+    }
+
+    fn suspend(&mut self) -> Result<(), String> {
+        if self.suspended.is_some() || self.fallen_back().is_some() {
+            return Ok(());
+        }
+        let state = self.gpu_save_state()?;
+        self.suspended = Some(state);
+        self.reload = false;
+        Ok(())
     }
 
     fn ram_written(&mut self, pages: &[u32]) {
@@ -3202,6 +3253,7 @@ impl Renderer for GpuRenderer {
     }
 
     fn bp_written(&mut self, state: &GxState, ram: &mut [u8], reg: u8) {
+        self.wake(ram);
         if self.lost().is_some() && !self.pending.is_empty() {
             self.settle(ram);
         }
@@ -3212,6 +3264,7 @@ impl Renderer for GpuRenderer {
     }
 
     fn frame(&mut self, layout: &ScanLayout, ram: &mut [u8]) -> Option<(u32, u32, Vec<u8>)> {
+        self.wake(ram);
         if let Some(sw) = self.fallen_back() {
             return sw.frame(layout, ram);
         }

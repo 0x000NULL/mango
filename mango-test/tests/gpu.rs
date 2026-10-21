@@ -487,6 +487,59 @@ fn a_failed_readback_refuses_the_state() {
     run_field(&mut gc, &[]).unwrap();
 }
 
+/// CORE-ABI v1.7 rule (j): after `suspend`, saves and loads never touch the GPU. With the device
+/// destroyed right after suspending, a save is still the pre-suspend save byte for byte, and a
+/// state loaded meanwhile saves back as itself (the machine as it now is, not the suspended
+/// copy). Without the destroy, a state loaded while suspended reaches the GPU when the next field
+/// runs: the fields after it are those of the same state loaded normally, and the GPU never gave
+/// up.
+#[test]
+fn suspended_saves_and_loads_never_touch_the_gpu() {
+    if !gpu() {
+        return;
+    }
+    let path = repo_root().join("tests/roms/bin/gxtest3.iso");
+    let open = || {
+        let mut r = mango_gpu::GpuRenderer::new().unwrap();
+        r.sync_frames = true;
+        r.sync_pipelines = true;
+        let loss = r.device_loss();
+        let mut gc = mango_test::boot(&path).unwrap();
+        gc.bus.gx.renderer = Box::new(r);
+        (gc, loss)
+    };
+    let fields = |gc: &mut mango_core::Gamecube, n: u32| -> Vec<u64> {
+        (0..n)
+            .map(|_| {
+                run_field(gc, &[]).unwrap();
+                frame_hash(&gpu_frame(gc))
+            })
+            .collect()
+    };
+    // No device at all after the suspend.
+    let (mut gc, loss) = open();
+    fields(&mut gc, 10);
+    let at10 = gc.save_state().unwrap();
+    fields(&mut gc, 10);
+    let at20 = gc.save_state().unwrap();
+    gc.suspend().unwrap();
+    loss.trigger();
+    assert!(gc.save_state().unwrap() == at20, "a suspended save is not the pre-suspend save");
+    gc.load_state(&at10).unwrap();
+    assert!(gc.save_state().unwrap() == at10, "a save after a suspended load is not the loaded machine");
+    // The load reaches the GPU when the machine runs again.
+    let (mut gc, loss) = open();
+    fields(&mut gc, 20);
+    gc.suspend().unwrap();
+    gc.load_state(&at10).unwrap();
+    let resumed = fields(&mut gc, 10);
+    assert_eq!(loss.why(), None, "the GPU gave up after a suspend");
+    let (mut fresh, fresh_loss) = open();
+    fresh.load_state(&at10).unwrap();
+    assert_eq!(resumed, fields(&mut fresh, 10), "the fields after a suspended load");
+    assert_eq!(fresh_loss.why(), None);
+}
+
 /// mango-gpu alone writes RAM as mango-sw does: once its pending copies land (texture and XFB
 /// copies alike), every byte of RAM is mango-sw's after 30 fields of each program, on an
 /// `exact` adapter. Elsewhere a copy carries the GPU's own pixels into RAM, so bytes may differ
