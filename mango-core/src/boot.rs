@@ -128,10 +128,10 @@ pub fn ipl_lowmem(bus: &mut Bus, disc_id: &[u8; 0x20], pal: bool) {
     bus.ram_write32(lowmem::SIMULATED_MEMORY_SIZE, MEMORY_SIZE);
     bus.ram_write32(lowmem::BUS_CLOCK, BUS_CLOCK);
     bus.ram_write32(lowmem::CPU_CLOCK, CPU_CLOCK);
-    // The system call vector (YAGCD 4.2.2: 80000C00h). Retail apploaders flush a range with dcbf
-    // and then `sc`, expecting the IPL's handler to finish the cache sync; what that handler
-    // does is not public. Ours is `isync; rfi` (there is no instruction cache to sync). The
-    // game's OS installs its own vectors later. Our choice: CLEAN-ROOM.
+    // The system call vector (YAGCD 4.2.2: 80000C00h). Retail apploaders take a System Call
+    // exception at boot (observed), expecting the IPL's handler, which is not public. Ours is
+    // `isync; rfi`, returning at once (there is no instruction cache to sync). The game's OS
+    // installs its own vectors later. Our choice: CLEAN-ROOM.
     bus.ram_write32(SC_VECTOR, 0x4C00_012C);
     bus.ram_write32(SC_VECTOR + 4, 0x4C00_0064);
 }
