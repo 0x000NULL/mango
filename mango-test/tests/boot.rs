@@ -68,6 +68,23 @@ fn hello_dol_reaches_its_main_loop_with_the_same_picture() {
     assert_eq!(a, b);
 }
 
+/// The debug tools decode opcodes only for our own programs (`own_program`): an image listed in
+/// MANIFEST, never anything else, a copy with one byte changed included.
+#[test]
+fn only_our_programs_count_as_ours() {
+    let root = repo_root();
+    let hello = root.join("tests/roms/bin/hello.iso");
+    assert!(mango_test::own_program(&hello));
+    assert!(!mango_test::own_program(&root.join("Cargo.toml")));
+    let mut data = std::fs::read(&hello).unwrap();
+    data[0x100] ^= 1;
+    let copy = std::env::temp_dir().join(format!("mango-own-{}.iso", std::process::id()));
+    std::fs::write(&copy, &data).unwrap();
+    let ours = mango_test::own_program(&copy);
+    let _ = std::fs::remove_file(&copy);
+    assert!(!ours, "a changed copy of hello.iso");
+}
+
 #[test]
 fn own_programs_are_current() {
     let root = repo_root();
@@ -78,7 +95,7 @@ fn own_programs_are_current() {
         let (sha, path) = line.split_once(' ').unwrap();
         let path = path.trim_start_matches([' ', '*']);
         let data = std::fs::read(root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
-        assert_eq!(sha1(&data), sha, "{path} changed since tests/roms/bin was built: run scripts/build-test-roms.sh");
+        assert_eq!(mango_test::sha1(&data), sha, "{path} changed since tests/roms/bin was built: run scripts/build-test-roms.sh");
         listed.push(path.to_string());
     }
     let mut stack = vec![root.join("tests/roms")];
@@ -98,44 +115,4 @@ fn own_programs_are_current() {
     for out in ["tests/roms/bin/hello.dol", "tests/roms/bin/hello.iso"] {
         assert!(listed.iter().any(|l| l == out), "{out} missing from MANIFEST");
     }
-}
-
-/// SHA-1 (FIPS 180-4), for the MANIFEST check.
-fn sha1(data: &[u8]) -> String {
-    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
-    let mut msg = data.to_vec();
-    let bits = (data.len() as u64) * 8;
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bits.to_be_bytes());
-    for block in msg.chunks(64) {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = h;
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | (!b & d), 0x5A82_7999),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                _ => (b ^ c ^ d, 0xCA62_C1D6),
-            };
-            let t = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = t;
-        }
-        for (x, y) in h.iter_mut().zip([a, b, c, d, e]) {
-            *x = x.wrapping_add(y);
-        }
-    }
-    h.iter().map(|x| format!("{x:08x}")).collect()
 }

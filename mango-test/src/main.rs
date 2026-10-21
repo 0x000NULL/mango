@@ -28,7 +28,8 @@ struct Args {
     /// Print what the boot did (apploader, reads, report lines).
     #[arg(long)]
     boot: bool,
-    /// Print the first N instructions executed after boot (pc and opcode).
+    /// Print the first N instructions executed after boot: pc and lr, and the opcode word only
+    /// for our own programs (a title's code is never decoded; CLEAN-ROOM, 2026-10-21).
     #[arg(long, default_value_t = 0)]
     trace: u32,
     /// Hold buttons on port 1: FIELD:BUTTONS[:LEN], e.g. 300:A or 900:START:10 (repeatable).
@@ -86,10 +87,14 @@ fn run() -> Result<bool> {
         }
         println!("entry {:08x}", b.entry);
     }
+    let own = args.trace > 0 && mango_test::own_program(&args.image);
     for _ in 0..args.trace {
         let pc = gc.cpu.pc;
-        let op = gc.bus.read32(pc & 0x01FF_FFFF);
-        println!("{pc:08x}  {op:08x}");
+        if own {
+            println!("{pc:08x}  {:08x}", gc.bus.read32(pc & 0x01FF_FFFF));
+        } else {
+            println!("{pc:08x}  lr {:08x}", gc.cpu.lr);
+        }
         if let Err(h) = gc.cpu.step(&mut gc.bus) {
             anyhow::bail!("the CPU stopped: {h:?}");
         }

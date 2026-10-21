@@ -1,8 +1,9 @@
 //! Where a title went before the CPU stopped: `lastpc <image> <from-field> [ram-dump]` runs the
 //! image to `from-field`, then one instruction at a time (the reference interpreter, as
-//! `Gamecube::run_frame` steps the lines) until the CPU stops, and prints the last 256
-//! instructions (pc, opcode, lr) and the registers; with a path, it also writes RAM there. It
-//! reads only the emulated machine; its output about titles stays out of git.
+//! `Gamecube::run_frame` steps the lines) until the CPU stops, and prints the last 256 PCs (with
+//! lr) and the registers; with a path, it also writes RAM there. It reads only the emulated
+//! machine's state, never its code: no opcode words (CLEAN-ROOM, 2026-10-21). Its output about
+//! titles stays out of git.
 
 use mango_test::{boot, run_field};
 use std::collections::VecDeque;
@@ -16,7 +17,7 @@ fn main() -> anyhow::Result<()> {
     while gc.fields < from {
         run_field(&mut gc, &[])?;
     }
-    let mut last: VecDeque<(u32, u32, u32)> = VecDeque::with_capacity(256);
+    let mut last: VecDeque<(u32, u32)> = VecDeque::with_capacity(256);
     let halt = loop {
         let cpl = gc.bus.vi.cycles_per_line();
         let next = (gc.cpu.cycles / cpl + 1) * cpl;
@@ -26,7 +27,7 @@ fn main() -> anyhow::Result<()> {
             if last.len() == 256 {
                 last.pop_front();
             }
-            last.push_back((pc, gc.bus.read32(pc & 0x01FF_FFFF), gc.cpu.lr));
+            last.push_back((pc, gc.cpu.lr));
             if let Err(h) = gc.cpu.run(&mut gc.bus, gc.cpu.cycles + 1) {
                 stopped = Some(h);
                 break;
@@ -47,8 +48,8 @@ fn main() -> anyhow::Result<()> {
         }
     };
     println!("field {}: the CPU stopped: {halt:?}", gc.fields);
-    for (pc, op, lr) in &last {
-        println!("{pc:08x}  {op:08x}  lr {lr:08x}");
+    for (pc, lr) in &last {
+        println!("{pc:08x}  lr {lr:08x}");
     }
     let c = &gc.cpu;
     println!("pc {:08x} lr {:08x} ctr {:08x} msr {:08x} srr0 {:08x} srr1 {:08x}", c.pc, c.lr, c.ctr, c.msr, c.srr0, c.srr1);
