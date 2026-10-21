@@ -80,6 +80,17 @@ fn note(core: *mut FbCore) -> String {
     String::from_utf8_lossy(&buf[..n.min(511)]).into_owned()
 }
 
+/// A state split at its last section, RNDR (the renderer's part): the machine before it, and the
+/// renderer's state parsed.
+fn split(state: &[u8]) -> (&[u8], mango_core::gx::rstate::RendererState) {
+    let at = (0..state.len().saturating_sub(8))
+        .rev()
+        .find(|&i| &state[i..i + 4] == b"RNDR" && u32::from_le_bytes(state[i + 4..i + 8].try_into().unwrap()) as usize == state.len() - i - 8)
+        .expect("a RNDR section ends the state");
+    let r = mango_core::gx::rstate::RendererState::from_bytes(&state[at + 8..], 640, 528).expect("the renderer's state parses");
+    (&state[..at], r)
+}
+
 fn software(core: *mut FbCore) {
     assert_eq!(unsafe { fb_mango_set_renderer(core, FB_MANGO_RENDERER_SOFTWARE) }, FbStatus::Ok);
 }
@@ -179,6 +190,7 @@ fn states_round_trip_on_mango_sw() {
     let at30 = save(core);
 
     assert_eq!(unsafe { fb_mango_state_load(core, at20.as_ptr(), at20.len()) }, FbStatus::Ok);
+    assert_eq!(save(core), at20, "a save right after a load gives the loaded state back");
     run(core, 10);
     assert_eq!(picture(core), want);
     assert_eq!(save(core), at30);
@@ -271,4 +283,40 @@ fn gpu_suspend_makes_no_gpu_call() {
     assert_ne!(s.active, FB_MANGO_RENDERER_SOFTWARE, "{}", note(core));
     assert_eq!(s.fell_back, 0);
     unsafe { fb_mango_destroy(core) };
+}
+
+/// A state saved on the GPU, loaded on mango-sw and saved again at once: the machine (every
+/// section before RNDR) comes back byte for byte, and so does the renderer's part except the XFB
+/// pictures the GPU holds itself (mango-sw keeps the XFB in RAM: it has none to save). On the GPU
+/// the whole state comes back. android-a6's probe row at d5e8e1e (saveBackIdentical).
+#[test]
+fn gpu_states_save_back_on_either_renderer() {
+    if std::env::var("MANGO_GPU").as_deref() != Ok("1") {
+        eprintln!("skipped: MANGO_GPU=1 runs it on a GPU");
+        return;
+    }
+    let img = image("gxtest3.iso");
+    let gpu = create(&img);
+    run(gpu, 10);
+    let on_gpu = save(gpu);
+    unsafe { fb_mango_destroy(gpu) };
+
+    let again = create(&img);
+    run(again, 1);
+    assert_eq!(unsafe { fb_mango_state_load(again, on_gpu.as_ptr(), on_gpu.len()) }, FbStatus::Ok);
+    assert_eq!(save(again), on_gpu, "GPU to GPU: the whole state");
+    unsafe { fb_mango_destroy(again) };
+
+    let sw = create(&img);
+    software(sw);
+    run(sw, 1);
+    assert_eq!(unsafe { fb_mango_state_load(sw, on_gpu.as_ptr(), on_gpu.len()) }, FbStatus::Ok);
+    let back = save(sw);
+    let ((machine, mut want), (machine_back, got)) = (split(&on_gpu), split(&back));
+    assert!(machine == machine_back, "GPU to mango-sw: the machine byte for byte ({} and {} bytes)", machine.len(), machine_back.len());
+    eprintln!("the GPU state's XFB pictures: {}; mango-sw's: {}", want.xfb.len(), got.xfb.len());
+    assert!(got.xfb.is_empty());
+    want.xfb.clear();
+    assert!(want == got, "GPU to mango-sw: the renderer's part but the XFB pictures");
+    unsafe { fb_mango_destroy(sw) };
 }
