@@ -43,7 +43,8 @@ impl CisoSource {
             }
         }
         if next > inner.size() {
-            return Err(DiscError::BadCiso("file shorter than its block map"));
+            // A truncated file, not a malformed one: an I/O error (CORE-ABI's FB_ERR_IO).
+            return Err(DiscError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "CISO file shorter than its block map")));
         }
         Ok(CisoSource { inner, block_size, blocks })
     }

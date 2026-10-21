@@ -5,7 +5,9 @@
 //! commands (the stream, `stream`), E3h stop motor. Anything else is a
 //! device error with "invalid command" (052000h). Our choices (CLEAN-ROOM): a command completes
 //! after 50 us plus its length at 3 MB/s (deterministic, and a load takes about as long as on the
-//! drive); the inquiry reply is all zeros; the cover is always closed.
+//! drive); the inquiry reply is all zeros. The cover (DICVR bit 0, 1 = open) is closed unless the
+//! host opens it to change discs (`set_cover`); while it is open every read fails with "cover
+//! opened" (status 01h) and the drive's audio stream reads nothing.
 
 use crate::disc::Disc;
 
@@ -26,6 +28,7 @@ pub mod sr {
 
 /// DICVR bits.
 mod cvr {
+    pub const OPEN: u32 = 1 << 0;
     pub const CVRINTMASK: u32 = 1 << 1;
     pub const CVRINT: u32 = 1 << 2;
 }
@@ -37,6 +40,8 @@ const ERR_INVALID_COMMAND: u32 = 0x05_2000;
 const ERR_OUT_OF_RANGE: u32 = 0x05_2100;
 /// "No disc" (03h) with "medium not present" (023A00h).
 const ERR_NO_DISC: u32 = 0x0302_3A00;
+/// "Cover opened" (01h) with "medium not present" (023A00h).
+const ERR_COVER_OPEN: u32 = 0x0102_3A00;
 
 /// CPU cycles of command overhead (50 us at 486 MHz) and per byte (3 MB/s).
 const LATENCY_CYCLES: u64 = 486_000_000 / 20_000;
@@ -103,7 +108,7 @@ impl Di {
             }
             0x04 => {
                 let status = self.cvr & cvr::CVRINT & !v;
-                self.cvr = (v & cvr::CVRINTMASK) | status;
+                self.cvr = (v & cvr::CVRINTMASK) | status | (self.cvr & cvr::OPEN);
             }
             0x08 => self.cmd[0] = v,
             0x0C => self.cmd[1] = v,
@@ -120,6 +125,18 @@ impl Di {
             0x20 => self.imm = v,
             _ => {}
         }
+    }
+
+    /// Opens or closes the cover (a disc change, CORE-ABI v1.3's swap), raising CVRINT when it
+    /// moves.
+    pub fn set_cover(&mut self, open: bool) {
+        if self.cover_open() != open {
+            self.cvr = (self.cvr & !cvr::OPEN) | open as u32 | cvr::CVRINT;
+        }
+    }
+
+    pub fn cover_open(&self) -> bool {
+        self.cvr & cvr::OPEN != 0
     }
 
     /// The RAM a command completing at `now` may write (its DMA buffer), for gx::pending.
@@ -191,6 +208,10 @@ impl Di {
     }
 
     fn dma_from_disc(&mut self, off: u64, len: u32, ram: &mut [u8]) -> bool {
+        if self.cover_open() {
+            self.error = ERR_COVER_OPEN;
+            return false;
+        }
         let Some(disc) = self.disc.as_mut() else {
             self.error = ERR_NO_DISC;
             return false;
@@ -287,6 +308,28 @@ mod tests {
         run(&mut di, &mut ram, [0x7700_0000, 0, 0], 0, 0, 0);
         run(&mut di, &mut ram, [0xE000_0000, 0, 0], 0, 0, 0);
         assert_eq!(di.read32(0x20), ERR_INVALID_COMMAND);
+    }
+
+    #[test]
+    fn the_cover_opens_and_closes() {
+        let mut di = drive();
+        let mut ram = vec![0u8; 0x1000];
+        di.write32(0x04, cvr::CVRINTMASK, 0);
+        di.set_cover(true);
+        assert_eq!(di.read32(0x04) & (cvr::OPEN | cvr::CVRINT), cvr::OPEN | cvr::CVRINT);
+        assert!(di.interrupt());
+        di.write32(0x04, cvr::CVRINTMASK | cvr::CVRINT, 0);
+        assert!(!di.interrupt() && di.cover_open(), "the acknowledge keeps the cover's state");
+        run(&mut di, &mut ram, [0xA800_0040, 0, 0x20], 0x100, 0x20, 2);
+        assert_ne!(di.read32(0x00) & sr::DEINT, 0, "no read with the cover open");
+        run(&mut di, &mut ram, [0xE000_0000, 0, 0], 0, 0, 0);
+        assert_eq!(di.read32(0x20), ERR_COVER_OPEN);
+        di.set_cover(true);
+        assert!(!di.interrupt(), "no change, no interrupt");
+        di.set_cover(false);
+        assert!(di.interrupt() && !di.cover_open());
+        run(&mut di, &mut ram, [0xA800_0040, 0, 0x20], 0x100, 0x20, 2);
+        assert_eq!(&ram[0x100..0x106], b"MNGE01");
     }
 }
 

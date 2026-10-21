@@ -736,8 +736,9 @@ impl Bus {
         self.dsp.pump(self.now, &self.ram, &mut self.audio, rate32);
         // The DVD audio stream, mixed in by time (`stream`).
         let (playing, afr, vr) = (self.ai.stream_playing(), self.ai.stream_32k(), self.ai.volume());
+        let open = self.di.cover_open();
         let disc = &mut self.di.disc;
-        let mut read = |off: u64, buf: &mut [u8]| disc.as_mut().is_some_and(|d| d.read(off, buf).is_ok());
+        let mut read = |off: u64, buf: &mut [u8]| !open && disc.as_mut().is_some_and(|d| d.read(off, buf).is_ok());
         self.stream_out.pump(self.now, playing, afr, vr, &mut self.di.stream, &mut read);
         let made = self.audio.made();
         self.stream_out.mix(&mut self.audio.frames, made);
