@@ -1279,6 +1279,7 @@ dependencies = [
  "clap",
  "mango-core",
  "mango-gpu",
+ "mango-jit",
  "mango-sw",
  "png",
  "xxhash-rust",
