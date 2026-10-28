@@ -426,8 +426,12 @@ fn verify(cpu: &mut Cpu, bus: &mut Bus, before: Cpu, now_before: u64, undo: &[(u
         if jit.cycles != cpu.cycles || jit_now != bus.now {
             diff += &format!(" cycles {}/{} now {}/{}", jit.cycles, cpu.cycles, jit_now, bus.now);
         }
-        let words: Vec<String> = ops.iter().map(|o| format!("{o:08x}")).collect();
-        panic!("JIT_CHECK: the block at {block_pc:08x} [{}] differs from the interpreter (jit/interp):{diff}", words.join(" "));
+        // The block's PC, its length and the differences only: never its instructions, which on a
+        // title would be a disassembly (CLEAN-ROOM, 2026-10-21).
+        panic!(
+            "JIT_CHECK: the block at {block_pc:08x} ({} instructions, {n} run) differs from the interpreter (jit/interp):{diff}",
+            ops.len()
+        );
     }
 }
 
