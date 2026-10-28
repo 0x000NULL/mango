@@ -4,13 +4,13 @@
 //!
 //! - `time`: ms a field and guest instructions a field (`Gamecube::run_frame`, the real loop).
 //! - `hist`: the same fields stepped one instruction at a time from here, counting each PC: the
-//!   hottest PCs, the primary opcodes, and the loops (a backward branch and its body) with their
-//!   share of every instruction, the ceiling an idle-loop fast path could reach.
+//!   hottest PCs, and the loops (a backward jump of the PC and the PCs it spans) with their share
+//!   of every instruction, the ceiling an idle-loop fast path could reach.
 //! - `lite N`: an inexact ceiling for the per-instruction overhead. `Cpu::step` (the devices'
 //!   tick, the interrupt line, the BAT fetch translation) runs every Nth instruction only; the
 //!   others fetch through a translation cached per 4 KB page and call `execute_one`. The guest
-//!   diverges, so only the time means anything. With `IDLE`, both ceilings at once.
-//! - `step`: `time` stepped one instruction at a time from here (with `IDLE`, below).
+//!   diverges, so only the time means anything.
+//! - `step`: `time` stepped one instruction at a time from here.
 //! - `split`: sampled timing of the step's parts (`split` below).
 //! - `sw` as the last argument keeps mango-sw behind the GPU instead of no renderer.
 //!
@@ -18,7 +18,10 @@
 //! `PNG=out.png` writes the last frame, `SHOTS=<prefix>:<every>` one every so many fields before
 //! the measured ones (with `sw`; no renderer leaves the XFB unwritten).
 //! `WARM=fast` runs the fields before the measured ones on `Cpu::run_fast` (the same machine).
-//! `IDLE=80307ef4:3` skips a spin loop in `step`, `hist`, `split` and `lite` (`Idle`).
+//!
+//! A title's code is never decoded here: PCs are locations only, and no instruction word is read
+//! or printed (CLEAN-ROOM Exposures, 2026-10-28; that day retired the opcode histogram, the
+//! opcode classes in `split` and the `IDLE` spin-loop skip, which decoded the loop's load).
 
 use mango_core::Gamecube;
 use mango_core::bus::Bus;
@@ -46,78 +49,6 @@ fn field_with(gc: &mut Gamecube, run: &mut impl FnMut(&mut Cpu, &mut Bus, u64) -
     }
 }
 
-/// The instruction at a physical address, if it is RAM.
-fn word(bus: &Bus, pa: u32) -> u32 {
-    if bus.is_memory(pa) && (pa as usize) + 4 <= bus.ram.len() { bus.ram_read32(pa) } else { 0 }
-}
-
-/// A short name for an opcode: the primary, and the extended field where there is one.
-fn class(op: u32) -> String {
-    let p = op >> 26;
-    match p {
-        4 => format!("p4/{}", (op >> 1) & 0x1F),
-        19 | 31 | 63 => format!("p{p}/{}", (op >> 1) & 0x3FF),
-        59 => format!("p59/{}", (op >> 1) & 0x1F),
-        _ => format!("p{p}"),
-    }
-}
-
-/// The target of a relative branch (b, bc) at `pc`, if `op` is one and it goes backwards.
-fn back_target(pc: u32, op: u32) -> Option<u32> {
-    let disp = match op >> 26 {
-        18 if op & 2 == 0 => ((op & 0x03FF_FFFC) << 6) as i32 >> 6,
-        16 if op & 2 == 0 => (op & 0xFFFC) as u16 as i16 as i32,
-        _ => return None,
-    };
-    (disp <= 0).then(|| pc.wrapping_add(disp as u32))
-}
-
-/// The ceiling of skipping one spin loop (`IDLE=<pc hex>:<length>`, `step`/`hist`/`split`): at
-/// its head, while the word it polls is zero, the clock jumps by whole iterations to the line's
-/// end or the decrementer, whichever is first. Inexact (a device deadline in between is late), so
-/// only the time means anything.
-struct Idle {
-    head: Option<(u32, u64)>,
-    skipped: u64,
-}
-
-impl Idle {
-    fn from_env() -> anyhow::Result<Idle> {
-        let head = match std::env::var("IDLE") {
-            Ok(v) => {
-                let (pc, len) = v.split_once(':').unwrap_or((&v, "3"));
-                Some((u32::from_str_radix(pc, 16)?, len.parse()?))
-            }
-            Err(_) => None,
-        };
-        Ok(Idle { head, skipped: 0 })
-    }
-
-    #[inline]
-    fn skip(&mut self, cpu: &mut Cpu, bus: &mut Bus, until: u64) {
-        if let Some((head, len)) = self.head {
-            if cpu.pc == head && spinning(cpu, bus) {
-                let n = (until.min(cpu.next_event()).saturating_sub(cpu.cycles + 1) / len) * len;
-                cpu.cycles += n;
-                self.skipped += n;
-            }
-        }
-    }
-}
-
-/// At a spin loop's head (`lwz rD,d(rA)`): whether the word it loads is still zero.
-fn spinning(cpu: &Cpu, bus: &mut Bus) -> bool {
-    let mut c = cpu.clone();
-    let Ok(pa) = c.translate_fetch(bus, cpu.pc) else { return false };
-    let op = word(bus, pa);
-    if op >> 26 != 32 {
-        return false;
-    }
-    let ra = ((op >> 16) & 31) as usize;
-    let ea = if ra == 0 { 0 } else { cpu.gpr[ra] }.wrapping_add(op as u16 as i16 as i32 as u32);
-    c.translate_data(bus, ea, false).is_ok_and(|pa| bus.is_memory(pa) && word(bus, pa) == 0)
-}
-
 #[cfg(target_arch = "x86_64")]
 fn tsc() -> u64 {
     // SAFETY: rdtsc has no preconditions on x86-64.
@@ -127,8 +58,8 @@ fn tsc() -> u64 {
 /// Sampled timing of `Cpu::step`'s parts: about one instruction in 64 (a random gap, so loops
 /// do not alias) has its device tick and interrupt line, and its fetch translation, run once
 /// more and timed alone (both are idempotent here), then the step itself is timed. The step's
-/// time is split by opcode class, and by whether it fed the GX FIFO.
-fn split(gc: &mut Gamecube, measured: u32, idle: &mut Idle) -> anyhow::Result<()> {
+/// time is split by whether it fed the GX FIFO or took an exception.
+fn split(gc: &mut Gamecube, measured: u32) -> anyhow::Result<()> {
     #[derive(Default)]
     struct Acc {
         n: u64,
@@ -141,7 +72,6 @@ fn split(gc: &mut Gamecube, measured: u32, idle: &mut Idle) -> anyhow::Result<()
         gx: u64,
         exc_n: u64,
         exc: u64,
-        class: HashMap<String, (u64, u64)>,
     }
     let mut acc = Acc::default();
     let mut rng = 0x9E37_79B9_7F4A_7C15u64;
@@ -150,7 +80,6 @@ fn split(gc: &mut Gamecube, measured: u32, idle: &mut Idle) -> anyhow::Result<()
     for _ in 0..measured {
         field_with(gc, &mut |cpu, bus, until| {
             while cpu.cycles < until {
-                idle.skip(cpu, bus, until);
                 if cpu.cycles < next {
                     cpu.step(bus)?;
                     continue;
@@ -171,7 +100,7 @@ fn split(gc: &mut Gamecube, measured: u32, idle: &mut Idle) -> anyhow::Result<()
                 bus.tick();
                 let _ = bus.interrupt_line();
                 let b = tsc();
-                let op = cpu.clone().translate_fetch(bus, cpu.pc).ok().map(|pa| word(bus, pa));
+                let _ = cpu.clone().translate_fetch(bus, cpu.pc);
                 let c = tsc();
                 let (fifo, exc) = (bus.gx_fifo_bytes, cpu.exception_counts.iter().sum::<u64>());
                 let d = tsc();
@@ -187,10 +116,6 @@ fn split(gc: &mut Gamecube, measured: u32, idle: &mut Idle) -> anyhow::Result<()
                 } else if cpu.exception_counts.iter().sum::<u64>() != exc {
                     acc.exc_n += 1;
                     acc.exc += e - d;
-                } else if let Some(op) = op {
-                    let s = acc.class.entry(class(op)).or_default();
-                    s.0 += 1;
-                    s.1 += e - d;
                 }
             }
             Ok(())
@@ -218,12 +143,6 @@ fn split(gc: &mut Gamecube, measured: u32, idle: &mut Idle) -> anyhow::Result<()
         share(acc.gx)
     );
     println!("  steps that took an exception: {}, {:.1} ns each, {:.1}% of step time", acc.exc_n, ns(acc.exc, acc.exc_n), share(acc.exc));
-    let mut cl: Vec<_> = acc.class.iter().collect();
-    cl.sort_by(|a, b| b.1.1.cmp(&a.1.1));
-    println!("  by opcode (share of step time, ns each, share of samples):");
-    for (c, (n, t)) in cl.iter().take(30) {
-        println!("    {c:>10} {:5.2}% {:7.1} ns {:5.2}%", share(*t), ns(*t, *n), 100.0 * *n as f64 / acc.n as f64);
-    }
     Ok(())
 }
 
@@ -241,7 +160,6 @@ fn main() -> anyhow::Result<()> {
         Ok(p) => p.split(',').map(str::parse).collect::<anyhow::Result<_>>()?,
         Err(_) => Vec::new(),
     };
-    let mut idle = Idle::from_env()?;
     // The engines run the same machine, so the fields before the measured ones may run on the
     // fast loop whatever MANGO_ENGINE measures.
     let measured_engine = gc.engine;
@@ -268,25 +186,30 @@ fn main() -> anyhow::Result<()> {
         }
         "hist" => {
             let mut pcs: HashMap<u32, u64> = HashMap::new();
+            // (from, to) -> times: each step that moved the PC backwards, at most 1 KB, without
+            // taking an exception (a vector is not a loop).
+            let mut back: HashMap<(u32, u32), u64> = HashMap::new();
             for _ in 0..measured {
                 field_with(&mut gc, &mut |cpu, bus, until| {
                     while cpu.cycles < until {
-                        idle.skip(cpu, bus, until);
-                        *pcs.entry(cpu.pc).or_default() += 1;
+                        let (pc, exc) = (cpu.pc, cpu.exception_counts.iter().sum::<u64>());
+                        *pcs.entry(pc).or_default() += 1;
                         cpu.step(bus)?;
+                        if cpu.pc <= pc && pc - cpu.pc <= 0x400 && cpu.exception_counts.iter().sum::<u64>() == exc {
+                            *back.entry((pc, cpu.pc)).or_default() += 1;
+                        }
                     }
                     Ok(())
                 })
                 .map_err(|h| anyhow::anyhow!("{h:x?}"))?;
             }
-            report_hist(&mut gc, &pcs);
+            report_hist(&pcs, &back);
         }
-        "split" => split(&mut gc, measured, &mut idle)?,
+        "split" => split(&mut gc, measured)?,
         "step" => {
             for _ in 0..measured {
                 field_with(&mut gc, &mut |cpu, bus, until| {
                     while cpu.cycles < until {
-                        idle.skip(cpu, bus, until);
                         cpu.step(bus)?;
                     }
                     Ok(())
@@ -298,12 +221,11 @@ fn main() -> anyhow::Result<()> {
             let n: u64 = a.get(5).and_then(|s| s.parse().ok()).unwrap_or(32);
             // (msr, page) -> physical page of the last fetch translation.
             let mut page: Option<(u32, u32, u32)> = None;
-            // A count, not the clock: the idle skip jumps the clock past multiples of n.
+            // A count of instructions, not the clock.
             let mut count = 0u64;
             for _ in 0..measured {
                 field_with(&mut gc, &mut |cpu, bus, until| {
                     while cpu.cycles < until {
-                        idle.skip(cpu, bus, until);
                         count += 1;
                         if count % n == 0 {
                             cpu.step(bus)?;
@@ -349,9 +271,6 @@ fn main() -> anyhow::Result<()> {
         instr as f64 / el.as_secs_f64() / 1e6,
         el.as_secs_f64() * 1e9 / instr as f64
     );
-    if idle.head.is_some() {
-        println!("idle: skipped {:.2} M instructions a field", idle.skipped as f64 / measured as f64 / 1e6);
-    }
     let x: Vec<String> = (0..32)
         .filter(|&v| gc.cpu.exception_counts[v] != x0[v])
         .map(|v| format!("{:03X}h {:.1}", v << 8, (gc.cpu.exception_counts[v] - x0[v]) as f64 / measured as f64))
@@ -365,61 +284,26 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn report_hist(gc: &mut Gamecube, pcs: &HashMap<u32, u64>) {
+fn report_hist(pcs: &HashMap<u32, u64>, back: &HashMap<(u32, u32), u64>) {
     let total: u64 = pcs.values().sum();
     let pct = |n: u64| 100.0 * n as f64 / total as f64;
-    // Fetch words through the CPU's own translation with MSR[IR] set (the field may end inside
-    // a handler), from a copy each time (an ISI changes the MSR); a PC it no longer maps falls
-    // back to the usual 80000000h/C0000000h BATs.
-    let mut fetch = |pc: u32| {
-        let mut cpu = gc.cpu.clone();
-        cpu.msr |= mango_core::cpu::msr::IR;
-        let pa = cpu.translate_fetch(&mut gc.bus, pc).unwrap_or(pc & 0x3FFF_FFFF);
-        word(&gc.bus, pa)
-    };
-    let words: HashMap<u32, u32> = pcs.keys().map(|&pc| (pc, fetch(pc))).collect();
-
     println!("{} distinct PCs, {total} instructions", pcs.len());
-    let mut by_class: HashMap<String, u64> = HashMap::new();
-    for (pc, n) in pcs {
-        *by_class.entry(class(words[pc])).or_default() += n;
-    }
-    let mut classes: Vec<_> = by_class.into_iter().collect();
-    classes.sort_by(|a, b| b.1.cmp(&a.1));
-    println!("opcodes:");
-    for (c, n) in classes.iter().take(40) {
-        println!("  {c:>10} {:5.2}%", pct(*n));
-    }
 
-    // Loops: each backward branch executed, its body [target, branch].
-    let mut loops: Vec<(u32, u32, u64, u64)> = Vec::new();
-    for (&pc, &n) in pcs {
-        if let Some(t) = back_target(pc, words[&pc]) {
-            if pc.wrapping_sub(t) <= 0x400 {
-                let body: u64 = (t..=pc).step_by(4).map(|p| pcs.get(&p).copied().unwrap_or(0)).sum();
-                loops.push((t, pc, n, body));
-            }
-        }
-    }
+    // Loops: each backward jump of the PC, its body the PCs from where it lands to where it left.
+    let mut loops: Vec<(u32, u32, u64, u64)> = back
+        .iter()
+        .map(|(&(from, to), &n)| (to, from, n, (to..=from).step_by(4).map(|p| pcs.get(&p).copied().unwrap_or(0)).sum()))
+        .collect();
     loops.sort_by(|a, b| b.3.cmp(&a.3));
-    println!("loops (target..branch, times the branch ran, share of all instructions in the body):");
+    println!("loops (target..from, times the PC jumped back, share of all instructions in the body):");
     for &(t, b, n, body) in loops.iter().take(12) {
         println!("  {t:08x}..{b:08x} {n:>10} {:5.2}%", pct(body));
-        if b.wrapping_sub(t) <= 0x40 {
-            for p in (t..=b).step_by(4) {
-                println!(
-                    "      {p:08x}: {:08x} x{}",
-                    words.get(&p).copied().unwrap_or_else(|| fetch(p)),
-                    pcs.get(&p).copied().unwrap_or(0)
-                );
-            }
-        }
     }
 
     let mut hot: Vec<_> = pcs.iter().collect();
     hot.sort_by(|a, b| b.1.cmp(a.1));
     println!("hottest PCs:");
     for (pc, n) in hot.iter().take(30) {
-        println!("  {pc:08x}: {:08x} {:5.2}%", words[pc], pct(**n));
+        println!("  {pc:08x} {:5.2}%", pct(**n));
     }
 }

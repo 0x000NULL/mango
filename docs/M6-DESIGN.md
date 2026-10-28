@@ -22,18 +22,17 @@ instruction for everything, emulation and drawing together.
 | Wind Waker, fields 1100-1200 (title, its sailing scene) | ms a field | ns an instruction |
 |---|---|---|
 | `time`: the interpreter as it is (`Gamecube::run_frame`) | 102.7 | 12.7 |
-| `idle`: one spin loop skipped (inexact ceiling) | 62.1 | |
+| `idle`: one spin loop skipped (inexact ceiling; the mode is retired, 2026-10-28) | 62.1 | |
 | `lite 256`: the step's polling every 256th instruction only (inexact ceiling) | 66.9 | 8.2 |
 | both ceilings at once | TBD | |
 
 ### 1. The idle loop is more than half the work
 
-`hist` counts every PC. On both titles the hottest code is the same three-instruction loop, the OS
-idle loop waiting for a flag an interrupt handler sets:
-
-```
-80307ef4-80307efc  Wind Waker's loop (Melee's is at 80349494)
-```
+`hist` counts every PC. On both titles the hottest PCs are one short backward loop in the OS,
+three PCs long, that spins until a word in RAM, which an interrupt handler writes, stops being
+zero: Wind Waker's at 80307EF4h-80307EFCh, Melee's at 80349494h. Observed as runtime data only
+(the PCs, their share of the instructions, the address the loop reads and its value); its
+instructions are not decoded (CLEAN-ROOM Exposures, 2026-10-28).
 
 | Checkpoint | Share of all instructions in the spin |
 |---|---|
@@ -48,8 +47,10 @@ The loop only reads RAM. Nothing it does can change until an interrupt is taken 
 that word, and both happen only at a device deadline, a line start, or the decrementer: all known
 cycles. So it can be skipped **exactly**: jump the clock to the earliest of those, by whole
 iterations, and land on the same instruction the interpreter would be on (one cycle each, so the
-position in the loop is the cycle count mod 3). The registers it writes hold the same
-values every iteration. This is Starfruit's idle fast path (77% of SM64), done generically.
+position in the loop is the cycle count mod 3). Whatever state it writes holds the same values
+every iteration. This is Starfruit's idle fast path (77% of SM64), done generically: the
+engines find such loops by their shape when a block is built (step 2), never by a title's
+address or code.
 
 ### 2. The per-instruction polling is a third of what is left
 
@@ -70,27 +71,27 @@ skipped:
 
 | Kind | Share of step time | ns each (inflated) |
 |---|---|---|
-| integer, branch, CR (addi, cmpi, rlwinm, b, bc, bclr, or, ...) | ~45% | 16-20 |
-| loads and stores (lwz, stw, lfs, stfs, psq_l/st, ...) | ~35% | 24-36 |
 | **steps that fed the GX FIFO** (1.5% of steps) | **12.5%** | **235** |
-| FPU singles (fmuls, fadds, fmadds, ...) | ~6% | 53-62 |
-| paired singles (ps_madd, ps_mul, ps_sum0, ...) | ~6% | 84-108 |
-| exceptions (sc 90 a field, external 4.5, decrementer 0.5) | 0.0% | 44 |
+| exceptions (system call 90 a field, external 4.5, decrementer 0.5) | 0.0% | 44 |
+| every other step | ~87% | |
+
+The table first split the other steps by the kind of instruction; that split was withdrawn on
+2026-10-28 (CLEAN-ROOM Exposures: it decoded title instructions). An instruction mix, where M6
+needs one, comes from our own test programs.
 
 Three conclusions:
-- **FP math goes through softfloat** (exact, in integers) at 50-110 ns. Once the integer work is
-  compiled, Wind Waker's ~300 k FP operations a field would cost several ms on their own. A
-  host-FP fast path that is bit-exact against softfloat, FPSCR included (Starfruit's
-  `Fpu::arith_fast`, fuzzed against the full path), is part of M6, and it speeds the interpreter
-  and iOS too.
+- **FP math goes through softfloat** (exact, in integers). Once the integer work is compiled it
+  would dominate FP-heavy code, so a host-FP fast path that is bit-exact against softfloat,
+  FPSCR included (Starfruit's `Fpu::arith_fast`, fuzzed against the full path), is part of M6,
+  and it speeds the interpreter and iOS too. Its cost is measured on our own programs.
 - **The GX FIFO is ~8 ms a field on the CPU thread with no renderer** (~54 k FIFO stores a field,
   each running the command processor, which copies its chunk into a new Vec: `run_fifo`). That
   is not a CPU-engine cost and no engine removes it. With mango-gpu's ~15 ms of draw setup on the
   same thread (M3), **the GX side alone is over the 16.7 ms budget**. M9's 59.94 fps needs the
   command processor and the renderer's CPU side off the emulation thread, or much cheaper.
   Outside M6's scope (gx is M3/M4's): flagged, not designed here.
-- Loads and stores are a third: their BAT translation (four BATs searched per access) is the
-  fast-memory table's job (below).
+- Every load and store searches four BATs for its translation: the fast-memory table's job
+  (below).
 
 ### The ceilings, and whether the bar is reachable
 
@@ -255,7 +256,8 @@ infinity, a denormal operand or result, another rounding mode, NI, an enabled ex
 single-precision result that rounds twice) takes softfloat. Fuzzed against the full path with
 the TestFloat vectors and random operands, in CI. Paired singles reuse it per slot.
 
-Bar: 2x on the FP instructions' own cost (`split`), and visible on Wind Waker.
+Bar: 2x on the FP instructions' own cost, measured on our own programs (`split`'s timing by
+kind of instruction on title code was withdrawn on 2026-10-28), and visible on Wind Waker.
 
 ## Order, gates and the speed table
 
@@ -263,7 +265,7 @@ Bar: 2x on the FP instructions' own cost (`split`), and visible on Wind Waker.
 2. Step 1 + step 2 on a new `Cpu::run_fast`. Gates as above. (Done: accepted 2026-10-18.)
 3. Step 3: superseded by run_fast (above).
 4. Step 4, the JIT: integer/branch/load/store, then JIT_CHECK, then coverage.
-5. Step 5, the FP fast path: done whether or not the JIT lands first (iOS lives on run_fast + host FP; FP/PS are ~20% of a Melee match; 2026-10-18).
+5. Step 5, the FP fast path: done whether or not the JIT lands first (iOS lives on run_fast + host FP; 2026-10-18; the share of FP and PS instructions in a Melee match given then was withdrawn on 2026-10-28).
 6. The speed table in PROGRESS: interp / run_fast / JIT, ms a field, Wind Waker 1100-1200, Melee
    1800-1900 and in play, hello and cputest; dist, best of two, under the lock on the development PC.
 
