@@ -47,9 +47,9 @@ The loop only reads RAM. Nothing it does can change until an interrupt is taken 
 that word, and both happen only at a device deadline, a line start, or the decrementer: all known
 cycles. So it can be skipped **exactly**: jump the clock to the earliest of those, by whole
 iterations, and land on the same instruction the interpreter would be on (one cycle each, so the
-position in the loop is the cycle count mod 3). Whatever state it writes holds the same values
-every iteration. This is Starfruit's idle fast path (77% of SM64), done generically: the
-engines find such loops by their shape when a block is built (step 2), never by a title's
+position in the loop is the cycle count mod 3). The word it reads stays zero on every pass
+until the one that leaves. This is Starfruit's idle fast path (77% of SM64), done generically:
+the engines find such loops by their shape when a block is built (step 2), never by a title's
 address or code.
 
 ### 2. The per-instruction polling is a third of what is left

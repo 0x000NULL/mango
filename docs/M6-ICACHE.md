@@ -58,8 +58,8 @@ from a shadowed line reads the shadow. Everything else reads RAM, as now.
 - Never evicts. So a line executed once and later overwritten without `icbi` stays stale until
   an invalidate, where the hardware would have refetched it after ~8 other fills in its set.
   That is the case to fear: code loaded over code without `icbi`, which works on the hardware
-  only by eviction. SDK-style loaders do invalidate, F-Zero's included, but we can't prove every
-  title does.
+  only by eviction. SDK-style loaders are expected to invalidate (YAGCD chap. 18 shows the
+  apploader's cache maintenance), but we can't prove every title does.
 - State: a resident bit per line of RAM (96 KB, compressible) and the shadows. Also a version
   bump.
 
