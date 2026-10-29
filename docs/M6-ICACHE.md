@@ -241,13 +241,20 @@ a test that a write by it under a cached line leaves the fetched code old until 
 - `run_fast`'s unpolled loop does the same, with its page's control.
 - The idle-loop analysis reads what a fetch would see, without touching the cache.
 - `icbi` and `mtspr HID0` always run on `step` (`needs_step`).
-- The JIT compiles blocks from what a fetch would see (`Bus::ifetch_peek`). At a block's first
-  instruction and at each line it enters, it calls `icache_line`: the interpreter's fetch of that
-  line through the cache, then a check of the block's words against it. A mismatch (a refill read
-  new bytes) stops the block before that instruction, and the interpreter runs it.
-- A line leaving the cache whose bytes differ from RAM drops the blocks built from it, as a write
-  does.
-- Phase 3 replaces the call with inline code.
+- The JIT compiles blocks from what a fetch would see (`Bus::ifetch_peek`). A line leaving the
+  cache whose bytes differ from RAM drops the blocks built from it, as a write does.
+- So a live block's words are always what a fetch would read:
+  - it was built from them;
+  - a write to an uncached line it came from drops it;
+  - a fill reads RAM, which is what the block was built from;
+  - a line that leaves with bytes other than RAM's drops it;
+  - a store into code ends the block.
+- At a block's first instruction and at each line it enters, the block only keeps the cache in
+  step (phase 3, inline). If the line is the cache's last one, nothing changes, so it does nothing
+  (one load and a compare). Otherwise it calls `icache_line`, the interpreter's fetch of that line.
+  Under JIT_CHECK that call also asserts the block's words are what the fetch reads.
+- Phase 2 called `icache_line` every time and compared the words, stopping the block on a
+  mismatch. That never happens, by the above.
 - JIT_CHECK journals each cache set a block changes, undoes them, replays the block's fetches on
   the interpreter and compares those sets. The lockstep's save states compare the whole cache at
   every field.

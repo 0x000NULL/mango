@@ -42,6 +42,8 @@ pub struct JitView {
     pub ram: *mut u8,
     pub ram_fast: *const usize,
     pub store_flags: *const u8,
+    /// The instruction cache's last line (`ICache::last_line`): a fetch from it changes nothing.
+    pub icache_last: *const u32,
 }
 
 pub struct Bus {
@@ -296,7 +298,12 @@ impl Bus {
     /// takes a fresh view from it before returning, and the block re-reads the pointers from its
     /// context at every access.
     pub fn jit_view(&mut self) -> JitView {
-        JitView { ram: self.ram.as_mut_ptr(), ram_fast: &self.ram_fast, store_flags: self.store_flags.as_ptr() }
+        JitView {
+            ram: self.ram.as_mut_ptr(),
+            ram_fast: &self.ram_fast,
+            store_flags: self.store_flags.as_ptr(),
+            icache_last: &self.icache.last_line,
+        }
     }
 
     /// Compiled code was built from `pa..pa + len`: writes there are recorded from now on. The

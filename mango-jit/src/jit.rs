@@ -11,13 +11,15 @@
 use crate::emit::{Emit, native};
 use crate::exec::CodeArena;
 use cranelift_codegen::control::ControlPlane;
-use cranelift_codegen::ir::{AbiParam, InstBuilder, Signature, types};
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Signature, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use mango_core::bus::{Bus, IcacheSet, RAM_SIZE};
 use mango_core::cpu::{Compiled, Cpu, Halt, Ran, msr};
 use mango_core::state::{Field, Writer};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::mem::offset_of;
 use std::sync::Arc;
 
 /// The block maps' hasher: a multiply-rotate over the key's words. The keys are addresses, not
@@ -68,6 +70,7 @@ pub struct Ctx {
     pub(crate) ram: *mut u8,
     pub(crate) ram_fast: *const usize,
     pub(crate) store_flags: *const u8,
+    pub(crate) icache_last: *const u32,
     /// JIT_CHECK: the bytes each store replaced (physical address, size, old big-endian value).
     pub(crate) undo: *mut Vec<(u32, u32, u64)>,
     /// The running block: its physical address and instructions (`icache_line` compares them
@@ -155,7 +158,7 @@ impl Ctx {
     /// (`Bus::jit_view`'s SAFETY), so the block gets fresh ones from that reference.
     fn renew_view(&mut self, bus: &mut Bus) {
         let v = bus.jit_view();
-        (self.ram, self.ram_fast, self.store_flags) = (v.ram, v.ram_fast, v.store_flags);
+        (self.ram, self.ram_fast, self.store_flags, self.icache_last) = (v.ram, v.ram_fast, v.store_flags, v.icache_last);
     }
 }
 
@@ -182,25 +185,28 @@ extern "C" fn step_one(ctx: *mut Ctx, op: u32) -> u32 {
     }
 }
 
-/// At the block's first instruction and at each one that starts a 32-byte line: the fetch of that
-/// line through the instruction cache, as the interpreter's would be (`Bus::ifetch`: a hit
-/// updates the PLRU bits, a miss fills). If the line's words are not the ones the block was
-/// compiled from (a refill read new bytes), the block stops before instruction `i` (a poll), and
-/// the run loop steps it with the interpreter.
+/// At the block's first instruction, and at each one that starts a 32-byte line, when the line
+/// is not the instruction cache's last one: the fetch of that line through the cache, as the
+/// interpreter's would be (`Bus::ifetch`: a hit updates the PLRU bits, a miss fills). A block's
+/// words are always what a fetch would read (it was built from that, and a write to an uncached
+/// line it came from, or such a line leaving the cache with other bytes than RAM's, drops it), so
+/// the fetch only keeps the cache in step; JIT_CHECK asserts that it reads the block's words.
 extern "C" fn icache_line(ctx: *mut Ctx, i: u32) -> u32 {
     // SAFETY: as in `step_one`; `block_ops` points at `block_len` words of the running block.
     let ctx = unsafe { &mut *ctx };
     let bus = unsafe { &mut *ctx.bus };
     ctx.last_line = i;
     let pa = ctx.block_pa + 4 * i;
-    let n = (ctx.block_len - i).min((32 - (pa & 31)) / 4);
-    let mut same = true;
-    for k in 0..n {
-        let w = bus.ifetch(pa + 4 * k, ctx.ctl);
-        same &= w == unsafe { *ctx.block_ops.add((i + k) as usize) };
+    let w = bus.ifetch(pa, ctx.ctl);
+    if !ctx.undo.is_null() {
+        let n = (ctx.block_len - i).min((32 - (pa & 31)) / 4);
+        for k in 0..n {
+            let w = if k == 0 { w } else { bus.ifetch(pa + 4 * k, ctx.ctl) };
+            assert_eq!(w, unsafe { *ctx.block_ops.add((i + k) as usize) }, "JIT_CHECK: a block's word at {:08x} is not what a fetch reads", pa + 4 * k);
+        }
     }
     ctx.renew_view(bus);
-    if same { DONE } else { POLL }
+    DONE
 }
 
 /// `Fast::check` before a native instruction: the cycle count it starts on, then the test.
@@ -343,7 +349,7 @@ impl Jit {
 
     /// One block's code: native instructions inline, the rest as `step_one` calls. `ea` is the
     /// first instruction's address; `check` puts Fast::check's test before each native one.
-    fn compile(&mut self, ea: u32, ops: &[u32], check: bool) -> Result<BlockFn, String> {
+    fn compile(&mut self, ea: u32, pa: u32, ops: &[u32], check: bool) -> Result<BlockFn, String> {
         let ptr = self.isa.pointer_type();
         let call_conv = self.isa.default_call_conv();
         self.ctx.clear();
@@ -373,15 +379,21 @@ impl Jit {
             for (i, &op) in ops.iter().enumerate() {
                 let (i, pc) = (i as u32, ea.wrapping_add(4 * i as u32));
                 if i == 0 || pc & 31 == 0 {
-                    // The instruction cache, as the interpreter's fetch of this line (`icache_line`).
-                    e.flush();
-                    e.store_pc_cycles_static(pc, i);
+                    // The instruction cache, as the interpreter's fetch of this line: nothing to
+                    // do when it is the cache's last line, else `icache_line`.
+                    let line = (pa + 4 * i) >> 5;
+                    let last = e.b.ins().load(ptr, MemFlagsData::trusted(), ctx, offset_of!(Ctx, icache_last) as i32);
+                    let last = e.b.ins().load(types::I32, MemFlagsData::trusted(), last, 0);
+                    let same = e.b.ins().icmp_imm_u(IntCC::Equal, last, line as i64);
+                    let (fetch, go) = (e.b.create_block(), e.b.create_block());
+                    e.b.set_cold_block(fetch);
+                    e.b.ins().brif(same, go, &[], fetch, &[]);
+                    e.b.seal_block(fetch);
+                    e.b.switch_to_block(fetch);
                     let f = e.b.ins().iconst(ptr, icache_line as *const () as usize as i64);
                     let iv = e.b.ins().iconst(types::I32, i as i64);
-                    let call = e.b.ins().call_indirect(sig, f, &[ctx, iv]);
-                    let r = e.b.inst_results(call)[0];
-                    let go = e.b.create_block();
-                    e.b.ins().brif(r, exit, &[r.into()], go, &[]);
+                    e.b.ins().call_indirect(sig, f, &[ctx, iv]);
+                    e.b.ins().jump(go, &[]);
                     e.b.seal_block(go);
                     e.b.switch_to_block(go);
                 }
@@ -580,7 +592,7 @@ impl Compiled for Jit {
                     }
                     return Ok(Ran::Nothing);
                 }
-                let f = match self.compile(cpu.pc, &ops, check.is_some()) {
+                let f = match self.compile(cpu.pc, pa, &ops, check.is_some()) {
                     Ok(f) => f,
                     Err(e) if e == "arena full" => {
                         self.flush_all(bus);
@@ -629,6 +641,7 @@ impl Compiled for Jit {
             ram: view.ram,
             ram_fast: view.ram_fast,
             store_flags: view.store_flags,
+            icache_last: view.icache_last,
             undo,
             block_pa: pa,
             block_ops,
