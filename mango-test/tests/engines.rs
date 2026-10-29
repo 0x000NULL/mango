@@ -86,6 +86,12 @@ fn gxtests_are_identical_under_run_fast() {
     }
 }
 
+/// The instruction cache program (M6-ICACHE): stores, DMA and HID0 writes over code it runs.
+#[test]
+fn icache_is_identical_under_run_fast() {
+    program("icache.iso", 30);
+}
+
 /// The audio timing probe: AISCNT against the time base and AIDINTs per block, at both DSP rates
 /// (M5), so its reads land at the same cycles under both engines.
 #[test]
