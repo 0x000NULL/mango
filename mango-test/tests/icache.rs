@@ -1,14 +1,12 @@
 //! M6-ICACHE's homebrew gate: icache (tests/roms/icache, MIT) checks the instruction cache from
 //! inside, against the Gekko manual, and reports a line per case and PASS or FAIL through the
 //! mailbox. Booted both ways, from its disc through our apploader and as a bare DOL, on the engine
-//! `MANGO_ENGINE` names. It waits for the cache model (docs/M6-ICACHE.md step 2): every engine
-//! fetches coherently from RAM until then, so on all three cases 1, 4, 5, 6 and 7 fail (each on
-//! its check that the old code still runs) and 2, 3 and 8 pass.
+//! `MANGO_ENGINE` names (the instruction cache model, docs/M6-ICACHE.md step 2).
 
 use mango_core::tty;
 use mango_test::{repo_root, run};
 
-const CASES: [&str; 8] = [
+const CASES: [&str; 10] = [
     "1 a loop overwrites its own line",
     "2 icbi refetches the line",
     "3 a line never fetched",
@@ -17,6 +15,8 @@ const CASES: [&str; 8] = [
     "6 ICFI invalidates everything",
     "7 eviction refetches the line",
     "8 ICE off fetches from memory",
+    "9 a locked cache serves hits and fills nothing",
+    "10 a cache-inhibited block fetches from memory",
 ];
 
 fn passes(image: &str) {
@@ -37,13 +37,11 @@ fn passes(image: &str) {
 }
 
 #[test]
-#[ignore = "waits for the M6-ICACHE model (phase 2)"]
 fn icache_iso_passes() {
     passes("icache.iso");
 }
 
 #[test]
-#[ignore = "waits for the M6-ICACHE model (phase 2)"]
 fn icache_dol_passes() {
     passes("icache.dol");
 }

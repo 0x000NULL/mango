@@ -17,7 +17,7 @@ pinned only after a contact sheet is reviewed.
 | gxtest4 | gxtest4.iso, gxtest4.dol | PASS: EFB-to-texture copies the CPU sees: one read straight back (its checksum printed), one overwritten in part by the CPU before it is drawn, two RGBA8 copies that overlap (the newer wins) | `mango-test/tests/gxtest4.rs` (M3): hand-checked pixels, and the golden `2e1c2c9ffa57961e` after 30 fields (approved 2026-10-17); in the GPU gate, and with mango-gpu alone its text and RAM must be mango-sw's |
 | gxtest6 | gxtest6.iso, gxtest6.dol | PASS: fog modes 4-7 over depth 0-1, and a perspective floor whose trilinear LOD runs through all seven levels | `mango-test/tests/gxtest6.rs` (M3): hand-checked pixels, and the golden `7168ef7f0fab8b0d` after 30 fields (approved 2026-10-18); in the GPU gate; for the operations mango-gpu still approximates |
 | audiotest | audiotest.iso, audiotest.dol | PASS: AISCNT counts at 48 kHz against the time base at AICR 00h/40h/02h/42h; a 500 Hz tone by audio DMA at 32 kHz (31 blocks a second) then 750 Hz at 48 kHz (46) | `mango-test/tests/audio.rs` (M5): the tones checked by measurement, and the 48 kHz PCM golden `e73553332b3c5429` over 200 fields, listened to and approved 2026-10-18 at b0b30c1 |
-| icache | icache.iso, icache.dol | FAIL, expected until the cache model (M6-ICACHE step 2): every engine fetches coherently from RAM, so cases 1 (a loop overwriting its own line), 4 (icbi of another line in the set), 5 (ARAM DMA over a cached line), 6 (ICFI) and 7 (eviction) fail on their check that the old code still runs. Cases 2 (icbi), 3 (a line never fetched) and 8 (ICE off) pass. The same on interp, fast and jit | `mango-test/tests/icache.rs` (M6), `#[ignore]` until the model lands, which removes it; the engines lockstep runs it now (`tests/engines.rs`) |
+| icache | icache.iso, icache.dol | PASS on interp, fast and jit, and under JIT_CHECK: (1) a loop overwriting its own line keeps the old instruction, (2) icbi refetches it, (3) a line never fetched runs new code, (4) icbi invalidates the whole set, (5) ARAM DMA over a cached line leaves the old code, (6) ICFI invalidates everything, (7) eviction by 16 lines of the set refetches, (8) ICE off fetches from memory, (9) a locked cache serves hits and fills nothing, (10) a cache-inhibited IBAT fetches from memory | `mango-test/tests/icache.rs` (M6); the engines lockstep (`tests/engines.rs`) |
 | gxtest5 | gxtest5.iso, gxtest5.dol | PASS: a texture the CPU rewrites between two draws with no EFB copy between (red, then green) | `mango-test/tests/gxtest5.rs` (M3): hand-checked pixels, and the golden `75ae8d44c67cf3bf` after 30 fields (approved 2026-10-18); in the GPU gate, and with mango-gpu alone the second quad must be green and the frame mango-sw's (`tests/gpu.rs`) |
 
 The hello picture (paper, seven visible bars, since bar 1 is paper on paper; an ink rule; a seed-red
@@ -54,12 +54,13 @@ stream ends as it starts (logged; CLEAN-ROOM "DVD audio streaming"). None of the
 streams: F-Zero GX's only E1h (field 199) queues nothing (E1010000h, position 0, length 0), and the
 others' music is CPU- or DSP-decoded (.afc, .hps, .dsp, .adx/.ahx in their file tables).
 
-Known limit (2026-10-19): **no instruction cache yet.** Every engine fetches coherently from
-RAM, so code that overwrites instructions it has cached, and relies on the cache keeping the old
-ones, runs the new bytes instead. F-Zero GX stops at field 231 on this (CLEAN-ROOM "Observed
-from F-Zero GX, its instruction cache use"). The model is M6-ICACHE step 2. It will leave out
-speculative fetch down a predicted path, which can fill or evict lines that never execute on
-the hardware, and the six-entry instruction queue that `isync` discards.
+Known limit (2026-10-29): **the instruction cache is modelled without speculative fetch** (M6-ICACHE
+step 2). The model leaves out speculative fetch down a predicted path, which can fill or evict lines
+that never execute on the hardware, and the six-entry instruction queue that `isync` discards. A
+title that depended on either would differ from the hardware, not between our engines.
+
+**Save states from earlier builds don't load** after state version 10 (2026-10-29, the
+instruction cache). They are refused with the machine left as it was.
 
 Known limit (2026-10-19): the IPL mask ROM holds only our substitute ANSI font (CLEAN-ROOM "The
 substitute IPL font"). Its SJIS font reads as zeros, so a Japanese disc that draws the system

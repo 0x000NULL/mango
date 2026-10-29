@@ -600,12 +600,15 @@ impl Cpu {
             }
             922 => logic(self, s as i16 as i32 as u32),
             954 => logic(self, s as i8 as i32 as u32),
-            // Cache and ordering instructions: the caches are not modelled yet (M1 models the
-            // locked data cache; dcbz and dcbi act on memory).
+            // Cache and ordering instructions: the data cache is not modelled (M1 models its
+            // locked half; dcbz and dcbi act on memory). The instruction cache is (`icache`).
             54 | 86 | 246 | 278 | 598 | 854 => {}
-            // icbi: the instruction cache is not modelled yet (docs/M6-ICACHE.md); the fetch-line
-            // cache is emptied, as the cache model will need.
-            982 => self.clear_fetch_line(),
+            // icbi: every way of the set EA bits 20-26 select (Gekko manual 3.4.2.6; the bits are
+            // the same in the physical address, pages being 4 KB), whatever HID0 says.
+            982 => {
+                bus.icbi(self.ea_x(op) & 0x0FFF);
+                self.clear_fetch_line();
+            }
             470 => {
                 // dcbi: supervisor only; invalidating an uncached model is a no-op
                 self.supervisor(pc);
@@ -926,7 +929,9 @@ impl Cpu {
             958 => self.pmc[3] = v,
             955 => self.sia = v,
             1008 => {
-                self.hid0 = v;
+                // ICFI acts and clears itself only while ICE is set (3.4.1.4).
+                bus.hid0_written(v);
+                self.hid0 = if v & HID0_ICE != 0 { v & !crate::icache::HID0_ICFI } else { v };
                 self.clear_fetch_line();
             }
             1009 => {} // HID1 is read-only (PLL configuration)

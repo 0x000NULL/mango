@@ -13,7 +13,7 @@ use crate::exec::CodeArena;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::{AbiParam, InstBuilder, Signature, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use mango_core::bus::{Bus, RAM_SIZE};
+use mango_core::bus::{Bus, IcacheSet, RAM_SIZE};
 use mango_core::cpu::{Compiled, Cpu, Halt, Ran, msr};
 use mango_core::state::{Field, Writer};
 use std::collections::HashMap;
@@ -70,6 +70,14 @@ pub struct Ctx {
     pub(crate) store_flags: *const u8,
     /// JIT_CHECK: the bytes each store replaced (physical address, size, old big-endian value).
     pub(crate) undo: *mut Vec<(u32, u32, u64)>,
+    /// The running block: its physical address and instructions (`icache_line` compares them
+    /// with what the instruction cache gives), and how its fetches use the cache.
+    block_pa: u32,
+    block_ops: *const u32,
+    block_len: u32,
+    ctl: u32,
+    /// The last instruction index `icache_line` ran for (JIT_CHECK replays its cache accesses).
+    last_line: u32,
 }
 
 /// `DMap::table` entries: the page's physical address, and whether compiled code may read or
@@ -172,6 +180,27 @@ extern "C" fn step_one(ctx: *mut Ctx, op: u32) -> u32 {
             HALT
         }
     }
+}
+
+/// At the block's first instruction and at each one that starts a 32-byte line: the fetch of that
+/// line through the instruction cache, as the interpreter's would be (`Bus::ifetch`: a hit
+/// updates the PLRU bits, a miss fills). If the line's words are not the ones the block was
+/// compiled from (a refill read new bytes), the block stops before instruction `i` (a poll), and
+/// the run loop steps it with the interpreter.
+extern "C" fn icache_line(ctx: *mut Ctx, i: u32) -> u32 {
+    // SAFETY: as in `step_one`; `block_ops` points at `block_len` words of the running block.
+    let ctx = unsafe { &mut *ctx };
+    let bus = unsafe { &mut *ctx.bus };
+    ctx.last_line = i;
+    let pa = ctx.block_pa + 4 * i;
+    let n = (ctx.block_len - i).min((32 - (pa & 31)) / 4);
+    let mut same = true;
+    for k in 0..n {
+        let w = bus.ifetch(pa + 4 * k, ctx.ctl);
+        same &= w == unsafe { *ctx.block_ops.add((i + k) as usize) };
+    }
+    ctx.renew_view(bus);
+    if same { DONE } else { POLL }
 }
 
 /// `Fast::check` before a native instruction: the cycle count it starts on, then the test.
@@ -293,12 +322,14 @@ impl Jit {
 
     /// The instructions of the block at physical `pa`: up to BLOCK_MAX, not past the page, ending
     /// at a branch or a system call, stopping before an instruction that must be stepped.
-    /// Fetched as the interpreter fetches (`Bus::read32`, which lands a pending GPU copy first).
-    fn discover(bus: &mut Bus, pa: u32) -> Vec<u32> {
+    /// Read as the interpreter's fetch would read them (`Bus::ifetch_peek`: the instruction
+    /// cache's copy of a line it holds, else RAM, a pending GPU copy landed first), without
+    /// touching the cache.
+    fn discover(bus: &mut Bus, pa: u32, ctl: u32) -> Vec<u32> {
         let mut ops = Vec::new();
         let room = (0x1000 - (pa & 0xFFF)) / 4;
         for i in 0..BLOCK_MAX.min(room) {
-            let op = bus.read32(pa + 4 * i);
+            let op = bus.ifetch_peek(pa + 4 * i, ctl);
             if Cpu::needs_step(op) {
                 break;
             }
@@ -341,6 +372,19 @@ impl Jit {
             let mut branch_pc = None;
             for (i, &op) in ops.iter().enumerate() {
                 let (i, pc) = (i as u32, ea.wrapping_add(4 * i as u32));
+                if i == 0 || pc & 31 == 0 {
+                    // The instruction cache, as the interpreter's fetch of this line (`icache_line`).
+                    e.flush();
+                    e.store_pc_cycles_static(pc, i);
+                    let f = e.b.ins().iconst(ptr, icache_line as *const () as usize as i64);
+                    let iv = e.b.ins().iconst(types::I32, i as i64);
+                    let call = e.b.ins().call_indirect(sig, f, &[ctx, iv]);
+                    let r = e.b.inst_results(call)[0];
+                    let go = e.b.create_block();
+                    e.b.ins().brif(r, exit, &[r.into()], go, &[]);
+                    e.b.seal_block(go);
+                    e.b.switch_to_block(go);
+                }
                 if native(op) {
                     if check {
                         e.call_with_cycles(check_sig, check_one as *const () as usize, i);
@@ -423,8 +467,23 @@ fn ram_be(bus: &Bus, pa: u32, size: u32) -> u64 {
 /// many ran: a block can stop before a load or store, BAIL). Undo its stores, run the same
 /// instructions on the interpreter from there, and require the same CPU, `Bus::now` and stored
 /// bytes. The interpreter's result stands.
-fn verify(cpu: &mut Cpu, bus: &mut Bus, before: Cpu, now_before: u64, undo: &[(u32, u32, u64)], ops: &[u32], msr: u32) {
+/// JIT_CHECK: a checked block's instruction fetches: where it ran, how it used the instruction
+/// cache, the last line `icache_line` fetched, and the cache sets as they were before the run.
+struct Fetch {
+    pa: u32,
+    ctl: u32,
+    last_line: u32,
+    journal: Vec<IcacheSet>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify(cpu: &mut Cpu, bus: &mut Bus, before: Cpu, now_before: u64, undo: &[(u32, u32, u64)], ops: &[u32], msr: u32, fetch: Fetch) {
     let (jit, jit_now) = (cpu.clone(), bus.now);
+    // The instruction cache as the block left it, in the sets it touched; then as it was.
+    let touched: Vec<usize> = fetch.journal.iter().map(|s| s.0).collect();
+    let jit_sets = bus.icache_sets(&touched);
+    bus.icache_restore(&fetch.journal);
+    bus.icache_journal_start();
     let wrote: Vec<(u32, u32, u64)> = undo.iter().map(|&(pa, size, _)| (pa, size, ram_be(bus, pa, size))).collect();
     for &(pa, size, old) in undo.iter().rev() {
         for k in 0..size {
@@ -435,12 +494,28 @@ fn verify(cpu: &mut Cpu, bus: &mut Bus, before: Cpu, now_before: u64, undo: &[(u
     let n = (jit.cycles - before.cycles) as usize;
     *cpu = before;
     bus.now = now_before;
-    for &op in &ops[..n] {
+    for (k, &op) in ops[..n].iter().enumerate() {
+        // The interpreter's fetch of each instruction through the cache (`Cpu::step`).
+        bus.ifetch(fetch.pa + 4 * k as u32, fetch.ctl);
         cpu.step_unpolled(bus, op, msr).expect("the interpreter halted where the JIT did not");
     }
+    // The block stopped at a line it had fetched (`icache_line`): the interpreter fetches it next.
+    if fetch.last_line == n as u32 && n < ops.len() {
+        bus.ifetch(fetch.pa + 4 * n as u32, fetch.ctl);
+    }
+    let interp_journal = bus.icache_journal_take();
+    let mut sets: Vec<usize> = touched.iter().copied().chain(interp_journal.iter().map(|s| s.0)).collect();
+    sets.sort_unstable();
+    sets.dedup();
+    let jit_cache: Vec<IcacheSet> =
+        sets.iter().map(|&s| *jit_sets.iter().chain(&interp_journal).find(|e| e.0 == s).expect("a touched set")).collect();
+    let cache_differs = jit_cache != bus.icache_sets(&sets);
     let stores_differ = wrote.iter().any(|&(pa, size, v)| ram_be(bus, pa, size) != v);
-    if cpu_bytes(&jit) != cpu_bytes(cpu) || jit_now != bus.now || stores_differ {
+    if cpu_bytes(&jit) != cpu_bytes(cpu) || jit_now != bus.now || stores_differ || cache_differs {
         let mut diff = String::new();
+        if cache_differs {
+            diff += " instruction cache";
+        }
         for &(pa, size, v) in &wrote {
             let i = ram_be(bus, pa, size);
             if i != v {
@@ -486,7 +561,7 @@ impl Compiled for Jit {
                 if *n < HOT {
                     return Ok(Ran::Nothing);
                 }
-                let mut ops = Self::discover(bus, pa);
+                let mut ops = Self::discover(bus, pa, cpu.fetch_ctl_quiet(cpu.pc));
                 if self.verify {
                     // Native instructions only: nothing in a checked block touches memory.
                     let k = ops.iter().take_while(|&&op| native(op)).count();
@@ -529,7 +604,13 @@ impl Compiled for Jit {
             return Ok(Ran::Nothing);
         }
         let (msr, cycles) = (cpu.msr, cpu.cycles);
+        let ctl = cpu.fetch_ctl_quiet(cpu.pc);
         let before = self.verify.then(|| (cpu.clone(), bus.now));
+        if before.is_some() {
+            bus.icache_journal_start();
+        }
+        let Some(Entry::Code { ops, .. }) = self.blocks.get(&key) else { unreachable!() };
+        let (block_ops, block_len) = (ops.as_ptr(), ops.len() as u32);
         let dmap = self.dmap(cpu);
         self.undo.clear();
         let undo = if self.verify { &mut self.undo as *mut _ } else { std::ptr::null_mut() };
@@ -549,6 +630,11 @@ impl Compiled for Jit {
             ram_fast: view.ram_fast,
             store_flags: view.store_flags,
             undo,
+            block_pa: pa,
+            block_ops,
+            block_len,
+            ctl,
+            last_line: u32::MAX,
         };
         self.runs += 1;
         let mut r = f(&mut ctx);
@@ -574,16 +660,18 @@ impl Compiled for Jit {
                     break;
                 }
                 chain = *c;
+                (ctx.block_pa, ctx.block_ops, ctx.block_len) = (next.1, ops.as_ptr(), ops.len() as u32);
                 self.runs += 1;
                 self.chained += 1;
                 r = g(&mut ctx);
             }
         }
+        let journal = if before.is_some() { bus.icache_journal_take() } else { Vec::new() };
         if r == BAIL && cpu.cycles == cycles {
             // JIT_CHECK: the first instruction needs the interpreter; the block ran nothing. Only
-            // Fast::check's helper before it touched anything (Bus::now), so put that back and
-            // let the interpreter run the instruction (`Ran` would bring the loop straight back
-            // to this block, forever).
+            // Fast::check's helper before it touched anything (Bus::now), and `icache_line` the
+            // fetch the interpreter repeats, so put `now` back and let the interpreter run the
+            // instruction (`Ran` would bring the loop straight back to this block, forever).
             if let Some((_, now)) = before {
                 bus.now = now;
             }
@@ -591,7 +679,8 @@ impl Compiled for Jit {
         }
         if let Some((before, now)) = before {
             let Some(Entry::Code { ops, .. }) = self.blocks.get(&key) else { unreachable!() };
-            verify(cpu, bus, before, now, &self.undo, ops, msr);
+            let fetch = Fetch { pa, ctl, last_line: ctx.last_line, journal };
+            verify(cpu, bus, before, now, &self.undo, ops, msr, fetch);
             self.verified += 1;
         }
         match r {

@@ -414,6 +414,26 @@ mod tests {
         assert_eq!(r16(&ram, 0x1000 + vb::ENDED), 0);
     }
 
+    /// The output plane written over a cached line leaves the line's code as it was until icbi
+    /// (`icache_tests`).
+    #[test]
+    fn the_output_planes_leave_a_cached_line() {
+        crate::icache_tests::hle_stays_stale(
+            "Zelda",
+            0x460 + 2 * 8,
+            |bus| {
+                for i in 0..256 {
+                    w16(&mut bus.ram, 0x10000 + 2 * i, (i as i16 * 10) as u16);
+                }
+                voice(&mut bus.ram, FMT_STREAM, 0x8001_0000, 0x0100 << 16, 0x1000);
+                w32(&mut bus.ram, 0x1000 + vb::TOTAL_LEFT, u32::MAX);
+            },
+            |bus| {
+                one_subframe(&mut bus.ram, &[0; 16]);
+            },
+        );
+    }
+
     /// A one-shot 16-bit PCM voice in ARAM ends at its end and says so at +2.
     #[test]
     fn a_one_shot_voice_ends() {

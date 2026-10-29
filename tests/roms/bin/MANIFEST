@@ -18,7 +18,7 @@ a51742a7f10a398ef53e3b88b72e9d5ba5065750 *tests/roms/gxtest5/gxtest5.c
 44d1c56c5f1907b65e08ca4d9f8b077b3ae21fc2 *tests/roms/gxtest6/gxtest6.c
 06d5c7974192628518ff0b52347bd8e64e227b69 *tests/roms/hello/README.md
 4716c8121fe4bdc22cca8ca0c511c47fec129e36 *tests/roms/hello/hello.c
-e2572411b18707103565c981f34019e87366dcd4 *tests/roms/icache/icache.c
+4c1519c9a852a5868297c2a2d0de54afe33b324d *tests/roms/icache/icache.c
 5acda04640567d4c3d10c2a6631be9968617324b *mango-core/src/disc/build.rs
 2fbbeca86a71645cbe7ddd680a1bcfc76bbe6b5e *mango-test/src/mkdisc.rs
 fa6bcaf71f81738e156ab225d4af33a4cb2de52b *scripts/rom-compile.sh
@@ -41,5 +41,5 @@ e6da2370d7a4d2013516b2a0ca67dc861503379e *tests/roms/bin/gxtest5.iso
 c531675a4dcccb1bf0dbf21f75b57b811d7f9d47 *tests/roms/bin/gxtest6.iso
 112b8fcdfb1eed1f48ca876a29b0a5588224ab8c *tests/roms/bin/hello.dol
 8eb6a4a9342881fd900677e37b3f23373e284e2e *tests/roms/bin/hello.iso
-ee93aea243967dca03f711990fe68ec3608740cc *tests/roms/bin/icache.dol
-493a0d53ecff8e834e6695bd01e79620f4a9a3c1 *tests/roms/bin/icache.iso
+43b352dde0336dc54c903fc0a68235a15f995f3c *tests/roms/bin/icache.dol
+ab722cd3a20a53c35e2a1d718067f3cbf5c13cd1 *tests/roms/bin/icache.iso

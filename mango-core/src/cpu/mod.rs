@@ -21,6 +21,7 @@ pub use fpu::fpscr;
 pub use interp::{HID0_DCE, HID0_ICE, rot_mask};
 
 use crate::bus::Bus;
+use crate::icache::HID0_ILOCK;
 
 /// MSR bits (PEM 2.3.1; bit numbers here count from the least significant bit).
 pub mod msr {
@@ -153,7 +154,10 @@ pub struct Cpu {
     fetch_ea: u32,
     fetch_pa: u32,
     fetch_msr: u32,
-    fetch_prev: (u32, u32, u32),
+    /// How fetches from the line use the instruction cache (`translate_fetch_ctl`); HID0 writes
+    /// empty the fetch-line cache, so it stays current.
+    fetch_ctl: u32,
+    fetch_prev: (u32, u32, u32, u32),
 }
 
 /// The time base and decrementer tick at a quarter of the 162 MHz bus clock (Gekko manual 2.1.2.4:
@@ -256,7 +260,8 @@ impl Cpu {
             fetch_ea: u32::MAX,
             fetch_pa: 0,
             fetch_msr: 0,
-            fetch_prev: (u32::MAX, 0, 0),
+            fetch_ctl: 0,
+            fetch_prev: (u32::MAX, 0, 0, 0),
         }
     }
 
@@ -523,21 +528,44 @@ impl Cpu {
     /// Effective to physical for an instruction fetch; a failure raises an ISI with the cause in
     /// SRR1 (PEM 6.4.4, Table 6-10).
     pub fn translate_fetch(&mut self, bus: &mut Bus, ea: u32) -> Result<u32, Fault> {
+        self.translate_fetch_ctl(bus, ea).map(|(pa, _)| pa)
+    }
+
+    /// How a fetch at `ea` through real mode or an IBAT uses the instruction cache
+    /// (`translate_fetch_ctl`'s `ctl`), without side effects: for compiled code, which runs only
+    /// there.
+    pub fn fetch_ctl_quiet(&self, ea: u32) -> u32 {
+        let ctl = self.hid0 & (HID0_ICE | HID0_ILOCK);
         if self.msr & msr::IR == 0 {
-            return Ok(ea);
+            return ctl;
+        }
+        match Self::bat_translate(&self.ibat, self.msr & msr::PR != 0, ea) {
+            Some((_, attrs)) if attrs & 0x20 != 0 => 0,
+            _ => ctl,
+        }
+    }
+
+    /// `translate_fetch` with how the fetch uses the instruction cache (`Bus::ifetch`'s `ctl`):
+    /// HID0's ICE and ILOCK, or 0 for a cache-inhibited page or block (WIMG I). Real mode fetches
+    /// are WIMG 0001, cacheable (PEM 5.2).
+    pub fn translate_fetch_ctl(&mut self, bus: &mut Bus, ea: u32) -> Result<(u32, u32), Fault> {
+        let ctl = self.hid0 & (HID0_ICE | HID0_ILOCK);
+        if self.msr & msr::IR == 0 {
+            return Ok((ea, ctl));
         }
         let result = match Self::bat_translate(&self.ibat, self.msr & msr::PR != 0, ea) {
             Some((pa, attrs)) => {
                 if attrs & 3 == 0 {
                     Err(Miss::Protection)
                 } else {
-                    Ok(pa)
+                    Ok((pa, attrs))
                 }
             }
-            None => self.page_translate(bus, ea, Access::Fetch).map(|(pa, _)| pa),
+            None => self.page_translate(bus, ea, Access::Fetch),
         };
         match result {
-            Ok(pa) => Ok(pa),
+            // WIMG sits in bits 3-6 of `attrs` (I = bit 5).
+            Ok((pa, attrs)) => Ok((pa, if attrs & 0x20 != 0 { 0 } else { ctl })),
             Err(miss) => {
                 let cause = match miss {
                     Miss::NotFound => 0x4000_0000,
@@ -638,13 +666,13 @@ impl Cpu {
         self.check_interrupts();
         let pc = self.pc;
         let (line, bits) = (pc & !31, self.msr & (msr::IR | msr::PR));
-        let pa = if line == self.fetch_ea && bits == self.fetch_msr {
-            self.fetch_pa | (pc & 31)
+        let (pa, ctl) = if line == self.fetch_ea && bits == self.fetch_msr {
+            (self.fetch_pa | (pc & 31), self.fetch_ctl)
         } else if line == self.fetch_prev.0 && bits == self.fetch_prev.2 {
-            self.fetch_prev.1 | (pc & 31)
+            (self.fetch_prev.1 | (pc & 31), self.fetch_prev.3)
         } else {
             match self.fetch_line(bus, pc) {
-                Ok(pa) => pa,
+                Ok(f) => f,
                 Err(Fault) => {
                     self.cycles += 1;
                     return Ok(());
@@ -654,7 +682,7 @@ impl Cpu {
         if !bus.is_memory(pa) {
             return Err(Halt::BadFetch { pc });
         }
-        let op = bus.read32(pa);
+        let op = bus.ifetch(pa, ctl);
         self.pc = pc.wrapping_add(4);
         self.cycles += 1;
         self.execute(bus, pc, op)
@@ -664,13 +692,13 @@ impl Cpu {
     /// becoming the line before) when real mode or an IBAT translated it (a pure function of
     /// MSR[IR,PR] and the IBATs).
     #[inline(never)]
-    fn fetch_line(&mut self, bus: &mut Bus, ea: u32) -> Result<u32, Fault> {
-        let pa = self.translate_fetch(bus, ea)?;
+    fn fetch_line(&mut self, bus: &mut Bus, ea: u32) -> Result<(u32, u32), Fault> {
+        let (pa, ctl) = self.translate_fetch_ctl(bus, ea)?;
         if self.msr & msr::IR == 0 || Self::bat_translate(&self.ibat, self.msr & msr::PR != 0, ea).is_some() {
-            self.fetch_prev = (self.fetch_ea, self.fetch_pa, self.fetch_msr);
-            (self.fetch_ea, self.fetch_pa, self.fetch_msr) = (ea & !31, pa & !31, self.msr & (msr::IR | msr::PR));
+            self.fetch_prev = (self.fetch_ea, self.fetch_pa, self.fetch_msr, self.fetch_ctl);
+            (self.fetch_ea, self.fetch_pa, self.fetch_msr, self.fetch_ctl) = (ea & !31, pa & !31, self.msr & (msr::IR | msr::PR), ctl);
         }
-        Ok(pa)
+        Ok((pa, ctl))
     }
 
     /// Empty the fetch-line cache (see `fetch_ea`).

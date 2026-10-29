@@ -1,17 +1,19 @@
 /* icache: the instruction cache, checked from inside. MIT, (c) 2026 Ethan Aldrich.
- * Self-checking: every expected value follows from the IBM Gekko user's manual (v1.2: 2.1.2.3 HID0,
- * 3.3 coherency, 3.4.1.4-3.4.1.5 ICFI and ICE, 3.4.2.6 icbi, 3.5 the 32 KB 8-way cache), never from
- * an emulator. The instruction cache is not snooped: a store, or a DMA, into a cached line leaves the
+ * Self-checking: every expected value follows from the IBM Gekko user's manual (v1.2: 2.1.2.3
+ * HID0, 3.3 coherency, 3.4.1.4-3.4.1.6 ICFI, ICE and ILOCK, 3.4.2.6 icbi, 3.5 the 32 KB 8-way
+ * cache), never from an emulator. The instruction cache is not snooped: a store, or a DMA, into a cached line leaves the
  * old instructions there until icbi, ICFI or an eviction (docs/M6-ICACHE.md, "The test").
  * Code under test is written at run time into 32-byte lines of a 4 KB-aligned buffer; the sets are
  * chosen by EA bits 20-26, so lines 4 KB apart share a set. The ARAM DMA follows YAGCD 5.6 and
- * 5.6.2.2. Prints a line per case and PASS/FAIL at the end. */
+ * 5.6.2.2; the cache-inhibited block, the PEM's BAT encodings (7.4). Prints a line per case and
+ * PASS/FAIL at the end. */
 #include "mrt.h"
 
 #define PHYS(p) ((u32)(p) & 0x01FFFFFFu)
 
-/* HID0 (SPR 1008; Gekko manual Table 2-4): ICE is bit 16, ICFI bit 20. */
+/* HID0 (SPR 1008; Gekko manual Table 2-4): ICE is bit 16, ILOCK bit 18, ICFI bit 20. */
 #define HID0_ICE 0x00008000u
+#define HID0_ILOCK 0x00002000u
 #define HID0_ICFI 0x00000800u
 
 /* Instruction words, from the PEM's encodings: li rD,SIMM is addi rD,0,SIMM (opcode 14, D-form);
@@ -60,6 +62,16 @@ static void hid0_set(u32 v) { __asm__ volatile("isync\n mtspr 1008,%0\n isync" :
 static void icfi(void) { hid0_set(hid0_get() | HID0_ICFI); }
 
 static void dcbst_sync(volatile u32 *a) { __asm__ volatile("dcbst 0,%0\n sync" ::"r"(a) : "memory"); }
+static u32 ibat3u_get(void) {
+    u32 v;
+    __asm__ volatile("mfspr %0,534" : "=r"(v));
+    return v;
+}
+static u32 ibat3l_get(void) {
+    u32 v;
+    __asm__ volatile("mfspr %0,535" : "=r"(v));
+    return v;
+}
 static void icbi_isync(volatile u32 *a) { __asm__ volatile("icbi 0,%0\n sync\n isync" ::"r"(a) : "memory"); }
 
 /* Write words to a line and make the instruction stream see them (PEM 5.1.5.2). */
@@ -243,6 +255,50 @@ static void test_ice_off(void) {
     end(8, "ICE off fetches from memory");
 }
 
+/* 9. HID0[ILOCK]: a locked cache still serves its hits, so the cached line keeps its old code;
+ * a miss reads memory and fills nothing, so new code in another line runs at once, twice
+ * (3.4.1.6). Unlocked, the old line is still cached. */
+static void test_ilock(void) {
+    volatile u32 *line = LINE(0, 56);
+    volatile u32 *other = LINE(0, 72);
+    begin();
+    install_ret(line, 14);
+    expect("the first run", call(line), 14);
+    overwrite(line, LI_R3(15));
+    u32 hid0 = hid0_get();
+    hid0_set(hid0 | HID0_ILOCK);
+    expect("a hit in the locked cache", call(line), 14);
+    other[0] = LI_R3(16);
+    other[1] = BLR;
+    dcbst_sync(other);
+    __asm__ volatile("isync" ::: "memory");
+    expect("a miss reads memory", call(other), 16);
+    overwrite(other, LI_R3(17));
+    expect("and fills nothing", call(other), 17);
+    hid0_set(hid0);
+    expect("unlocked, the line is still cached", call(line), 14);
+    end(9, "a locked cache serves hits and fills nothing");
+}
+
+/* 10. A cache-inhibited block (IBAT3 with WIMG I, PEM 7.4) fetches from memory: the same line
+ * through it gives the new code while the cached mapping still gives the old. */
+static void test_inhibited(void) {
+    volatile u32 *line = LINE(0, 48);
+    u32 brpn = PHYS(code) & ~0x1FFFFu;
+    u32 alias = 0x90000000u + (PHYS(line) - brpn);
+    u32 old_u = ibat3u_get(), old_l = ibat3l_get();
+    /* BEPI 90000000h, 128 KB, supervisor valid; BRPN, WIMG 0100, PP read/write. */
+    __asm__ volatile("mtspr 535,%0\n mtspr 534,%1\n isync" ::"r"(brpn | 0x20 | 2), "r"(0x90000002u) : "memory");
+    begin();
+    install_ret(line, 18);
+    expect("the first run", call(line), 18);
+    overwrite(line, LI_R3(19));
+    expect("the old code through the cached mapping", call(line), 18);
+    expect("the new code through the inhibited block", ((ret_fn)alias)(), 19);
+    __asm__ volatile("mtspr 534,%0\n mtspr 535,%1\n isync" ::"r"(old_u), "r"(old_l) : "memory");
+    end(10, "a cache-inhibited block fetches from memory");
+}
+
 int main(void) {
     mtty_init();
     mtty_puts("icache: start\n");
@@ -254,6 +310,8 @@ int main(void) {
     test_icfi();
     test_eviction();
     test_ice_off();
+    test_ilock();
+    test_inhibited();
     mtty_done(mrt_failures == 0);
     for (;;) {
         MTTY->heartbeat = MTTY->heartbeat + 1;

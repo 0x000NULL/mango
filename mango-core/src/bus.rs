@@ -9,6 +9,7 @@ use crate::di::{DI_BASE, DI_SIZE, Di};
 use crate::dsp::{DSP_BASE, DSP_SIZE, Dsp};
 use crate::exi::{EXI_BASE, EXI_SIZE, Exi};
 use crate::gx::{CP_BASE, CP_SIZE, Gx, PE_BASE, PE_SIZE};
+use crate::icache::{self, HID0_ICE, HID0_ICFI, HID0_ILOCK, ICache};
 use crate::pi::{Pi, int};
 use crate::si::{SI_BASE, SI_SIZE, Si};
 use crate::vi::Vi;
@@ -94,7 +95,17 @@ pub struct Bus {
     pub gx_fifo_bytes: u64,
     /// When set, the most recent hardware register accesses (probes and title bring-up).
     pub io_trace: Option<IoTrace>,
+    /// The CPU's instruction cache (`icache`): machine state, kept here because filling a line
+    /// reads RAM as the bus does (landing pending GPU copies first) and compiled code is told
+    /// when a line it was built from leaves the cache.
+    pub icache: ICache,
+    /// JIT_CHECK: when set, each instruction cache set as it was before its first change
+    /// (`icache_journal_take`), so a checked block's cache accesses can be undone and compared.
+    icache_journal: Option<Vec<IcacheSet>>,
 }
+
+/// One instruction cache set as the journal keeps it: (set, tags, valid, PLRU, words).
+pub type IcacheSet = (usize, [u32; icache::WAYS], u8, u8, [u32; icache::WAYS * 8]);
 
 /// A ring of the last hardware register accesses.
 #[derive(Clone, Debug, Default)]
@@ -127,6 +138,8 @@ impl Bus {
             store_flags: [0; WRITTEN_PAGES],
             code_lines: Vec::new(),
             code_writes: Vec::new(),
+            icache: ICache::default(),
+            icache_journal: None,
             vi: Vi::new(),
             pi: Pi::new(),
             exi: Exi::new(),
@@ -324,6 +337,253 @@ impl Bus {
     /// The 32-byte lines (by address >> 5) of compiled code written since the last call.
     pub fn take_code_writes(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.code_writes)
+    }
+
+    // ---- the instruction cache (M6-ICACHE) -------------------------------------------------------
+
+    /// An instruction fetch from RAM at `pa`: through the instruction cache when `ctl` (HID0, or 0
+    /// for a cache-inhibited fetch) has ICE, else from RAM. A fetch from the line of the last hit
+    /// is one compare.
+    #[inline(always)]
+    pub fn ifetch(&mut self, pa: u32, ctl: u32) -> u32 {
+        if ctl & HID0_ICE != 0 {
+            if pa >> 5 == self.icache.last_line {
+                return self.icache.data[self.icache.last_at + ((pa >> 2) & 7) as usize];
+            }
+            return self.ifetch_cold(pa, ctl);
+        }
+        self.read32(pa)
+    }
+
+    /// A fetch from another line: a hit updates the PLRU bits; a miss fills the lowest invalid way
+    /// or the PLRU victim from RAM (a pending GPU copy landed first), unless HID0[ILOCK], when it
+    /// reads RAM and fills nothing (3.4.1.6).
+    #[inline(never)]
+    fn ifetch_cold(&mut self, pa: u32, ctl: u32) -> u32 {
+        let line = pa >> 5;
+        let set = ICache::set_of(line);
+        let word = ((pa >> 2) & 7) as usize;
+        let way = match self.icache.lookup(line) {
+            Some(way) => {
+                self.journal(set);
+                self.icache.touch(set, way);
+                way
+            }
+            None if ctl & HID0_ILOCK != 0 => return self.read32(pa),
+            None => {
+                let base = line << 5;
+                self.before_ram(base, 32);
+                let mut words = [0u32; 8];
+                for (i, w) in words.iter_mut().enumerate() {
+                    *w = u32::from_be_bytes(self.ram[base as usize + 4 * i..][..4].try_into().unwrap());
+                }
+                self.journal(set);
+                let way = self.icache.victim(set);
+                if self.icache.valid[set] >> way & 1 != 0 {
+                    self.icache_leaving(set, way);
+                }
+                self.icache.fill(way, line, words);
+                way
+            }
+        };
+        self.icache.last_line = line;
+        self.icache.last_at = (set * icache::WAYS + way) * 8;
+        self.icache.data[self.icache.last_at + word]
+    }
+
+    /// What a fetch at `pa` would read, without touching the cache (compiled code, the idle-loop
+    /// analysis): the cached word on a hit, RAM otherwise.
+    pub fn ifetch_peek(&mut self, pa: u32, ctl: u32) -> u32 {
+        if ctl & HID0_ICE != 0
+            && let Some(way) = self.icache.lookup(pa >> 5)
+        {
+            return self.icache.words(ICache::set_of(pa >> 5), way)[((pa >> 2) & 7) as usize];
+        }
+        self.read32(pa)
+    }
+
+    /// `ifetch_peek` with RAM as it is (no pending GPU copy landed): for analysis only.
+    pub fn ifetch_quiet(&self, pa: u32, ctl: u32) -> u32 {
+        if ctl & HID0_ICE != 0
+            && let Some(way) = self.icache.lookup(pa >> 5)
+        {
+            return self.icache.words(ICache::set_of(pa >> 5), way)[((pa >> 2) & 7) as usize];
+        }
+        self.ram_read32(pa)
+    }
+
+    /// A valid line leaves the cache (eviction, icbi, ICFI). Compiled code built from it while its
+    /// bytes differed from RAM is stale from now on: tell the JIT, as for a write.
+    fn icache_leaving(&mut self, set: usize, way: usize) {
+        if self.code_lines.is_empty() {
+            return;
+        }
+        let line = self.icache.tags[set * icache::WAYS + way];
+        let (w, b) = ((line / 64) as usize, line % 64);
+        if self.code_lines.get(w).is_some_and(|x| x >> b & 1 != 0) {
+            let base = (line as usize) << 5;
+            let same = self.icache.words(set, way).iter().enumerate().all(|(i, &v)| self.ram[base + 4 * i..][..4] == v.to_be_bytes());
+            if !same && self.code_writes.last() != Some(&line) {
+                self.code_writes.push(line);
+            }
+        }
+    }
+
+    /// `icbi` at physical `pa`: every way of its set (3.4.2.6), whatever HID0 says.
+    pub fn icbi(&mut self, pa: u32) {
+        let set = ICache::set_of(pa >> 5);
+        for way in 0..icache::WAYS {
+            if self.icache.valid[set] >> way & 1 != 0 {
+                self.icache_leaving(set, way);
+            }
+        }
+        self.icache.invalidate_set(set).for_each(drop);
+    }
+
+    /// HID0 was written (`v`): ICFI with ICE set invalidates the whole cache (3.4.1.4); any
+    /// change of ICE or ILOCK is seen from the next fetch.
+    pub fn hid0_written(&mut self, v: u32) {
+        if v & HID0_ICFI != 0 && v & HID0_ICE != 0 {
+            let lines: Vec<(usize, usize)> = self.icache.lines().map(|(s, w, _)| (s, w)).collect();
+            for (set, way) in lines {
+                self.icache_leaving(set, way);
+            }
+            self.icache.flash_invalidate();
+        }
+        self.icache.forget_last();
+    }
+
+    /// JIT_CHECK: keep each set as it was before its first change from now on.
+    pub fn icache_journal_start(&mut self) {
+        self.icache_journal = Some(Vec::new());
+    }
+
+    /// The sets kept since `icache_journal_start`, which stops journalling.
+    pub fn icache_journal_take(&mut self) -> Vec<IcacheSet> {
+        self.icache_journal.take().unwrap_or_default()
+    }
+
+    #[inline]
+    fn journal(&mut self, set: usize) {
+        if let Some(j) = &mut self.icache_journal
+            && !j.iter().any(|e| e.0 == set)
+        {
+            j.push(Self::icache_set_of(&self.icache, set));
+        }
+    }
+
+    fn icache_set_of(c: &ICache, set: usize) -> IcacheSet {
+        let r = set * icache::WAYS..(set + 1) * icache::WAYS;
+        let words: [u32; icache::WAYS * 8] = c.data[r.start * 8..r.end * 8].try_into().unwrap();
+        (set, c.tags[r].try_into().unwrap(), c.valid[set], c.plru[set], words)
+    }
+
+    /// The sets as they are now (JIT_CHECK compares them after a replay).
+    pub fn icache_sets(&self, sets: &[usize]) -> Vec<IcacheSet> {
+        sets.iter().map(|&s| Self::icache_set_of(&self.icache, s)).collect()
+    }
+
+    /// Put sets back as `icache_sets` or the journal kept them.
+    pub fn icache_restore(&mut self, sets: &[IcacheSet]) {
+        for (set, tags, valid, plru, words) in sets.iter().rev() {
+            let r = set * icache::WAYS..(set + 1) * icache::WAYS;
+            self.icache.tags[r.clone()].copy_from_slice(tags);
+            self.icache.valid[*set] = *valid;
+            self.icache.plru[*set] = *plru;
+            self.icache.data[r.start * 8..r.end * 8].copy_from_slice(words);
+        }
+        self.icache.forget_last();
+    }
+
+    /// The instruction cache's save-state section (`ICAC`, docs/M6-ICACHE.md "Save states"): per
+    /// set and way a tag word (PA bits 0-19 in bits 31-12, bit 0 valid; 0 for an invalid way),
+    /// the PLRU bits per set, then the shadows: the valid lines whose bytes differ from RAM now,
+    /// as (the line's physical address, its 32 bytes) in ascending address order.
+    pub fn icache_put(&self, w: &mut crate::state::Writer) {
+        use crate::state::Field;
+        let c = &self.icache;
+        for set in 0..icache::SETS {
+            for way in 0..icache::WAYS {
+                let t = if c.valid[set] >> way & 1 != 0 { (c.tags[set * icache::WAYS + way] << 5) & 0xFFFF_F000 | 1 } else { 0 };
+                t.put(w);
+            }
+        }
+        c.plru.put(w);
+        let mut shadows: Vec<(u32, [u8; 32])> = c
+            .lines()
+            .filter_map(|(set, way, line)| {
+                let mut bytes = [0u8; 32];
+                for (i, v) in c.words(set, way).iter().enumerate() {
+                    bytes[4 * i..4 * i + 4].copy_from_slice(&v.to_be_bytes());
+                }
+                let base = (line as usize) << 5;
+                (self.ram[base..base + 32] != bytes).then_some((line << 5, bytes))
+            })
+            .collect();
+        shadows.sort_by_key(|s| s.0);
+        (shadows.len() as u32).put(w);
+        for (pa, bytes) in &shadows {
+            pa.put(w);
+            w.bytes(bytes);
+        }
+    }
+
+    /// Read an `ICAC` section into a cache whose valid lines are rebuilt from RAM plus the
+    /// shadows (`icache_apply`, once RAM has loaded).
+    pub fn icache_get(r: &mut crate::state::Reader) -> Result<(ICache, Vec<(u32, [u8; 32])>), crate::state::StateError> {
+        use crate::state::{Field, StateError};
+        let mut c = ICache::default();
+        for set in 0..icache::SETS {
+            for way in 0..icache::WAYS {
+                let mut t = 0u32;
+                t.get(r)?;
+                if t & 1 != 0 {
+                    if t & 0xFFE != 0 {
+                        return Err(StateError::Section(*b"ICAC"));
+                    }
+                    c.tags[set * icache::WAYS + way] = ((t & 0xFFFF_F000) | (set as u32) << 5) >> 5;
+                    c.valid[set] |= 1 << way;
+                } else if t != 0 {
+                    return Err(StateError::Section(*b"ICAC"));
+                }
+            }
+        }
+        c.plru.get(r)?;
+        let mut n = 0u32;
+        n.get(r)?;
+        let mut shadows = Vec::new();
+        for _ in 0..n {
+            let mut pa = 0u32;
+            pa.get(r)?;
+            let bytes: [u8; 32] = r.take(32)?.try_into().unwrap();
+            if pa & 31 != 0 || c.lookup(pa >> 5).is_none() {
+                return Err(StateError::Section(*b"ICAC"));
+            }
+            shadows.push((pa, bytes));
+        }
+        Ok((c, shadows))
+    }
+
+    /// Install a cache read by `icache_get`: valid lines from RAM, then the shadows over them.
+    pub fn icache_apply(&mut self, mut c: ICache, shadows: &[(u32, [u8; 32])]) {
+        let lines: Vec<(usize, usize, u32)> = c.lines().collect();
+        for (set, way, line) in lines {
+            let base = (line as usize) << 5;
+            let i = (set * icache::WAYS + way) * 8;
+            for k in 0..8 {
+                c.data[i + k] = u32::from_be_bytes(self.ram[base + 4 * k..][..4].try_into().unwrap());
+            }
+        }
+        for (pa, bytes) in shadows {
+            let line = pa >> 5;
+            let (set, way) = (ICache::set_of(line), c.lookup(line).unwrap());
+            let i = (set * icache::WAYS + way) * 8;
+            for k in 0..8 {
+                c.data[i + k] = u32::from_be_bytes(bytes[4 * k..4 * k + 4].try_into().unwrap());
+            }
+        }
+        c.forget_last();
+        self.icache = c;
     }
 
     /// Before the GP runs (the renderer reads RAM only then): tell it which pages were written.

@@ -999,6 +999,26 @@ mod tests {
         }
     }
 
+    /// The card unlock's answer written over a cached line leaves the line's code as it was until
+    /// icbi (`icache_tests`).
+    #[test]
+    fn the_card_unlock_answer_leaves_a_cached_line() {
+        crate::icache_tests::hle_stays_stale(
+            "card unlock",
+            0x300,
+            |bus| {
+                for (o, v) in [(0x100, 0x8000_0200u32), (0x104, 8), (0x108, 0), (0x10C, 0x8000_0300)] {
+                    bus.ram[o..o + 4].copy_from_slice(&v.to_be_bytes());
+                }
+                bus.ram[0x300..0x304].fill(0xEE);
+            },
+            |bus| {
+                bus.dsp.card_mail(0xFF00_0000, &mut bus.ram);
+                bus.dsp.card_mail(0x8000_0100, &mut bus.ram);
+            },
+        );
+    }
+
     #[test]
     fn the_card_unlock_task_answers_and_finishes() {
         let mut d = Dsp::new();

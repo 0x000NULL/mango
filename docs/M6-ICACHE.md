@@ -175,3 +175,86 @@ The F-Zero GX trace is the acceptance case.
 Boot side (mango): the HLE boot starts the apploader and the DOL with an all-invalid cache, as
 the hardware does after power-on or ICFI, so the boot needs no change. That holds unless boot
 HLE code executes guest code and then rewrites it in place, which it does not today.
+
+## As built: step 2, the cache (2026-10-29; design change approved that day)
+
+**The cache holds its lines' bytes** (`mango-core/src/icache.rs`), as the hardware does, instead
+of the shadows-on-write the options above describe.
+- Each valid way keeps the 32 bytes it read from RAM when it was filled. A fill lands any pending
+  GPU copy over the line first, as a fetch from RAM always has.
+- A fetch that hits reads those bytes. A miss fills the lowest invalid way, else the PLRU victim
+  (3.5.1, Tables 3-2 and 3-3), and counts as an access.
+- HID0[ICE] off, a miss with HID0[ILOCK] set, and a cache-inhibited fetch (WIMG I; real mode is
+  0001, cacheable) read RAM. A locked cache still serves its hits (3.4.1.6).
+- `icbi` invalidates every way of the set EA bits 20-26 select, whatever HID0 says (3.4.2.6).
+  HID0[ICFI] with ICE invalidates everything and points PLRU at L0. ICFI with ICE off stays set and
+  acts once ICE is set (3.4.1.4).
+- So a store or a DMA into a cached line changes RAM and never the cache, and stale code follows
+  from fills and evictions alone. No write path needs a hook.
+
+Why not shadows on write: DI DMA, the DSP's HLE and the renderer's EFB copies write RAM first and
+are marked afterwards. A "before write" hook would have to be added to every path, and a path
+missed would be stale in every engine alike, so the lockstep could not catch it.
+
+**Cost.** The bookkeeping runs only when the fetch moves to another line (`ICache::last_line`):
+a repeated access sets the same PLRU bits (Table 3-2), so skipping it is exact.
+
+**Save states (version 10).** The section `ICAC` follows `CPU `:
+- a tag word per set and way (PA bits 0-19 in bits 31-12, bit 0 valid; 0 for an invalid way);
+- the PLRU bits per set;
+- then the shadows: a count and (line physical address, 32 bytes) each, in ascending address order.
+
+Valid lines are rebuilt from RAM plus shadows on load, and shadows are the lines differing at
+save time.
+
+The section is canonical: the same machine always saves the same bytes, so the lockstep compares
+the whole cache at every field checkpoint. States of version 9 and earlier are refused (CORE-ABI
+v1.7: another version is `FB_ERR_STATE`).
+
+**Paths that write RAM, and their checks.** Found by searching mango-core for every write into
+`Bus::ram`: `&mut self.ram`, functions taking `ram: &mut [u8]`, `ram_write*`, `ram_slice_mut`,
+`bus.ram[..]`, and the sized `write*` and `mark*` paths. None of them touches the cache. Each has
+a test that a write by it under a cached line leaves the fetched code old until `icbi`:
+- CPU stores of every size (`Bus::write8/16/32/64`, and `stw` through the interpreter):
+  `icache_tests::cpu_stores_of_every_size_leave_the_cached_line`.
+- `dcbz`, and the locked cache's DMA to memory (`Bus::locked_dma_line`):
+  `icache_tests::dcbz_and_the_locked_cache_dma_leave_the_cached_line`.
+- The loader and harness: `ram_write32`, `ram_slice_mut`, and `Bus::ram` written directly (the boot's
+  DOL sections and apploader): `icache_tests::the_loaders_writes_leave_the_cached_line`.
+- ARAM DMA (`Dsp::aram_dma`): `icache_tests::aram_dma_leaves_the_cached_line`, and
+  `tests/roms/icache` case 5.
+- EXI DMA (`Exi::transfer`): `icache_tests::exi_dma_leaves_the_cached_line`.
+- DI DMA (`Di::tick`, completed by `Bus::di_complete`): `icache_tests::di_dma_leaves_the_cached_line`.
+- The renderer's EFB copies to RAM, landed by `Gx::land`/`land_all`/`end_field`/`frame`:
+  `icache_tests::an_efb_copy_landing_leaves_the_cached_line`. A fill lands such a copy first:
+  `icache_tests::a_fill_lands_a_pending_copy_first`.
+- The DSP's HLE:
+  - AX's parameter-block write-back: `dsp::ax::tests::the_pb_write_back_leaves_a_cached_line`;
+  - Zelda's output planes: `dsp::zelda::tests::the_output_planes_leave_a_cached_line`;
+  - the card unlock's answer: `dsp::tests::the_card_unlock_answer_leaves_a_cached_line`.
+- A state load (RAM replaced): `icache_tests::a_state_keeps_stale_lines` (save with a stale line,
+  load, the fetch gives the stale code, a re-save is byte for byte the same).
+
+**The engines.**
+- `Cpu::step` fetches through `Bus::ifetch`. Its fetch-line cache also keeps how the line uses the
+  cache (`translate_fetch_ctl`), and HID0 writes empty it.
+- `run_fast`'s unpolled loop does the same, with its page's control.
+- The idle-loop analysis reads what a fetch would see, without touching the cache.
+- `icbi` and `mtspr HID0` always run on `step` (`needs_step`).
+- The JIT compiles blocks from what a fetch would see (`Bus::ifetch_peek`). At a block's first
+  instruction and at each line it enters, it calls `icache_line`: the interpreter's fetch of that
+  line through the cache, then a check of the block's words against it. A mismatch (a refill read
+  new bytes) stops the block before that instruction, and the interpreter runs it.
+- A line leaving the cache whose bytes differ from RAM drops the blocks built from it, as a write
+  does.
+- Phase 3 replaces the call with inline code.
+- JIT_CHECK journals each cache set a block changes, undoes them, replays the block's fetches on
+  the interpreter and compares those sets. The lockstep's save states compare the whole cache at
+  every field.
+
+**Tests.**
+- `tests/roms/icache` cases 1-10 on every engine. Cases 9 (ILOCK) and 10 (a cache-inhibited IBAT)
+  were added with the model; at f62ad64 they failed first, like 1, 4, 5, 6 and 7.
+- `icache::tests` (Tables 3-2 and 3-3, icbi, ICFI).
+- `icache_tests` (the paths above; ILOCK, ICE, the I bit; the state tests; versions 9 and 8
+  refused, and a real version 9 state from f62ad64 when `MANGO_V9_STATE` names one).

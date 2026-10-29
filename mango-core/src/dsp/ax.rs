@@ -479,6 +479,24 @@ mod tests {
         assert!(written.contains(&(0x2000, 0x280)) && written.contains(&(0x1000, 0xC0)));
     }
 
+    /// The parameter block's write-back (its current address) over a cached line leaves the
+    /// line's code as it was until icbi (`icache_tests`).
+    #[test]
+    fn the_pb_write_back_leaves_a_cached_line() {
+        let aram = vec![0x11u8; 0x10000];
+        crate::icache_tests::hle_stays_stale(
+            "AX",
+            0x1000 + pb::CUR_ADDR as u32,
+            |bus| {
+                pcm_voice(&mut bus.ram, 0x1000, 0, 399, false);
+                list(&mut bus.ram, &[0x02, 0, 0x1000, 0x03, 0x0E, 0, 0x500, 0, OUT, 0x0F]);
+            },
+            |bus| {
+                run_list(0, Rev::Melee, &mut bus.ram, &aram, &mut Vec::new());
+            },
+        );
+    }
+
     #[test]
     fn a_voice_without_a_loop_stops_at_its_end_and_a_loop_wraps() {
         let (mut ram, mut aram) = machine();

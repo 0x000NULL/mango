@@ -102,10 +102,11 @@ fn needs_step(op: u32) -> bool {
         31 => match (op >> 1) & 0x3FF {
             146 => true, // mtmsr
             467 => {
-                // mtspr DEC, IBAT0U..IBAT3L
+                // mtspr DEC, IBAT0U..IBAT3L, HID0 (the instruction cache's ICE, ILOCK, ICFI)
                 let spr = ((op >> 16) & 0x1F) | ((op >> 6) & 0x3E0);
-                spr == 22 || (528..=535).contains(&spr)
+                spr == 22 || (528..=535).contains(&spr) || spr == 1008
             }
+            982 => true, // icbi: the instruction cache changes under the fetch
             _ => false,
         },
         _ => false,
@@ -210,17 +211,21 @@ impl Cpu {
         let sources = if fast.check { bus.sources() } else { 0 };
         // The fetch translation of the current 4 KB page (BATs or real mode only: a page-table
         // search can set R, so it is left to `step`).
-        let mut page = (1u32, 0u32);
+        // With it, how fetches there use the instruction cache (`Cpu::translate_fetch_ctl`).
+        let mut page = (1u32, 0u32, 0u32);
+        let hid0 = self.hid0 & (super::HID0_ICE | crate::icache::HID0_ILOCK);
         while self.cycles < horizon {
             let pc = self.pc;
             if pc & !0xFFF != page.0 {
                 let pa = if msr & super::msr::IR == 0 {
-                    Some(pc)
+                    Some((pc, hid0))
                 } else {
-                    Self::bat_translate(&self.ibat, problem, pc).filter(|&(_, attrs)| attrs & 3 != 0).map(|(pa, _)| pa)
+                    Self::bat_translate(&self.ibat, problem, pc)
+                        .filter(|&(_, attrs)| attrs & 3 != 0)
+                        .map(|(pa, attrs)| (pa, if attrs & 0x20 != 0 { 0 } else { hid0 }))
                 };
                 match pa {
-                    Some(pa) if bus.is_memory(pa & !0xFFF) && bus.is_memory(pa | 0xFFF) => page = (pc & !0xFFF, pa & !0xFFF),
+                    Some((pa, ctl)) if bus.is_memory(pa & !0xFFF) && bus.is_memory(pa | 0xFFF) => page = (pc & !0xFFF, pa & !0xFFF, ctl),
                     _ => return Ok(()),
                 }
             }
@@ -231,7 +236,7 @@ impl Cpu {
                     Ran::Poll => return Ok(()),
                 }
             }
-            let op = bus.read32(page.1 | (pc & 0xFFF));
+            let op = bus.ifetch(page.1 | (pc & 0xFFF), page.2);
             if needs_step(op) {
                 return Ok(());
             }
@@ -370,10 +375,17 @@ impl Cpu {
         e
     }
 
-    /// The instruction word at `ea` through the BATs or real mode, without side effects (None
-    /// if that does not reach RAM).
+    /// The instruction word at `ea` through the BATs or real mode, as a fetch would read it (the
+    /// instruction cache's copy where it holds the line), without side effects (None if that does
+    /// not reach RAM).
     fn peek_fetch(&self, bus: &Bus, ea: u32) -> Option<u32> {
-        let pa = if self.msr & super::msr::IR == 0 { ea } else { Self::bat_translate(&self.ibat, self.msr & super::msr::PR != 0, ea)?.0 };
-        (bus.is_memory(pa) && bus.is_memory(pa + 3)).then(|| bus.ram_read32(pa))
+        let hid0 = self.hid0 & (super::HID0_ICE | crate::icache::HID0_ILOCK);
+        let (pa, ctl) = if self.msr & super::msr::IR == 0 {
+            (ea, hid0)
+        } else {
+            let (pa, attrs) = Self::bat_translate(&self.ibat, self.msr & super::msr::PR != 0, ea)?;
+            (pa, if attrs & 0x20 != 0 { 0 } else { hid0 })
+        };
+        (bus.is_memory(pa) && bus.is_memory(pa + 3)).then(|| bus.ifetch_quiet(pa, ctl))
     }
 }

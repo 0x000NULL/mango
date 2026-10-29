@@ -14,6 +14,9 @@ pub mod dsp;
 pub mod exi;
 pub mod font;
 pub mod gx;
+pub mod icache;
+#[cfg(test)]
+mod icache_tests;
 pub mod pi;
 pub mod si;
 pub mod state;
@@ -160,6 +163,7 @@ impl Gamecube {
         state::VERSION.put(&mut w);
         self.game_id().put(&mut w);
         w.section(b"CPU ", |w| self.cpu.put(w));
+        w.section(b"ICAC", |w| self.bus.icache_put(w));
         self.bus.save_state(&mut w);
         w.section(b"MISC", |w| self.fields.put(w));
         let renderer = self.bus.gx.renderer.save_state().map_err(state::StateError::Renderer)?;
@@ -197,6 +201,11 @@ impl Gamecube {
             return Err(StateError::OtherGame(id));
         }
         r.section(b"CPU ", |r| self.cpu.get(r))?;
+        let mut icache = None;
+        r.section(b"ICAC", |r| {
+            icache = Some(bus::Bus::icache_get(r)?);
+            Ok(())
+        })?;
         self.bus.load_state(&mut r)?;
         r.section(b"MISC", |r| self.fields.get(r))?;
         let (renderer, ram) = (&mut self.bus.gx.renderer, &self.bus.ram);
@@ -207,6 +216,9 @@ impl Gamecube {
         if !r.done() {
             return Err(StateError::Short);
         }
+        // The cache's lines are rebuilt from the RAM just loaded, plus its shadows.
+        let (icache, shadows) = icache.expect("read above");
+        self.bus.icache_apply(icache, &shadows);
         self.bus.after_load();
         self.fast.clear();
         self.cpu.clear_fetch_line();
