@@ -53,6 +53,13 @@ stream ends as it starts (logged; CLEAN-ROOM "DVD audio streaming"). None of the
 streams: F-Zero GX's only E1h (field 199) queues nothing (E1010000h, position 0, length 0), and the
 others' music is CPU- or DSP-decoded (.afc, .hps, .dsp, .adx/.ahx in their file tables).
 
+Known limit (2026-10-19): **no instruction cache yet.** Every engine fetches coherently from
+RAM, so code that overwrites instructions it has cached, and relies on the cache keeping the old
+ones, runs the new bytes instead. F-Zero GX stops at field 231 on this (CLEAN-ROOM "Observed
+from F-Zero GX, its instruction cache use"). The model is M6-ICACHE step 2. It will leave out
+speculative fetch down a predicted path, which can fill or evict lines that never execute on
+the hardware, and the six-entry instruction queue that `isync` discards.
+
 Known limit (2026-10-19): the IPL mask ROM holds only our substitute ANSI font (CLEAN-ROOM "The
 substitute IPL font"). Its SJIS font reads as zeros, so a Japanese disc that draws the system
 font from the ROM gets none (to do when a title needs it, from X.Org's public-domain k14).
