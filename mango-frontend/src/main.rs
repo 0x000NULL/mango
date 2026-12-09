@@ -20,7 +20,7 @@
 //! p90=Wms p99=Wms p999=Wms misses_q1=M misses_q2=M misses_q3=M slack_q2=Sms hash=H` (worst60 and
 //! the percentiles over fields 61..N; the picture is taken every field, as when playing). The
 //! misses are Starfruit's frame-queue gate, simulated from the measured field costs (`queue`): a
-//! 59.94 Hz presenter with Q fields of lead. The PROGRESS speed table is always taken under
+//! 59.94 Hz presenter with Q fields of lead. The speed table is always taken under
 //! `--profile dist`. Exit status: 0 ok, 2 error.
 //!
 //! Default keys (controller 1): X=A Z=B C=X S=Y A=Z Q=L W=R Enter=START, the arrows push the

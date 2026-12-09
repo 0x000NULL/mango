@@ -28,7 +28,7 @@ dirs = "7"
 toml = "1"
 serde = { version = "1", features = ["derive"] }
 png = "0.18"
-# Save-state compression (MIT; M4-DESIGN answer 4, docs/DEPS.md): the block format only.
+# Save-state compression (MIT; M4-DESIGN answer 4; fruit-basket's docs/DEPS.md): the block format only.
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 
 [target.'cfg(windows)'.dependencies]

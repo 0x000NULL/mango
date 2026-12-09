@@ -1,0 +1,81 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: cargo test + own programs
+    # GitHub-hosted only: this repository is public and never uses self-hosted runners. No GPU
+    # here: the software renderer, the interpreter, the fast run loop and the JIT.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: System libraries (ALSA, udev) for the frontend
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev
+      - name: Cache the test suites
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/mango-tests
+          key: mango-tests-${{ hashFiles('scripts/tests-pin.txt', 'scripts/fetch-tests.sh') }}
+      - name: TestFloat 3e vectors and glslang (built from the pinned tarballs with the host toolchain)
+        # fetch-tests.sh checks each tarball's sha256 and is a no-op when its STAMP matches; the FPU
+        # test fails, never skips, if the vectors are missing (MANGO_TESTS_REQUIRED below).
+        run: sh scripts/fetch-tests.sh "$RUNNER_TEMP/mango-tests"
+      - name: cargo test, debug (overflow checks)
+        env:
+          MANGO_TESTS_DIR: ${{ runner.temp }}/mango-tests
+          MANGO_TESTS_REQUIRED: "1"
+        run: cargo test --workspace --locked
+      - name: cargo test --release
+        env:
+          MANGO_TESTS_DIR: ${{ runner.temp }}/mango-tests
+          MANGO_TESTS_REQUIRED: "1"
+          # Thin-LTO links of the frontend and the wgpu examples side by side can run a runner out
+          # of memory: four at a time.
+          CARGO_BUILD_JOBS: "4"
+        run: cargo test --workspace --release --locked
+      - name: the goldens and gates again on the fast run loop (every engine must match the reference)
+        env:
+          MANGO_TESTS_DIR: ${{ runner.temp }}/mango-tests
+          MANGO_TESTS_REQUIRED: "1"
+          MANGO_ENGINE: fast
+          CARGO_BUILD_JOBS: "4"
+        run: cargo test --release --locked -p mango-test
+      - name: the goldens and gates again on the JIT (x86-64 here)
+        env:
+          MANGO_TESTS_DIR: ${{ runner.temp }}/mango-tests
+          MANGO_TESTS_REQUIRED: "1"
+          MANGO_ENGINE: jit
+          CARGO_BUILD_JOBS: "4"
+        run: cargo test --release --locked -p mango-test
+      - name: mango-ffi for iOS (device and simulator)
+        # CORE-ABI: the rlib the Fruit Basket iOS app links must build for both.
+        run: |
+          cargo build --locked -p mango-ffi --target aarch64-apple-ios
+          cargo build --locked -p mango-ffi --target aarch64-apple-ios-sim
+      - name: mango-ffi for Android (check)
+        # A check needs no NDK linker.
+        run: cargo check --locked -p mango-ffi --target aarch64-linux-android
+      - name: mango-jit for Android (check; the dual-mapped executable memory)
+        run: cargo check --locked -p mango-jit --tests --target aarch64-linux-android
+      - name: mango-jit at its rust-version floor, 1.96 (Cranelift 0.136's MSRV; the workspace stays 1.89)
+        run: |
+          rustup toolchain install 1.96 --profile minimal
+          cargo +1.96 test --locked -p mango-jit
+      - name: mango-core's tests for ARM64 (check)
+        # The core has no architecture-specific code; its tests must keep building for phones.
+        run: cargo check --locked -p mango-core --tests --target aarch64-linux-android

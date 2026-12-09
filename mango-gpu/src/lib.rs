@@ -3320,7 +3320,7 @@ mod tests {
     /// write it for a phone's driver: it must be written, and must keep GLSL ES's rules that
     /// naga does not check for us. `invariant` only on outputs: naga writes `invariant
     /// gl_FragCoord` for a fragment input from an @invariant position, which every conformant
-    /// GLES driver refuses (ef107ab; gfx-rs/wgpu#4481). Each is also compiled by Khronos's
+    /// GLES driver refuses (6735d55; gfx-rs/wgpu#4481). Each is also compiled by Khronos's
     /// reference compiler, glslang (MANGO_GLSLANG, else MANGO_TESTS_DIR's from
     /// scripts/fetch-tests.sh); required under MANGO_TESTS_REQUIRED=1, as every pinned suite.
     #[test]

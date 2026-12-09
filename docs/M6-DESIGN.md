@@ -1,7 +1,7 @@
 # M6 design: speed engines
 
 Draft for review (2026-10-18). M6's exit: `JIT_CHECK` clean
-over every exit title's checkpoints, and speed numbers for all three engines in PROGRESS. The
+over every exit title's checkpoints, and speed numbers for all three engines. The
 kickoff adds: cputest and all goldens identical with the JIT on, JIT_CHECK clean on both pinned
 titles, exception exactness at and inside block boundaries, and a design (not yet a test) for
 macOS MAP_JIT and Android W^X. iOS keeps the interpreter.
@@ -117,7 +117,7 @@ estimated JIT / GX floor, against 16.7 ms.
   fast-forward time and announced (main is 3, m5-dsp takes 4).
 - **Measure each step against its ceiling** (Starfruit's lesson: three attempts died at ~3%).
   Every step below has its ceiling above, and a bar: a step that does not reach its bar is
-  written up in PROGRESS and dropped.
+  written up and dropped.
 - **Where I work:** `mango-core/src/cpu/`, the new `mango-jit` crate, and Bus's fast paths
   (`next_event`, the store flags below). Every Bus change is reported.
 
@@ -201,9 +201,9 @@ Cranelift compiles the same blocks (step 3's discovery, lookup and invalidation 
   page table is searched afresh on every access, so its pages always take the slow path;
   Metroid Prime is the title to measure that on). Rebuilt when a DBAT or MSR[DR]/[PR] changes.
   Every compiled access: index, bounds-free load from the table, `ram_fast` compare (the pending
-  GPU copies, PROGRESS's M6 requirement), then the RAM access; the slow path is a helper doing
+  GPU copies, an M6 requirement from M3), then the RAM access; the slow path is a helper doing
   exactly what `Cpu::read*`/`write*` do. Stores also check `store_flags` (the write marks,
-  PROGRESS's other M6 requirement, and code invalidation). Unaligned accesses take the slow path
+  the other M6 requirement from M3, and code invalidation). Unaligned accesses take the slow path
   wherever the interpreter could raise an alignment exception.
 - **Exceptions:** an access helper that faults has already raised the exception exactly as the
   interpreter does (SRR0 the faulting instruction); the block stores its registers and leaves.
@@ -266,7 +266,7 @@ kind of instruction on title code was withdrawn on 2026-10-28), and visible on W
 3. Step 3: superseded by run_fast (above).
 4. Step 4, the JIT: integer/branch/load/store, then JIT_CHECK, then coverage.
 5. Step 5, the FP fast path: done whether or not the JIT lands first (iOS lives on run_fast + host FP; 2026-10-18; the share of FP and PS instructions in a Melee match given then was withdrawn on 2026-10-28).
-6. The speed table in PROGRESS: interp / run_fast / JIT, ms a field, Wind Waker 1100-1200, Melee
+6. The speed table: interp / run_fast / JIT, ms a field, Wind Waker 1100-1200, Melee
    1800-1900 and in play, hello and cputest; dist, best of two, under the lock on the development PC.
 
 Each step: rebase on origin/main, gates green (`cargo test --workspace` on the build host, titles on

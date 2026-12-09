@@ -229,8 +229,8 @@ is: before anything can observe RAM there.
   - the CPU: `Bus::read8..read64` and `write8..write64`, dcbz and the locked-cache DMA. The fast
     path's own bound is `Bus::ram_fast`: all of RAM, or 0 while anything is pending. So while
     nothing is pending an access costs what it always did, and while something is, every access
-    takes the out-of-line path, which checks the page and lands (measured: PROGRESS). The JIT (M6) must emit the same check in its RAM fast path; that goes in PROGRESS
-    as an M6 requirement.
+    takes the out-of-line path, which checks the page and lands (measured). The JIT (M6) must emit the same check in its RAM fast path, as an
+    M6 requirement.
   - DMA engines: DI (disc to RAM), EXI (memory card both ways), the DSP's ARAM DMA (both ways),
     audio DMA, the CP's FIFO and display-list reads, and VI scan-out of RAM.
   - the renderer itself: a TLUT load from the range, or a draw that reads the range with a
@@ -309,8 +309,8 @@ under 1% (the bar), measured in release on the interpreter, Wind Waker fields
 3. Textures, the cache, shader-side sampling: gxtest.
 4. Indirect, fog, the programmable blend path, EFB-to-texture copies: gxtest2, then WW and Melee.
 5. Scale 2x/3x, then the review frames.
-6. The fallback and device-lost paths, tested by forcing them (done, 66fd1a2).
-7. Measure before speed work (done, 130d429): `mango-test/perf/gpucost.rs` (Wind Waker, fields 1100-1200).
+6. The fallback and device-lost paths, tested by forcing them (done, 2532dc6).
+7. Measure before speed work (done, f5f3c5a): `mango-test/perf/gpucost.rs` (Wind Waker, fields 1100-1200).
    mango-gpu's cost is all on the CPU side. Two exact fixes took it from 67 to 38 ms a field:
    snapshot runs, and copy readback limited to the lines reached.
 8. GPU-resident EFB-to-texture copies (the proposal above, once approved).
@@ -321,13 +321,13 @@ under 1% (the bar), measured in release on the interpreter, Wind Waker fields
 Specialised pipelines (`spec.rs`) move to M9's speed work, on one condition
 (2026-10-17): if the Mac's reading shows GPU time dominating, they come back into M3.
 
-Each step lands green with its tests. The PSNR numbers go to PROGRESS as they are measured.
+Each step lands green with its tests. The PSNR numbers go to COMPAT as they are measured.
 
 ## M3's exit (2026-10-17)
 
 - Every pinned checkpoint meets the PSNR thresholds against mango-sw at 1x, on the development PC and on the
   Mac (homebrew ≥ 40 dB whole frame and ≥ 30 dB worst 32x32 tile; titles ≥ 35 / 25).
-- An upscaled 2x/3x frame reviewed (done: Wind Waker and Melee sheets approved at 03784ad).
+- An upscaled 2x/3x frame reviewed (done: Wind Waker and Melee sheets approved at 0f25c84).
 - The fallback and device-lost paths, forced in the gate (done).
 - GPU-resident EFB-to-texture copies, which also remove COMPAT's upscale limit.
 - The ubershader's GPU time on the Mac's Apple GPU, Wind Waker fields 1100-1200, when the Mac is

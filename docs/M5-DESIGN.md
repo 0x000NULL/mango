@@ -122,7 +122,7 @@ FLACs: the core's sink written to WAV by `mango-test --wav`, encoded with the ff
 `lib.rs` (`drain_audio`, the sink in `Gamecube`), `bus.rs` (AICR's rate to the DSP tick; DI's
 stream position to the AI if DTK is needed), `di.rs` (E1h-E4h only if DTK), `state.rs`
 (the version), `mango-frontend/src/glue.rs` (`make_sound`), `mango-test` (`--wav`).
-CLEAN-ROOM, COMPAT, PROGRESS entries under M5.
+CLEAN-ROOM and COMPAT entries under M5.
 
 ## Open questions
 

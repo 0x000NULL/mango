@@ -1,7 +1,7 @@
 //! What drawing costs the emulation thread: `gpucost <image> <fields> <measured>` runs the image
 //! to `fields`, timing the last `measured` fields under each renderer (none, mango-sw, mango-gpu
 //! with the frontend's deferred frames, mango-gpu waiting for every frame), and mango-gpu's split
-//! of its time. M3's measurement before specialised pipelines (PROGRESS).
+//! of its time. M3's measurement before specialised pipelines.
 
 use mango_core::gx::NullRenderer;
 use mango_test::{boot, frame_hash, gpu_frame, run_field};

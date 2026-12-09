@@ -1,0 +1,154 @@
+# Contributing to Mango
+
+Mango is a from-scratch GameCube emulator in Rust, Fruit Basket No. 6. Its siblings Starfruit and
+Kumquat were the templates for the workspace, the test harness, CI, the docs, the FFI, the
+frontend and the bench. No sibling has a PowerPC, so the Gekko is written fresh. `docs/COMPAT.md`
+lists every test program and title with its result; `docs/CLEAN-ROOM.md` records the sources,
+crates, tools and exposures; `docs/M3-DESIGN.md` to `docs/M9-GX-DESIGN.md` are the design notes.
+
+The direction (2026-10-16): straight to v1.0, no public v0.x. **GPU rendering via wgpu** on
+Windows, macOS, Linux, Android and iOS, with a CPU reference renderer for goldens, CI and the
+fallback. **A Cranelift JIT on desktop and Android.** iOS forbids a JIT, so the iPhone runs the
+interpreter with GPU rendering and is documented **"runs slow"**. **Native 1x by default plus an
+upscale setting** (desktop 2x/3x/4x, phones 2x); goldens and tests at 1x.
+
+## Ground rules
+
+- **Clean room.** Allowed: IBM's PowerPC 750CL/Gekko and PowerPC programming manuals, public
+  hardware docs (YAGCD; record each section used), US patents assigned to Nintendo/ArtX/ATI on
+  the Flipper hardware (body text and figures only; no SDK-derived appendices), the public
+  S3TC/DXT1 specs, Debian's gcc-powerpc-linux-gnu (pinned image) for our MIT homebrew,
+  licence-clean test suites (TestFloat/SoftFloat 3e, glslang as a tool), Starfruit/Kumquat/Fig
+  code, and crates with recorded licences (wgpu, naga, cranelift-*). libogc is never linked or
+  read (the RTEMS provenance statement of 2025-05-06); devkitPPC's compiler only as an approved
+  fallback. **Off-limits** (no source, no diffs, no docs): Dolphin (source, wiki, blog internals
+  and anything derived), every other GameCube/Wii emulator (Cemu too, out of caution), Nintendo's
+  SDK, microcode source, the IPL and the DSP ROM, and RE notes derived from those. A
+  contribution derived from one of them cannot be accepted.
+- **Observing titles.** Tracing what a title does (registers polled, values awaited, PCs as
+  locations, memory values) is allowed and recorded per case in `docs/CLEAN-ROOM.md`. A title's
+  executed code is never decoded. The DSP's protocols and data layouts were determined by
+  black-box testing and by inspection of how the titles' own code drives the DSP (including ARAM
+  and the memory card unlock's DSP task); the DSP microcode itself is never read. The DVD audio
+  stream's sample format may be learned only from the stream bytes of your own disc images, as
+  data. Never copy code or tables from a disc; the HLE is written from our own notes. Outside the
+  DSP, linked SDK libraries (OS, DVD, GX) are not a spec.
+- **Disc images only; no IPL, no DSP ROM, ever.** `.iso` `.gcm` `.ciso` (also in `.zip`),
+  streamed, never loaded whole. The HLE boot runs the disc's apploader. A clean-room substitute
+  font for games that ask the IPL for one. The DSP is HLE of AX, the Zelda/JAudio family and
+  Pikmin's microcode, identified by hash; unknown microcodes log and go silent. `.rvz` is
+  deferred (Dolphin's format).
+- **Two renderers.** `mango-sw` (CPU, 1x, exact) is the source of every hashed golden and the CI
+  renderer. `mango-gpu` (wgpu) is checked against it by PSNR on real GPUs, never hashed. Frames
+  reach the frontend and the ffi as RGBA via a one-frame-deferred async readback.
+- **Three CPU engines.** The interpreter (the reference), `Cpu::run_fast` (`MANGO_ENGINE=fast`:
+  polling only at deadlines, idle loops skipped exactly; iOS's engine), and the Cranelift JIT
+  (desktop and Android). `JIT_CHECK=1` compares every block against the interpreter. Measure a
+  ceiling before building speed work.
+- **No per-game hacks** without a documented justification in `docs/COMPAT.md`.
+- **Gates are gates.** A milestone is done only when its gate passes headless via `cargo test`.
+  Never weaken, skip or special-case a test. Regressions block.
+- **Goldens are pinned only after review** of a contact sheet of the PNGs. PNGs from commercial
+  discs are never committed.
+- **Discs are never committed.** `MANGO_TESTS_DIR` holds the test data (`scripts/fetch-tests.sh`);
+  `MANGO_ROMS` points at your own copies of the titles in `docs/COMPAT.md` (sha1s in a `MANIFEST`
+  beside them). Mango reads them and never writes beside them; tests that need them skip when the
+  variable is unset.
+- **Branding.** Read `docs/branding/README.txt` before touching any UI, README, icon, window
+  title or about screen. The fruit was renamed from Mangosteen to **Mango** (2026-10-16); the
+  Mango set lives in `docs/branding/`. The names and marks are not MIT-licensed (see `NOTICE`).
+- **Commits** are signed.
+
+## Layout
+
+```
+mango-core/        no dependencies, no GPU
+  cpu/             the Gekko: mod.rs (registers, exceptions, BATs + hashed page table (no TLB
+                   model), time base/decrementer, memory access, step/run, execute_one),
+                   interp.rs (the reference interpreter), fp.rs (PEM D.6/D.7 single<->double),
+                   softfloat.rs (exact IEEE rounding in integers, every RN mode), fpu.rs (PowerPC
+                   FP semantics: NaN rules, FPSCR, suppression, NI, paired singles, psq_*,
+                   dcbz_l), tests.rs + fpu_tests.rs
+  bus.rs           physical map: 24 MB RAM, hardware registers at 0C000000h (unmodelled blocks are
+                   a plain register file), the GX FIFO write address, the 16 KB locked cache at
+                   E0000000h
+  vi.rs, pi.rs     VI registers/beam/DI0-3/XFB scan-out (YCbYCr -> RGBA); PI INTSR/INTMR
+  disc/            DiscSource (streamed), ReaderSource, MemSource, CisoSource, the header and
+                   apploader; build.rs builds small GCM/CISO images (our programs, tests)
+  dol.rs           the DOL header
+  boot.rs          the boot HLE: IPL state, lowmem, bi2, the apploader's Init/Main/Close (calls
+                   return to 81300000h; its report callback is 81300010h), DOL boot
+  dsp/             the DSP interface and its HLE: mod.rs (mailboxes, ARAM, boot-task mails, the
+                   task manager), ax.rs, zelda.rs, adpcm.rs
+  audio.rs         the 48 kHz sink and the 32 to 48 kHz upsampler; stream.rs DVD audio streaming
+  ai.rs, di.rs     the audio interface; the disc interface and its drive commands
+  exi.rs, card.rs  EXI (the IPL chip's RTC, SRAM and mask ROM) and the memory cards
+  si.rs            the serial interface and the standard controller
+  gx/              the command processor, the GX FIFO and the gather pipe, vertex loading
+  font/            the substitute IPL font (built by build.rs from font/ansi.bdf)
+  state.rs         save states (versioned, one section per device)
+  tty.rs           our programs' mailbox at 1800h (magic MTTY, text, heartbeat, status)
+  lib.rs           Gamecube { cpu, bus, disc, boot }: with_disc / with_dol, run_frame (one field,
+                   a line at a time), frame, tty
+mango-sw/          the reference renderer
+mango-gpu/         the wgpu renderer
+mango-jit/         the Cranelift JIT (desktop and Android)
+mango-test/        lib (open_image incl. .zip, boot, run, frame, frame_hash xxh3, write_png; mkdisc:
+                   ELF -> DOL / flat) + CLI `mango-test` (--frames --png --expect --tty --boot
+                   --trace; exit 0/1/2) + `mango-mkdisc`; tests: boot.rs (own_programs_are_current),
+                   images.rs (ciso/zip/header/FST), testfloat.rs (the FPU against TestFloat 3e
+                   vectors in MANGO_TESTS_DIR/testfloat), cputest.rs, gxtest*.rs, gpu.rs (the PSNR
+                   gate, MANGO_GPU=1), engines.rs, states.rs, audio.rs, titles.rs (MANGO_ROMS);
+                   perf/ (measurement examples)
+mango-frontend/    bin `mango`: Starfruit's frontend on basket v0.6.0 (library, game window, states,
+                   settings, frame queue); glue.rs (Console over Gamecube: renderer, card A per
+                   region, lz4 slot bodies), input.rs (GC pad, triggers from PadWatch's gilrs);
+                   --headless/--bench [--renderer sw|gpu] [--scale 1-4] [--press F:B[:L]]
+mango-ffi/         rlib for the iOS and Android apps (CORE-ABI, docs/ffi-v1.7.md)
+tests/roms/        our MIT programs: common/ (crt0.S, gc.ld, mrt.c/.h), apploader/, hello/,
+                   cputest/ (self-checking: integer, FP, paired singles, exceptions, MMU), gxtest*,
+                   audiotest; built outputs + MANIFEST committed in tests/roms/bin (CI does not
+                   build them)
+scripts/           build-test-roms.sh (Docker, pin in rom-toolchain-pin.txt) + rom-compile.sh;
+                   fetch-tests.sh (TestFloat 3e and glslang, pinned in tests-pin.txt; host gcc)
+                   and fetch-tests-docker.sh (the same in the pinned Debian image, for Windows);
+                   extract-font.py (the substitute font's glyphs)
+```
+Workspace: edition 2024, rust-version 1.89 (mango-jit 1.96), release = thin LTO, `dist` profile =
+fat LTO.
+
+## Commands
+
+```sh
+cargo test --workspace
+cargo run --release -p mango-test -- tests/roms/bin/hello.iso --frames 60 --boot --tty --png out.png
+cargo run --release -p mango-frontend -- --headless --frames 60 --dump out.png <disc>
+cargo run --release -p mango-frontend -- <disc>            # the window (GPU; --renderer sw)
+cargo test -p mango-frontend -- render  # review PNGs in target/ui-renders (MANGO_ROM=<disc> for a title)
+bash scripts/build-test-roms.sh     # after editing tests/roms (Docker); commit tests/roms/bin
+bash scripts/fetch-tests-docker.sh  # TestFloat vectors and glslang into tools/tests (Windows)
+MANGO_TESTS_DIR=$PWD/tools/tests cargo test --release -p mango-test --test testfloat
+```
+
+On Linux, `sh scripts/fetch-tests.sh tools/tests` fetches the test data natively.
+`MANGO_TESTS_REQUIRED=1` turns the "MANGO_TESTS_DIR unset" skip into a failure (CI sets it).
+Linux builds need the ALSA and udev headers (`libasound2-dev libudev-dev`). Reference manuals and
+YAGCD go in `tools/ref` (gitignored).
+
+## Shared docs
+
+The fruit-basket repository's `docs/` (ECOSYSTEM, LAUNCHER-CONTRACT, RELEASING, DEPS) cover
+re-pins, releases and launcher flags. The basket-* crates are used at tag v0.6.0 and never edited
+from here. CORE-ABI is defined in the fruit-basket-ios repository's `docs/CORE-ABI.md`; Mango's
+v1.7 mapping is `docs/ffi-v1.7.md`. Any ABI change is a new revision.
+
+## CI
+
+`.github/workflows/ci.yml` runs on GitHub-hosted runners on every push and pull request. It
+fetches the test data (cached between runs), runs `cargo test --workspace` in debug and release
+with `MANGO_TESTS_REQUIRED=1`, runs mango-test's goldens and gates again on the fast run loop
+and on the JIT, builds mango-ffi for aarch64-apple-ios(-sim), checks mango-ffi, mango-jit and
+mango-core's tests for aarch64-linux-android, and tests mango-jit at its rust-version floor
+(1.96). It does not build tests/roms: the programs are committed and `own_programs_are_current`
+checks bin/MANIFEST. There is no GPU there: the PSNR gate (`tests/gpu.rs`, `MANGO_GPU=1`) runs
+on a machine with one.

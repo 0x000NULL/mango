@@ -129,7 +129,7 @@ fn melee_resumes_with_presses() {
     resumed_runs_match_the_continuous_one(&dir.join(melee), &presses, &[1900, 2255, 2600], 2800);
 }
 
-/// The nightly soak (MANGO_SOAK=1, the Linux box): resumed runs at many more checkpoints than the
+/// The soak (MANGO_SOAK=1, run by hand): resumed runs at many more checkpoints than the
 /// gate's, one test per title so each runs in its own title slot.
 fn soak(disc: &str, presses: &[&str], every: u64, to: u64) {
     if std::env::var("MANGO_SOAK").as_deref() != Ok("1") {

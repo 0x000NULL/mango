@@ -157,7 +157,7 @@ the renderer's own reads, all through mango-core's pending-page map.
   before it), which is the cost the GPU exists to avoid, so it is not done.
 
 Render scale 2x-4x (upscale contact sheets for Wind Waker and Melee approved
-2026-10-17, at 03784ad). EFB-to-texture copies are made at the render scale (GPU-resident
+2026-10-17, at 0f25c84). EFB-to-texture copies are made at the render scale (GPU-resident
 copies), so copy-sourced effects such as Wind Waker's composite are as sharp as the rest; the 3x
 sheet against the old 1x copies was approved on 2026-10-17. Texture-sourced detail (glyphs, art)
 stays at the texture's own resolution, as it should.

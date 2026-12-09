@@ -1,0 +1,29 @@
+Mango
+Copyright (c) 2026 Ethan Aldrich
+
+The source code in this repository is licensed under the MIT License (see LICENSE).
+
+Names and marks
+---------------
+The names "Fruit Basket" and "Mango" and the other fruit names of the Fruit Basket emulators,
+their marks and sprites, the application icons, and the artwork in docs/branding/ (and the copies
+of that artwork elsewhere in this repository) are not licensed under the MIT License. You may
+refer to the project by name. A build you distribute from modified source must use a different
+name and icon, and must not suggest that it is the official project.
+
+Fonts
+-----
+The player draws its interface with Archivo, Source Serif 4 and IBM Plex Mono, which come with
+the basket-ui crate (https://github.com/0x000NULL/fruit-basket). They are licensed under the SIL
+Open Font License 1.1; their licence texts are in that repository's basket-ui/assets/fonts/.
+
+The substitute IPL font (mango-core/font/ansi.bdf, built into the emulated mask ROM) is taken from
+X.Org's Misc Fixed 10x20 (font-misc-misc), which is in the public domain ("Public domain font.
+Share and enjoy.").
+
+Test data
+---------
+The test programs in tests/roms/ are Mango's own (MIT). Third-party test data and tools
+(Berkeley TestFloat/SoftFloat 3e, BSD-3-Clause; Khronos glslang, run only) are downloaded by
+scripts/fetch-tests.sh at pinned versions and are never committed; their sources and licences are
+listed in docs/CLEAN-ROOM.md. No game disc, IPL or DSP ROM is included or needed.

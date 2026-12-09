@@ -89,7 +89,7 @@ The order is approved.
    evidence (where it fails, what it expects). **The card library's unlock code and
    its DSP program are not read until that is decided.**
    *Since:* Melee rejected it; the unlock was then determined from how the game drives the card (CLEAN-ROOM).
-   The card now starts locked and accepts any answer (20bf5a3); the DSP task that computes the
+   The card now starts locked and accepts any answer (6aadb82); the DSP task that computes the
    answer is HLE'd from its interface in M5, its program never read (2026-10-18).
 2. **Analog triggers:** approved, from a second gilrs handle in mango-frontend as Starfruit's
    PadWatch reads gilrs; basket v0.6.0 untouched. The triggers come only from that handle (no
