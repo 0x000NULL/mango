@@ -149,7 +149,7 @@ fn open_zip(path: &Path) -> Result<Image> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut zip = zip::ZipArchive::new(file).with_context(|| format!("reading {} as a zip", path.display()))?;
     let names: Vec<String> =
-        zip.file_names().filter(|n| DISC_EXTENSIONS.contains(&extension(n).as_str()) || extension(n) == "dol").map(String::from).collect();
+        zip.file_names().flatten().filter(|n| DISC_EXTENSIONS.contains(&extension(n).as_str()) || extension(n) == "dol").map(String::from).collect();
     let name = match names.as_slice() {
         [one] => one.clone(),
         [] => bail!("{} holds no .iso/.gcm/.ciso/.dol", path.display()),
@@ -163,7 +163,7 @@ fn open_zip(path: &Path) -> Result<Image> {
     }
     let size = entry.size();
     if entry.compression() == zip::CompressionMethod::Stored {
-        let start = entry.data_start();
+        let start = entry.data_start().context("zip entry has no data offset")?;
         drop(entry);
         let file = File::open(path)?;
         let window = FileWindow { file, start, len: size, pos: 0 };

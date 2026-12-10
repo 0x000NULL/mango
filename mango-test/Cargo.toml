@@ -26,7 +26,7 @@ mango-gpu = { path = "../mango-gpu" }
 mango-jit = { path = "../mango-jit" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 png = "0.18"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
