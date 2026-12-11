@@ -1,0 +1,211 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  # A manual run builds every package and uploads them as workflow artifacts; only a tag
+  # publishes a GitHub release (the release job below runs for refs/tags/v* alone).
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: unit tests
+    # GitHub-hosted only: this repository is public and never uses self-hosted runners.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Linux build dependencies (ALSA for cpal, udev for gilrs)
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev
+      - uses: Swatinem/rust-cache@v2
+      # The crates whose tests need no downloaded suite, and our own programs' gates (the full
+      # suite, TestFloat and glslang included, runs in ci.yml on every push).
+      - run: cargo test --release --locked -p mango-core -p mango-ffi -p mango-frontend -p mango-test
+        env:
+          CARGO_BUILD_JOBS: "4"
+
+  build:
+    name: build ${{ matrix.name }}
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # `arch` is what the packaged binary must be (the check after the build); macos-latest
+          # is Apple Silicon, so macos-x64 cross-builds there and trains through Rosetta
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            arch: x86-64
+          - name: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar
+            arch: x86-64
+          - name: macos-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar
+            arch: x86_64
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        # llvm-tools for scripts/pgo-build.sh's llvm-profdata
+        with:
+          targets: ${{ matrix.target }}
+          components: llvm-tools
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev file
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: The core's and the JIT's tests on ARM64
+        # The core and the JIT's aarch64 code generation on the mobile CPUs' architecture (ci.yml
+        # only checks them for Android).
+        if: matrix.name == 'macos-arm64'
+        run: cargo test --release --locked -p mango-core -p mango-jit --lib
+      - name: Keep build paths out of the binary
+        shell: bash
+        run: |
+          home="${CARGO_HOME:-$HOME/.cargo}"
+          ws="$GITHUB_WORKSPACE"
+          if [ "$RUNNER_OS" = "Windows" ]; then home="$(cygpath -w "$home")"; ws="$(cygpath -w "$ws")"; fi
+          echo "RUSTFLAGS=--remap-path-prefix=$home=cargo --remap-path-prefix=$ws=mango" >> "$GITHUB_ENV"
+      - name: Build the player (PGO, trained on our own programs)
+        # scripts/pgo-build.sh instruments, trains on tests/roms/bin (MIT, committed), merges with
+        # this toolchain's llvm-profdata and builds `--profile dist` with the profile, for the
+        # row's target (x86_64-apple-darwin trains through Rosetta on the arm64 Mac); it fails when
+        # the instrumented binary left no profile. No commercial disc is used. RUSTFLAGS from the
+        # step above are kept by the script.
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/pgo-build.sh --target ${{ matrix.target }}
+          ls target/pgo-use/${{ matrix.target }}/dist/
+      - name: The packaged binary is the row's architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          d=target/pgo-use/${{ matrix.target }}/dist
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            got=$(lipo -archs "$d/mango")
+            echo "lipo: $got"
+            [ "$got" = "${{ matrix.arch }}" ] || { echo "mango is $got, not ${{ matrix.arch }}" >&2; exit 1; }
+          else
+            f="$d/mango"
+            [ "${{ runner.os }}" = "Windows" ] && f="$d/mango.exe"
+            got=$(file -b "$f")
+            echo "file: $got"
+            case "$got" in *"${{ matrix.arch }}"*) ;; *) echo "mango is not ${{ matrix.arch }}" >&2; exit 1 ;; esac
+          fi
+      - name: Stage the package
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg="mango-${GITHUB_REF_NAME}-${{ matrix.name }}"
+          mkdir -p "dist/$pkg"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp "target/pgo-use/${{ matrix.target }}/dist/mango.exe" "dist/$pkg/"
+          else
+            cp "target/pgo-use/${{ matrix.target }}/dist/mango" "dist/$pkg/"
+          fi
+          cp README.md LICENSE NOTICE CHANGELOG.md "dist/$pkg/"
+          echo "PKG=$pkg" >> "$GITHUB_ENV"
+      - name: The packaged binary reproduces our goldens
+        # The staged binary itself, headless on mango-sw, on temp copies of our MIT discs
+        # (tests/roms/bin): hello and gxtest at 30 fields, their goldens in mango-test's boot.rs
+        # and gxtest.rs (approved 2026-10-16). macos-x64 runs under Rosetta.
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe="dist/$PKG/mango"
+          [ "${{ runner.os }}" = "Windows" ] && exe="$exe.exe"
+          run=()
+          if [ "${{ matrix.target }}" = x86_64-apple-darwin ] && [ "$(uname -m)" = arm64 ]; then run=(arch -x86_64); fi
+          tmp=$(mktemp -d)
+          cp tests/roms/bin/hello.iso tests/roms/bin/gxtest.iso "$tmp/"
+          bad=0
+          for spec in "hello 30 084b6ac0f305d218" "gxtest 30 bcb3f13e590fba3f"; do
+            set -- $spec
+            out=$(${run[@]+"${run[@]}"} "$exe" --headless --frames "$2" "$tmp/$1.iso" 2>&1 | tail -1)
+            echo "$1 $2: $out"
+            case "$out" in *" $3") ;; *) echo "::error::$1 at $2 fields: expected frame hash $3"; bad=1 ;; esac
+          done
+          rm -rf "${tmp:?}"
+          exit $bad
+      - name: Archive (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: Compress-Archive -Path "dist/$env:PKG" -DestinationPath "dist/$env:PKG.zip"
+      - name: Archive (tar.gz)
+        if: matrix.archive == 'tar'
+        shell: bash
+        run: tar -C dist -czf "dist/$PKG.tar.gz" "$PKG"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Checksums (<asset>.sha256 beside each package)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd assets
+          for f in *.zip *.tar.gz; do sha256sum -- "$f" > "$f.sha256"; done
+          cat *.sha256
+      - name: The mobile apps' golden disc (tests/roms/bin/hello.iso, MIT, with LICENSE and NOTICE)
+        # mango-ffi/tests/abi.rs pins its frame through create_disc after 60 fields on mango-sw
+        # (docs/ffi-v1.7.md); the committed disc is the one CI tested (tests/roms/bin/MANIFEST).
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp tests/roms/bin/hello.iso assets/mango-hello.iso
+          cp LICENSE assets/LICENSE.txt
+          cp NOTICE assets/NOTICE.txt
+          (cd assets && for f in mango-hello.iso LICENSE.txt NOTICE.txt; do sha256sum -- "$f" > "$f.sha256"; done && cat mango-hello.iso.sha256)
+      - name: Release notes for this tag (its CHANGELOG section)
+        shell: bash
+        run: |
+          set -euo pipefail
+          awk -v tag="$GITHUB_REF_NAME" '
+            /^## / { on = ($2 == tag) }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then echo "No CHANGELOG section for $GITHUB_REF_NAME" > notes.md; fi
+          cat notes.md
+      - uses: softprops/action-gh-release@v3
+        with:
+          name: Mango ${{ github.ref_name }}
+          body_path: notes.md
+          files: assets/*
+          fail_on_unmatched_files: true
