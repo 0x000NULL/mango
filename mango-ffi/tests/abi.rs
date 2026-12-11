@@ -85,7 +85,9 @@ fn note(core: *mut FbCore) -> String {
 fn split(state: &[u8]) -> (&[u8], mango_core::gx::rstate::RendererState) {
     let at = (0..state.len().saturating_sub(8))
         .rev()
-        .find(|&i| &state[i..i + 4] == b"RNDR" && u32::from_le_bytes(state[i + 4..i + 8].try_into().unwrap()) as usize == state.len() - i - 8)
+        .find(|&i| {
+            &state[i..i + 4] == b"RNDR" && u32::from_le_bytes(state[i + 4..i + 8].try_into().unwrap()) as usize == state.len() - i - 8
+        })
         .expect("a RNDR section ends the state");
     let r = mango_core::gx::rstate::RendererState::from_bytes(&state[at + 8..], 640, 528).expect("the renderer's state parses");
     (&state[..at], r)
@@ -93,6 +95,39 @@ fn split(state: &[u8]) -> (&[u8], mango_core::gx::rstate::RendererState) {
 
 fn software(core: *mut FbCore) {
     assert_eq!(unsafe { fb_mango_set_renderer(core, FB_MANGO_RENDERER_SOFTWARE) }, FbStatus::Ok);
+}
+
+fn text(f: impl Fn(*mut std::ffi::c_char, usize) -> usize) -> String {
+    let mut buf = [0u8; 128];
+    let n = f(buf.as_mut_ptr().cast(), buf.len());
+    assert_eq!(f(std::ptr::null_mut(), 0), n, "snprintf style: the full length whatever the cap");
+    String::from_utf8(buf[..n].to_vec()).unwrap()
+}
+
+/// The pad as the machine polls it (SI's reply, as the game sees it).
+fn pad(core: *mut FbCore, port: usize) -> Option<mango_core::si::Pad> {
+    mango_ffi::machine(unsafe { &*core }).bus.si.pads[port]
+}
+
+/// The apps' golden (docs/ffi-v1.7.md): hello.iso through create_disc, 60 fields with no input on
+/// mango-sw, FNV-1a 64 of the 640 x 480 RGBA frame.
+const HELLO_GOLDEN: u64 = 0x59a8_bafe_d9e8_db25;
+
+#[test]
+fn hello_golden_on_mango_sw() {
+    let iso = image("hello.iso");
+    let ciso = Box::new(Image { bytes: mango_core::disc::build::build_ciso(&iso.bytes, 0x8000), fail_from: u64::MAX });
+    for img in [&iso, &ciso] {
+        let core = create(img);
+        software(core);
+        run(core, 60);
+        let (w, h, rgba) = picture(core);
+        let got = fnv1a(&rgba);
+        assert_eq!((w, h, got), (640, 480, HELLO_GOLDEN), "hello.iso @60: {w}x{h}, FNV-1a 64 {got:016x}");
+        assert_eq!(text(|p, n| unsafe { fb_mango_game_id(core, p, n) }), "mnge01");
+        assert_eq!(text(|p, n| unsafe { fb_mango_disc_id(core, p, n) }), "mnge01-0-00");
+        unsafe { fb_mango_destroy(core) };
+    }
 }
 
 #[test]
@@ -318,5 +353,316 @@ fn gpu_states_save_back_on_either_renderer() {
     assert!(got.xfb.is_empty());
     want.xfb.clear();
     assert!(want == got, "GPU to mango-sw: the renderer's part but the XFB pictures");
+    unsafe { fb_mango_destroy(sw) };
+}
+
+/// Rule (d): the buttons by position, the right bumper as Z, and the triggers: the axis alone
+/// (travel, no click), the bit alone (full travel and the click), both. Ports 1-3 start out; the
+/// host's inputs survive a state load and a reset (rule (g)).
+#[test]
+fn the_pads_as_the_game_sees_them() {
+    use mango_ffi::mask;
+    let img = image("hello.iso");
+    let core = create(&img);
+    software(core);
+    assert!(unsafe { fb_mango_pad_analog(core, 0) } && !unsafe { fb_mango_pad_analog(core, 1) });
+    assert!(pad(core, 0).is_some() && pad(core, 1).is_none());
+
+    unsafe { fb_mango_set_input(core, 0, mask::B | mask::Y | mask::A | mask::X | mask::START | mask::UP | mask::R | 1 << 9 | 1 << 2) };
+    let p = pad(core, 0).unwrap();
+    assert_eq!(p.buttons, 0x1F00 | 1 << 3 | 1 << 4, "A B X Y Start, up, Z; L1 and Select ignored");
+    assert_eq!((p.stick, p.c_stick, p.triggers), ((128, 128), (128, 128), (0, 0)), "at rest");
+
+    let axes: [i16; 6] = [-32768, 32767, 32767, -32768, 16384, 0];
+    unsafe { fb_mango_set_input(core, 0, 0) };
+    unsafe { fb_mango_set_axes(core, 0, axes.as_ptr(), 6) };
+    let p = pad(core, 0).unwrap();
+    assert_eq!((p.stick, p.c_stick), ((0, 0), (255, 255)), "left and down; right and up");
+    assert_eq!((p.buttons, p.triggers), (0, (128, 0)), "L's axis alone: travel, no click");
+    unsafe { fb_mango_set_input(core, 0, mask::R2) };
+    let p = pad(core, 0).unwrap();
+    assert_eq!((p.buttons, p.triggers), (1 << 5, (128, 255)), "R's bit alone: full travel and the click");
+    unsafe { fb_mango_set_input(core, 0, mask::L2) };
+    assert_eq!(pad(core, 0).unwrap().triggers, (255, 0), "both: the click and full travel");
+    unsafe { fb_mango_set_axes(core, 0, [100i16, -100].as_ptr(), 2) };
+    assert_eq!(pad(core, 0).unwrap().triggers, (255, 0), "missing axes are at rest");
+    assert_eq!(pad(core, 0).unwrap().stick, (128, 128));
+
+    unsafe { fb_mango_set_pad(core, 2, FB_PAD_DIGITAL) };
+    unsafe { fb_mango_set_input(core, 2, mask::START) };
+    run(core, 5);
+    let s = save(core);
+    unsafe { fb_mango_set_pad(core, 2, FB_PAD_NONE) };
+    assert!(pad(core, 2).is_none());
+    assert_eq!(unsafe { fb_mango_state_load(core, s.as_ptr(), s.len()) }, FbStatus::Ok);
+    assert!(pad(core, 2).is_none(), "a state load keeps the host's plugs");
+    unsafe { fb_mango_set_pad(core, 2, FB_PAD_DUALSHOCK) };
+    assert_eq!(unsafe { fb_mango_reset(core) }, FbStatus::Ok);
+    assert_eq!(pad(core, 2).map(|p| p.buttons), Some(1 << 12), "and a reset");
+    let mut out = [9u8; 2];
+    unsafe { fb_mango_rumble(core, 0, out.as_mut_ptr()) };
+    assert_eq!(out, [0, 0], "hello runs no motor");
+    unsafe { fb_mango_set_input(core, 7, mask::START) }; // no such port: nothing
+    unsafe { fb_mango_destroy(core) };
+}
+
+/// Rule (h): card and SRAM sizes, refusals and dirty flags; a state never carries either.
+#[test]
+fn cards_and_sram() {
+    let img = image("hello.iso");
+    let core = create(&img);
+    software(core);
+    let card = 16usize << 20;
+    assert_eq!(
+        (unsafe { fb_mango_card_size(core, 0) }, unsafe { fb_mango_card_size(core, 1) }, unsafe { fb_mango_card_size(core, 2) }),
+        (card, card, 0)
+    );
+    assert_eq!(unsafe { fb_mango_sram_size(core) }, 64);
+
+    let mut sram = [0u8; 64];
+    assert_eq!(unsafe { fb_mango_sram_read(core, sram.as_mut_ptr(), 64) }, 64);
+    assert!(!unsafe { fb_mango_sram_dirty(core) });
+    assert_eq!(unsafe { fb_mango_sram_write(core, sram.as_ptr(), 63) }, FbStatus::ErrArg, "a wrong length");
+    sram[0x12] ^= 0x40; // a setting the console keeps
+    assert_eq!(unsafe { fb_mango_sram_write(core, sram.as_ptr(), 64) }, FbStatus::Ok);
+
+    let mut a = vec![0xFFu8; card];
+    a[0x2000] = 7;
+    assert_eq!(unsafe { fb_mango_card_write(core, 0, a.as_ptr(), card - 1) }, FbStatus::ErrArg);
+    assert_eq!(unsafe { fb_mango_card_write(core, 2, a.as_ptr(), card) }, FbStatus::ErrArg, "no slot 2");
+    assert_eq!(unsafe { fb_mango_card_write(core, 0, a.as_ptr(), card) }, FbStatus::Ok);
+    run(core, 3);
+    assert_eq!(unsafe { fb_mango_sram_write(core, sram.as_ptr(), 64) }, FbStatus::ErrSave, "the right length after the first frame");
+    assert_eq!(unsafe { fb_mango_card_write(core, 1, a.as_ptr(), card) }, FbStatus::Ok, "cards at any time");
+    let ex = &mango_ffi::machine(unsafe { &*core }).bus.exi;
+    assert_eq!(
+        (ex.cards[0].as_ref().map(|c| c.data[0x2000]), ex.cards[1].is_some(), ex.sram[0x12]),
+        (Some(7), false, sram[0x12]),
+        "A in, B out"
+    );
+
+    let s = save(core);
+    let mut b = vec![0xFFu8; card];
+    b[0x2000] = 9;
+    assert_eq!(unsafe { fb_mango_card_write(core, 0, b.as_ptr(), card) }, FbStatus::Ok);
+    assert_eq!(unsafe { fb_mango_state_load(core, s.as_ptr(), s.len()) }, FbStatus::Ok);
+    let mut got = vec![0u8; card];
+    assert_eq!(unsafe { fb_mango_card_read(core, 0, got.as_mut_ptr(), card) }, card);
+    assert_eq!(got[0x2000], 9, "a state load never rolls a card back");
+    assert!(!unsafe { fb_mango_card_dirty(core, 0) });
+
+    // The game's writes (the core's own card tests drive the EXI; here the image changes).
+    {
+        let gc = mango_ffi::machine_mut(unsafe { &mut *core });
+        gc.bus.exi.cards[0].as_mut().unwrap().dirty = true;
+        gc.bus.exi.sram[0x13] ^= 1;
+    }
+    run(core, 1);
+    assert!(unsafe { fb_mango_card_dirty(core, 0) } && unsafe { fb_mango_sram_dirty(core) });
+    unsafe { fb_mango_card_read(core, 0, got.as_mut_ptr(), card) };
+    unsafe { fb_mango_sram_read(core, sram.as_mut_ptr(), 64) };
+    assert!(!unsafe { fb_mango_card_dirty(core, 0) } && !unsafe { fb_mango_sram_dirty(core) }, "read: clean");
+
+    unsafe { fb_mango_card_insert(core, 1, true) };
+    assert_eq!(
+        mango_ffi::machine(unsafe { &*core }).bus.exi.cards[1].as_ref().map(|c| c.data[0x2000]),
+        Some(7),
+        "B goes in with what was written to it"
+    );
+    unsafe { fb_mango_card_insert(core, 0, false) };
+    assert!(mango_ffi::machine(unsafe { &*core }).bus.exi.cards[0].is_none());
+    assert_eq!(unsafe { fb_mango_card_read(core, 0, got.as_mut_ptr(), card) }, card, "a card out of its slot still reads");
+    assert_eq!(got[0x2000], 9);
+    assert_eq!(unsafe { fb_mango_reset(core) }, FbStatus::Ok);
+    assert!(mango_ffi::machine(unsafe { &*core }).bus.exi.cards[1].is_some(), "a reset keeps the cards where they are");
+    unsafe { fb_mango_destroy(core) };
+}
+
+/// A copy of hello.iso whose game code is `code` (another game, or another region).
+fn recoded(code: &[u8; 6]) -> Box<Image> {
+    let mut img = image("hello.iso");
+    img.bytes[..6].copy_from_slice(code);
+    img
+}
+
+/// Rule (f), (k) and the probe on our discs; a DOL's id; truncated images are FB_ERR_IO.
+#[test]
+fn identity_region_and_probe() {
+    let img = image("hello.iso");
+    let core = create(&img);
+    assert_eq!(text(|p, n| unsafe { fb_mango_title(core, p, n) }), "Mango test program: hello");
+    assert_eq!(unsafe { fb_mango_region(core) }, FB_MANGO_REGION_USA);
+    unsafe { fb_mango_destroy(core) };
+
+    for (code, region) in [
+        (b"MNGP01", FB_MANGO_REGION_EUR),
+        (b"MNGU01", FB_MANGO_REGION_EUR),
+        (b"MNGJ01", FB_MANGO_REGION_JPN),
+        (b"MNGK01", FB_MANGO_REGION_USA),
+    ] {
+        let img = recoded(code);
+        let (mut id, mut title, mut r) = ([0u8; 32], [0u8; 64], 99u32);
+        let st = unsafe { fb_mango_probe(&file(&img), id.as_mut_ptr().cast(), 32, title.as_mut_ptr().cast(), 64, &mut r) };
+        assert_eq!(st, FbStatus::Ok);
+        let id = std::ffi::CStr::from_bytes_until_nul(&id).unwrap().to_str().unwrap();
+        assert_eq!((id, r), (String::from_utf8_lossy(code).to_ascii_lowercase().as_str(), region));
+        assert!(title.starts_with(b"Mango test program: hello\0"));
+    }
+    let null = std::ptr::null_mut();
+    assert_eq!(unsafe { fb_mango_probe(&file(&img), null, 0, null, 0, std::ptr::null_mut()) }, FbStatus::Ok);
+    assert_eq!(unsafe { fb_mango_probe(std::ptr::null(), null, 0, null, 0, std::ptr::null_mut()) }, FbStatus::ErrArg);
+    let junk = Image { bytes: vec![0x5A; 64 << 10], fail_from: u64::MAX };
+    assert_eq!(unsafe { fb_mango_probe(&file(&junk), null, 0, null, 0, std::ptr::null_mut()) }, FbStatus::ErrRom);
+
+    // Shorter than the header says: the FST ends at 1000Ch; a CISO's block map names more blocks.
+    let mut st = FbStatus::Ok;
+    let short = Image { bytes: img.bytes[..0x10000].to_vec(), fail_from: u64::MAX };
+    assert!(unsafe { fb_mango_create_disc(&file(&short), 1, &mut st) }.is_null());
+    assert_eq!(st, FbStatus::ErrIo);
+    assert_eq!(unsafe { fb_mango_probe(&file(&short), null, 0, null, 0, std::ptr::null_mut()) }, FbStatus::ErrIo);
+    let ciso = mango_core::disc::build::build_ciso(&img.bytes, 0x8000);
+    let short = Image { bytes: ciso[..ciso.len() - 0x800].to_vec(), fail_from: u64::MAX };
+    assert!(unsafe { fb_mango_create_disc(&file(&short), 1, &mut st) }.is_null());
+    assert_eq!(st, FbStatus::ErrIo);
+
+    let dol = program("hello.dol");
+    let core = unsafe { fb_mango_create(dol.as_ptr(), dol.len(), std::ptr::null(), 0, &mut st) };
+    assert_eq!(text(|p, n| unsafe { fb_mango_game_id(core, p, n) }), format!("gc-{:016x}", fnv1a(&dol)));
+    assert_eq!(text(|p, n| unsafe { fb_mango_disc_id(core, p, n) }), "");
+    assert_eq!(text(|p, n| unsafe { fb_mango_title(core, p, n) }), "");
+    assert_eq!(unsafe { fb_mango_region(core) }, FB_MANGO_REGION_USA);
+    assert_eq!(unsafe { fb_mango_set_disc(core, &file(&img), 1) }, FbStatus::ErrRom, "a DOL has no disc to change");
+    unsafe { fb_mango_destroy(core) };
+}
+
+/// v1.3's swap: the lid opens (the game sees DICVR's cover bit and its interrupt), closes on the
+/// new disc SWAP_FIELDS fields later; another game or region is FB_ERR_ROM and changes nothing;
+/// a reset boots the disc now in the drive.
+#[test]
+fn set_disc_swaps_through_the_lid() {
+    let img = image("hello.iso");
+    let core = create(&img);
+    software(core);
+    run(core, 10);
+    let cover = |c: *mut FbCore| mango_ffi::machine(unsafe { &*c }).bus.di.cover_open();
+    let other = recoded(b"MNGP01");
+    assert_eq!(unsafe { fb_mango_set_disc(core, &file(&other), 1) }, FbStatus::ErrRom);
+    assert!(!cover(core), "a refused disc changes nothing");
+    let mut second = image("hello.iso");
+    second.bytes[6] = 1; // disc 2 of the same game
+    assert_eq!(unsafe { fb_mango_set_disc(core, &file(&second), 1) }, FbStatus::Ok);
+    drop(img); // the first disc's callbacks are free once set_disc returns
+    assert!(cover(core));
+    assert_eq!(text(|p, n| unsafe { fb_mango_disc_id(core, p, n) }), "mnge01-1-00");
+    run(core, SWAP_FIELDS as u32);
+    assert!(cover(core), "open for SWAP_FIELDS fields");
+    run(core, 1);
+    assert!(!cover(core), "then closed");
+    assert_eq!(unsafe { fb_mango_set_disc(core, std::ptr::null(), 0) }, FbStatus::Ok);
+    run(core, 100);
+    assert!(cover(core), "count 0 leaves the lid open");
+    assert_eq!(unsafe { fb_mango_set_disc(core, &file(&second), 1) }, FbStatus::Ok);
+    run(core, 2);
+    assert!(!cover(core), "already open long enough: it closes");
+    assert_eq!(unsafe { fb_mango_reset(core) }, FbStatus::Ok);
+    assert_eq!(text(|p, n| unsafe { fb_mango_disc_id(core, p, n) }), "mnge01-1-00", "a reset boots the disc in the drive");
+    unsafe { fb_mango_destroy(core) };
+}
+
+/// Rule (a) on mango-sw: the scale is asked and kept, in effect 1; out of range is FB_ERR_ARG.
+/// Rule (c): a directory that does not exist is FB_ERR_ARG, NULL or "" is none.
+#[test]
+fn scale_and_cache_dir_arguments() {
+    let img = image("hello.iso");
+    let core = create(&img);
+    software(core);
+    assert_eq!(unsafe { fb_mango_set_render_scale(core, 0) }, FbStatus::ErrArg);
+    assert_eq!(unsafe { fb_mango_set_render_scale(core, 5) }, FbStatus::ErrArg);
+    assert_eq!(unsafe { fb_mango_set_render_scale(core, 2) }, FbStatus::Ok);
+    run(core, 2);
+    let s = status(core);
+    assert_eq!((s.scale, s.asked_scale, s.max_scale), (1, 2, 1));
+    assert_eq!((picture(core).0, picture(core).1), (640, 480), "1x on mango-sw");
+    let dir = std::env::temp_dir();
+    let missing = dir.join("mango-ffi-no-such-dir");
+    let c = |p: &std::path::Path| std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { fb_mango_set_cache_dir(core, c(&missing).as_ptr()) }, FbStatus::ErrArg);
+    assert_eq!(unsafe { fb_mango_set_cache_dir(core, c(&dir).as_ptr()) }, FbStatus::Ok);
+    assert_eq!(unsafe { fb_mango_set_cache_dir(core, c"".as_ptr()) }, FbStatus::Ok);
+    assert_eq!(unsafe { fb_mango_set_cache_dir(core, std::ptr::null()) }, FbStatus::Ok);
+    unsafe { fb_mango_destroy(core) };
+}
+
+/// Rule (e): the JIT on and off give the same machine (the RAM after 600 fields); where the build
+/// has none, set_jit(true) is FB_ERR_ARG.
+#[test]
+fn the_jit_changes_nothing_but_speed() {
+    let img = image("hello.iso");
+    let ram = |jit: bool| {
+        let core = create(&img);
+        software(core);
+        let st = unsafe { fb_mango_set_jit(core, jit) };
+        if jit && !jit_supported() {
+            assert_eq!(st, FbStatus::ErrArg);
+            unsafe { fb_mango_destroy(core) };
+            return None;
+        }
+        assert_eq!(st, FbStatus::Ok);
+        run(core, 600);
+        assert_eq!(unsafe { fb_mango_jit(core) }, jit);
+        let m = mango_ffi::machine(unsafe { &*core }).bus.ram.to_vec();
+        let pic = picture(core);
+        unsafe { fb_mango_destroy(core) };
+        Some((m, pic))
+    };
+    let off = ram(false).unwrap();
+    if let Some(on) = ram(true) {
+        assert!(on == off, "the same RAM and picture after 600 fields");
+    }
+    assert!(!unsafe { fb_mango_jit(std::ptr::null()) });
+}
+
+/// Rule (a) on a GPU (MANGO_GPU=1): frame_size doubles at 2x and the pointer is re-read; a state
+/// saved at 2x loads at 1x and on mango-sw, and its machine part equals a 1x state's (rule (i)).
+#[test]
+fn gpu_render_scale() {
+    if std::env::var("MANGO_GPU").as_deref() != Ok("1") {
+        eprintln!("skipped: MANGO_GPU=1 runs it on a GPU");
+        return;
+    }
+    let img = image("gxtest3.iso");
+    let one = create(&img);
+    run(one, 10);
+    let at1 = save(one);
+    unsafe { fb_mango_destroy(one) };
+
+    let two = create(&img);
+    assert_eq!(unsafe { fb_mango_set_render_scale(two, 2) }, FbStatus::Ok);
+    run(two, 10);
+    let s = status(two);
+    assert_eq!((s.scale, s.asked_scale), (2, 2), "{}", note(two));
+    let (w, h, _) = picture(two);
+    assert_eq!((w, h), (1280, 960));
+    let at2 = save(two);
+    // The machine part matches a 1x state's but for RAM the GPU's copies wrote: a copy to RAM is
+    // box-downsampled from the EFB at the scale, so its bytes can differ from 1x's (the CPU, the
+    // devices and every other byte do not).
+    let (m1, m2) = (split(&at1).0, split(&at2).0);
+    assert_eq!(m1.len(), m2.len());
+    let ram = m1.windows(4).position(|w| w == b"RAM ").expect("a RAM section") + 8;
+    let ram = ram..ram + (24 << 20);
+    let differ: Vec<usize> = (0..m1.len()).filter(|&i| m1[i] != m2[i]).collect();
+    eprintln!("2x against 1x at field 10: {} RAM bytes differ", differ.len());
+    assert!(differ.iter().all(|i| ram.contains(i)), "only RAM the copies wrote differs");
+    assert_eq!(unsafe { fb_mango_set_render_scale(two, 1) }, FbStatus::Ok);
+    run(two, 1);
+    assert_eq!((picture(two).0, status(two).scale), (640, 1));
+    assert_eq!(unsafe { fb_mango_state_load(two, at2.as_ptr(), at2.len()) }, FbStatus::Ok, "2x's state at 1x");
+    unsafe { fb_mango_destroy(two) };
+
+    let sw = create(&img);
+    software(sw);
+    run(sw, 1);
+    assert_eq!(unsafe { fb_mango_state_load(sw, at2.as_ptr(), at2.len()) }, FbStatus::Ok, "and on mango-sw");
     unsafe { fb_mango_destroy(sw) };
 }

@@ -1203,8 +1203,10 @@ version = "0.1.0"
 name = "mango-ffi"
 version = "0.1.0"
 dependencies = [
+ "log",
  "mango-core",
  "mango-gpu",
+ "mango-jit",
  "mango-sw",
  "wgpu",
 ]

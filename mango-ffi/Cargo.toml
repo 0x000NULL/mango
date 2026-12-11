@@ -15,3 +15,8 @@ mango-core = { path = "../mango-core" }
 mango-gpu = { path = "../mango-gpu" }
 mango-sw = { path = "../mango-sw" }
 wgpu = "30.0.1"
+log = "0.4"
+
+# No JIT on iOS (CORE-ABI v1.7 rule (e)): mango-jit is not linked there at all.
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+mango-jit = { path = "../mango-jit" }

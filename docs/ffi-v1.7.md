@@ -1,9 +1,9 @@
 # mango-ffi: CORE-ABI mapping and v1.7
 
 **Status: DRAFT, revised 2026-10-21 after both apps' reviews (Android 2026-10-20, iOS 2026-10-21,
-and the decisions on them).**
-Nothing in `mango-ffi` changes until it is agreed. Any change after it freezes is a new CORE-ABI
-revision.
+and the decisions on them); implemented in `mango-ffi` as drafted (2026-12-11).** The freeze
+waits on the two device tests below: rule (j)'s suspend on a real iPhone, and the Android
+device probe. Any change after it freezes is a new CORE-ABI revision.
 
 Mango (GameCube, No. 6, `fb_mango_`) on fruit-basket-ios `docs/CORE-ABI.md` (v1.6). Part 1 is what
 the existing calls (v1.0, v1.1 and the v1.3 pieces a disc machine needs) mean on the GameCube.
@@ -334,7 +334,8 @@ FbStatus fb_mango_probe(const FbFile* file, char* id, size_t id_cap,
 - `game_id`, `title`, `region` and `probe` on our discs.
 
 The golden: **`hello.iso` through `create_disc`, after 60 frames with no input, on mango-sw:
-640 × 480, FNV-1a 64 pinned at implementation**, `game_id` and `disc_id` pinned with it. GPU
+640 × 480, FNV-1a 64 `59a8bafed9e8db25`** (the CISO build of it gives the same), `game_id`
+`mnge01` and `disc_id` `mnge01-0-00` pinned with it (`hello_golden_on_mango_sw`). GPU
 pictures are never hashed (two-renderer rule); the apps' device tests check `renderedOnGpu` and
 `fell_back` as the phone probe does. When Mango is pinned, fbcore adds the golden in
 `rust/fbcore/tests/golden.rs`, mirrored in `CoreTests.swift`.
