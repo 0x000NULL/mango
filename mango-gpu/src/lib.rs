@@ -278,6 +278,18 @@ struct BuildQueue {
 /// cannot be used from two threads at once: wgpu-hal times out "Could not lock adapter context"),
 /// the queue only holds what was asked for, and each pipeline is built when a draw first needs
 /// it (`pipeline_ready`), never all at once at start-up.
+/// On Apple platforms the pipeline workers run at QoS user-interactive, as the emulation thread
+/// does (CORE-ABI v1.7 rule (b)); elsewhere at the default priority.
+#[cfg(target_vendor = "apple")]
+fn qos_user_interactive() {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    // SAFETY: changes only the calling thread's scheduling class.
+    unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+}
+
 struct Builder {
     queue: Arc<(Mutex<BuildQueue>, std::sync::Condvar)>,
     source: PipeSource,
@@ -292,6 +304,8 @@ impl Builder {
         for _ in 0..workers {
             let (q, src) = (queue.clone(), source.clone());
             std::thread::spawn(move || {
+                #[cfg(target_vendor = "apple")]
+                qos_user_interactive();
                 loop {
                     let job = {
                         let mut g = q.0.lock().unwrap();
