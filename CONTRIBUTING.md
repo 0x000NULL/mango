@@ -3,61 +3,62 @@
 Mango is a from-scratch GameCube emulator in Rust, Fruit Basket No. 6. Its siblings Starfruit and
 Kumquat were the templates for the workspace, the test harness, CI, the docs, the FFI, the
 frontend and the bench. No sibling has a PowerPC, so the Gekko is written fresh. `docs/COMPAT.md`
-lists every test program and title with its result; `docs/CLEAN-ROOM.md` records the sources,
-crates, tools and exposures; `docs/M3-DESIGN.md` to `docs/M9-GX-DESIGN.md` are the design notes.
+lists every test program and title with its result, `docs/CLEAN-ROOM.md` records the sources,
+crates, tools and exposures, and `docs/M3-DESIGN.md` to `docs/M9-GX-DESIGN.md` are the design
+notes.
 
-The direction (2026-10-16): straight to v1.0, no public v0.x. **GPU rendering via wgpu** on
-Windows, macOS, Linux, Android and iOS, with a CPU reference renderer for goldens, CI and the
-fallback. **A Cranelift JIT on desktop and Android.** iOS forbids a JIT, so the iPhone runs the
-interpreter with GPU rendering and is documented **"runs slow"**. **Native 1x by default plus an
-upscale setting** (desktop 2x/3x/4x, phones 2x); goldens and tests at 1x.
+The direction (2026-10-16) is straight to v1.0 with no public v0.x. Rendering is on the GPU
+through wgpu on Windows, macOS, Linux, Android and iOS, with a CPU reference renderer for goldens,
+CI and the fallback. There's a Cranelift JIT on desktop and Android. iOS forbids a JIT, so the
+iPhone runs the interpreter with GPU rendering and is documented "runs slow". The default is
+native 1x plus an upscale setting (desktop 2x/3x/4x, phones 2x), and goldens and tests are at 1x.
 
 ## Ground rules
 
-- **Clean room.** Allowed: IBM's PowerPC 750CL/Gekko and PowerPC programming manuals, public
-  hardware docs (YAGCD; record each section used), US patents assigned to Nintendo/ArtX/ATI on
-  the Flipper hardware (body text and figures only; no SDK-derived appendices), the public
-  S3TC/DXT1 specs, Debian's gcc-powerpc-linux-gnu (pinned image) for our MIT homebrew,
-  licence-clean test suites (TestFloat/SoftFloat 3e, glslang as a tool), Starfruit/Kumquat/Fig
-  code, and crates with recorded licences (wgpu, naga, cranelift-*). libogc is never linked or
-  read (the RTEMS provenance statement of 2025-05-06); devkitPPC's compiler only as an approved
-  fallback. **Off-limits** (no source, no diffs, no docs): Dolphin (source, wiki, blog internals
-  and anything derived), every other GameCube/Wii emulator (Cemu too, out of caution), Nintendo's
-  SDK, microcode source, the IPL and the DSP ROM, and RE notes derived from those. A
-  contribution derived from one of them cannot be accepted.
-- **Observing titles.** Tracing what a title does (registers polled, values awaited, PCs as
-  locations, memory values) is allowed and recorded per case in `docs/CLEAN-ROOM.md`. A title's
-  executed code is never decoded. The DSP's protocols and data layouts were determined by
-  black-box testing and by inspection of how the titles' own code drives the DSP (including ARAM
-  and the memory card unlock's DSP task); the DSP microcode itself is never read. The DVD audio
-  stream's sample format may be learned only from the stream bytes of your own disc images, as
-  data. Never copy code or tables from a disc; the HLE is written from our own notes. Outside the
-  DSP, linked SDK libraries (OS, DVD, GX) are not a spec.
-- **Disc images only; no IPL, no DSP ROM, ever.** `.iso` `.gcm` `.ciso` (also in `.zip`),
-  streamed, never loaded whole. The HLE boot runs the disc's apploader. A clean-room substitute
-  font for games that ask the IPL for one. The DSP is HLE of AX, the Zelda/JAudio family and
-  Pikmin's microcode, identified by hash; unknown microcodes log and go silent. `.rvz` is
-  deferred (Dolphin's format).
-- **Two renderers.** `mango-sw` (CPU, 1x, exact) is the source of every hashed golden and the CI
-  renderer. `mango-gpu` (wgpu) is checked against it by PSNR on real GPUs, never hashed. Frames
-  reach the frontend and the ffi as RGBA via a one-frame-deferred async readback.
-- **Three CPU engines.** The interpreter (the reference), `Cpu::run_fast` (`MANGO_ENGINE=fast`:
-  polling only at deadlines, idle loops skipped exactly; iOS's engine), and the Cranelift JIT
-  (desktop and Android). `JIT_CHECK=1` compares every block against the interpreter. Measure a
-  ceiling before building speed work.
-- **No per-game hacks** without a documented justification in `docs/COMPAT.md`.
-- **Gates are gates.** A milestone is done only when its gate passes headless via `cargo test`.
-  Never weaken, skip or special-case a test. Regressions block.
-- **Goldens are pinned only after review** of a contact sheet of the PNGs. PNGs from commercial
-  discs are never committed.
-- **Discs are never committed.** `MANGO_TESTS_DIR` holds the test data (`scripts/fetch-tests.sh`);
+- Mango is clean-room. Allowed: IBM's PowerPC 750CL/Gekko and PowerPC programming manuals, public
+  hardware docs (YAGCD; record each section used), US patents assigned to Nintendo/ArtX/ATI on the
+  Flipper hardware (body text and figures only; no SDK-derived appendices), the public S3TC/DXT1
+  specs, Debian's gcc-powerpc-linux-gnu (pinned image) for our MIT homebrew, licence-clean test
+  suites (TestFloat/SoftFloat 3e, glslang as a tool), Starfruit/Kumquat/Fig code, and crates with
+  recorded licences (wgpu, naga, cranelift-*). libogc is never linked or read (the RTEMS
+  provenance statement of 2025-05-06), and devkitPPC's compiler is only an approved fallback.
+  These are off-limits (no source, no diffs, no docs): Dolphin (source, wiki, blog internals and
+  anything derived), every other GameCube/Wii emulator (Cemu too, out of caution), Nintendo's SDK,
+  microcode source, the IPL and the DSP ROM, and RE notes derived from those. I can't accept a
+  contribution that's derived from one of them.
+- Tracing what a title does (registers polled, values awaited, PCs as locations, memory values) is
+  allowed and recorded per case in `docs/CLEAN-ROOM.md`. A title's executed code is never decoded.
+  The DSP's protocols and data layouts were determined by black-box testing and by inspection of
+  how the titles' own code drives the DSP (including ARAM and the memory card unlock's DSP task);
+  the DSP microcode itself is never read. The DVD audio stream's sample format may be learned only
+  from the stream bytes of your own disc images, as data. Never copy code or tables from a disc.
+  The HLE is written from our own notes. Outside the DSP, linked SDK libraries (OS, DVD, GX) are
+  not a spec.
+- Disc images only. There's no IPL and no DSP ROM, and there won't be. The formats are `.iso`
+  `.gcm` `.ciso` (also in `.zip`), streamed and never loaded whole. The HLE boot runs the disc's
+  apploader. There's a clean-room substitute font for games that ask the IPL for one. The DSP is
+  HLE of AX, the Zelda/JAudio family and Pikmin's microcode, identified by hash. Unknown
+  microcodes log and go silent. `.rvz` is deferred (Dolphin's format).
+- There are two renderers. `mango-sw` (CPU, 1x, exact) is the source of every hashed golden and
+  the CI renderer. `mango-gpu` (wgpu) is checked against it by PSNR on real GPUs, never hashed.
+  Frames reach the frontend and the ffi as RGBA via a one-frame-deferred async readback.
+- There are three CPU engines: the interpreter (the reference), `Cpu::run_fast`
+  (`MANGO_ENGINE=fast`: polling only at deadlines, idle loops skipped exactly; iOS's engine), and
+  the Cranelift JIT (desktop and Android). `JIT_CHECK=1` compares every block against the
+  interpreter. Measure a ceiling before building speed work.
+- No per-game hacks without a documented justification in `docs/COMPAT.md`.
+- A milestone is done only when its gate passes headless via `cargo test`. Don't weaken, skip or
+  special-case a test. A change that causes a regression doesn't go in.
+- Goldens are pinned only after a contact sheet of the PNGs has been reviewed. PNGs from
+  commercial discs are never committed.
+- Discs are never committed. `MANGO_TESTS_DIR` holds the test data (`scripts/fetch-tests.sh`);
   `MANGO_ROMS` points at your own copies of the titles in `docs/COMPAT.md` (sha1s in a `MANIFEST`
-  beside them). Mango reads them and never writes beside them; tests that need them skip when the
-  variable is unset.
-- **Branding.** Read `docs/branding/README.txt` before touching any UI, README, icon, window
-  title or about screen. The fruit was renamed from Mangosteen to **Mango** (2026-10-16); the
-  Mango set lives in `docs/branding/`. The names and marks are not MIT-licensed (see `NOTICE`).
-- **Commits** are signed.
+  beside them). Mango only reads them and never writes next to them. Tests that need them are
+  skipped when the variable isn't set.
+- Read `docs/branding/README.txt` before touching any UI, README, icon, window title or about
+  screen. The fruit was renamed from Mangosteen to Mango (2026-10-16), and the Mango set lives in
+  `docs/branding/`. The names and marks are not MIT-licensed (see `NOTICE`).
+- Commits are signed.
 
 ## Layout
 
