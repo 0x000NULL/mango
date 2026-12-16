@@ -3,6 +3,10 @@
 Mango is written from public documentation and its own tests. This file records every source
 used, every third-party crate and tool with its licence, and every exposure. Kept from day 1.
 
+Most of the code is written by an AI coding agent. The lists below are the rules it worked
+under: what it could open and what it could not. They cover what was read while the code was
+written. What a model saw in training can't be checked the same way.
+
 ## Off-limits (never read: no source, no diffs, no docs)
 
 - Dolphin: its source, wiki, blog posts about internals, and anything derived from them. That
