@@ -149,6 +149,6 @@ fn an_apploader_may_store_through_r13() {
     });
     let gc = mango_core::Gamecube::with_disc(mango_test::disc_from_bytes(img).unwrap()).unwrap();
     assert_eq!(gc.boot.entry, 0x8000_3100);
-    // The store landed below the base the boot chose (CLEAN-ROOM: 81400000h).
+    // The store landed below the base the boot chose (SOURCES: 81400000h).
     assert_eq!(gc.bus.ram_read32(0x0140_0000 - 0x5F00), 7);
 }

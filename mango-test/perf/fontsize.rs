@@ -1,4 +1,4 @@
-//! How big a decoded font F-Zero GX's buffer holds, by variation (CLEAN-ROOM, Exposures,
+//! How big a decoded font F-Zero GX's buffer holds, by variation (SOURCES, Exposures,
 //! 2026-10-21): `fontsize <image> <at> <fields> <size>...` (sizes in hex) runs the image once per
 //! size with the ROM's ANSI font decoding to that many bytes (ours, cut short or padded with 5Ah),
 //! and prints for each run: the field the CPU stopped at (if it did), the first field whose frame

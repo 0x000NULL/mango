@@ -141,7 +141,7 @@ pub fn transform(state: &GxState, v: &Vertex) -> XfVertex {
     let p4 = [v.pos[0], v.pos[1], v.pos[2], 1.0];
     let eye = [dot4(row(state, pm), p4), dot4(row(state, pm + 4), p4), dot4(row(state, pm + 8), p4)];
     // Normal matrices: 32 rows of 3 words at 400h; the position matrix's row index picks the
-    // row (our choice, CLEAN-ROOM: YAGCD gives the memory, not the indexing).
+    // row (our choice, SOURCES: YAGCD gives the memory, not the indexing).
     let nrow = |r: usize| {
         let at = 0x400 + ((v.pos_mtx as usize + r) % 32) * 3;
         [state.xf_f32(at), state.xf_f32(at + 1), state.xf_f32(at + 2)]

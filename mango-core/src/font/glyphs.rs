@@ -2,7 +2,7 @@
 //! time) and the crate's tests (std only: mango-core has no dependencies).
 //!
 //! The glyphs are a public-domain bitmap font (`font/ansi.bdf`, from X11 misc-fixed 10x20 by
-//! `scripts/extract-font.py`; CLEAN-ROOM "The substitute IPL font"). The font file's header and
+//! `scripts/extract-font.py`; SOURCES "The substitute IPL font"). The font file's header and
 //! the Yay0 compression follow YAGCD 16.1 ("Yay0": the header, the decoder; 16.1.3 the font data)
 //! and 10.3 (the ROM offsets; 10.3.6.2 the ANSI font: an I4 texture). The values YAGCD leaves
 //! open, and the cells (see `ansi`), are ours.
@@ -53,7 +53,7 @@ pub fn parse_bdf(text: &str) -> Vec<Glyph> {
 }
 
 /// The ANSI font's layout. F-Zero GX gives the decoded font 10120h bytes (bounded by variation,
-/// CLEAN-ROOM "The substitute IPL font"), so the texture is 10000h bytes after a 120h-byte head:
+/// SOURCES "The substitute IPL font"), so the texture is 10000h bytes after a 120h-byte head:
 /// one 512x256 I4 sheet. YAGCD 10.3.6.2's 512x512 sheet of 21 x 11 cells of 24x24 would not fit,
 /// so the cells are ours: 16x24, 32 a row, 7 rows. Also ours: font type 0, characters 20h-FFh, '?' for an invalid one, the baseline 18
 /// pixels down the cell (ascent 18, descent 6), no leading, the widths table right after the

@@ -8,15 +8,15 @@
 //! - `F1` and two sector address bytes: erase that 8 KB sector (to FFh);
 //! - `F2` and four address bytes, then up to 128 bytes to write there;
 //! - `F4 00 00`: erase the whole card;
-//! - `81 xx` (not in YAGCD; determined by testing, CLEAN-ROOM): bit 0 of xx enables the
+//! - `81 xx` (not in YAGCD; determined by testing, SOURCES): bit 0 of xx enables the
 //!   card's interrupt, raised on the channel's EXI line when an erase or a write completes.
 //!
 //! Erases and writes take effect when the command ends (the card is deselected) and complete at
 //! once, so the status always reads ready. The address bytes are YAGCD's: `(a >> 17) & 7Fh`,
 //! `(a >> 9) & FFh`, `(a >> 7) & 3`, `a & 7Fh`. Values YAGCD leaves open are our choices
-//! (CLEAN-ROOM): the card ID reads 0000h. Other commands are logged and ignored.
+//! (SOURCES): the card ID reads 0000h. Other commands are logged and ignored.
 //!
-//! The unlock (CLEAN-ROOM): a card starts locked, its status
+//! The unlock (SOURCES): a card starts locked, its status
 //! without bit 40h. The library then sends four `52` commands (a challenge read, a read of the
 //! reply, and the two halves of an answer a DSP task computes) and requires 40h after them. Only
 //! the card judges the answer, so this card accepts any: once four `52` commands have ended
@@ -63,7 +63,7 @@ fn step_left(s: u32) -> u32 {
 /// The keystream for the reply's first three words, from the challenge read: its four address
 /// bytes (bits 29-30, 21-28, 19-20 and 12-18 of the challenge; its bit 31 is not sent and is
 /// taken as 0) and the bytes it read, as the card library derives it
-/// (CLEAN-ROOM): 8n + 1 steps to the right from the challenge, the next feedback bit ORed into
+/// (SOURCES): 8n + 1 steps to the right from the challenge, the next feedback bit ORed into
 /// bit 31, the bits reversed; each later word's key is 32 steps to the left from the last,
 /// with the next feedback bit ORed into bit 0.
 pub fn unlock_stream(addr: &[u8], read: usize) -> [u32; 3] {
@@ -261,7 +261,7 @@ mod tests {
         assert_eq!(command(&mut bus, &mut card, &rd, 4), [0xFF; 4]);
     }
 
-    /// Melee's unlock as its library runs it (CLEAN-ROOM): status clear and read (locked), a
+    /// Melee's unlock as its library runs it (SOURCES): status clear and read (locked), a
     /// challenge read, a read in the unlock form, the answer's two halves, then 40h. Clearing
     /// the status keeps it unlocked; a new card (removal) starts locked again.
     #[test]
@@ -284,7 +284,7 @@ mod tests {
         assert_eq!(command(&mut CardBus::new(), &mut card, &[0x83, 0], 1), [READY]);
     }
 
-    /// What the library makes of the reply read (CLEAN-ROOM): each of the
+    /// What the library makes of the reply read (SOURCES): each of the
     /// first three words XORed with the keystream of its own challenge. Two unlocks with different
     /// challenges and lengths give it the same ID, the card's.
     #[test]

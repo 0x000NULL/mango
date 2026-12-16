@@ -1,5 +1,5 @@
 //! The Zelda/JAudio microcode family, HLE (Wind Waker's, 1997ee43d0e09515). From how the game's
-//! audio code drives the DSP only (CLEAN-ROOM "Zelda"); the microcode is never
+//! audio code drives the DSP only (SOURCES "Zelda"); the microcode is never
 //! read, and the arithmetic is our own.
 //!
 //! The CPU sends 81h once (the voice array and the effect blocks), 8Dh once, then 82h at the start
@@ -66,7 +66,7 @@ impl Zelda {
     }
 
     /// Pikmin's sub-frame: its CPU mails a plain 0 for each of the frame's sub-frames and sends no
-    /// group words, so every active voice (+0) is mixed (CLEAN-ROOM
+    /// group words, so every active voice (+0) is mixed (SOURCES
     /// "Pikmin"). Whether one was rendered (none past the frame's last).
     pub fn subframe(&mut self, ram: &mut [u8], aram: &[u8], written: &mut Vec<(u32, u32)>) -> bool {
         self.masks = [0xFFFF; 4];
@@ -118,7 +118,7 @@ impl Zelda {
     }
 }
 
-/// Voice block offsets (CLEAN-ROOM "Zelda").
+/// Voice block offsets (SOURCES "Zelda").
 mod vb {
     pub const ACTIVE: usize = 0x000;
     /// Set by the DSP when a voice runs out (the CPU then stops it).

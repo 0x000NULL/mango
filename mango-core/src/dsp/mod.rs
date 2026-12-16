@@ -2,7 +2,7 @@
 //! audio DMA that feeds the AI. The DSP itself is HLE (no DSP ROM, ever); until the microcode HLE
 //! arrives (M5) mail to the DSP is logged and answered by `hle`.
 //!
-//! Our choices (CLEAN-ROOM): a reset completes at once; an ARAM DMA completes inside the write that
+//! Our choices (SOURCES): a reset completes at once; an ARAM DMA completes inside the write that
 //! starts it and raises ARINT; an audio DMA block takes the time it plays for at the DSP sample
 //! rate (AICR bit 6: 32 or 48 kHz) stereo 16-bit (4 bytes a sample), then raises AIDINT and starts
 //! the block again from the latched address, as the AI keeps playing. Its samples are read from
@@ -16,7 +16,7 @@ pub const DSP_BASE: u32 = 0x0C00_5000;
 pub const DSP_SIZE: u32 = 0x200;
 pub const ARAM_SIZE: usize = 16 * 1024 * 1024;
 /// The mail the HLE DSP sends after a reset, 8071FEEDh with the mailbox's own flag (bit 31):
-/// Pikmin's DSP boot checks it before booting its task (CLEAN-ROOM).
+/// Pikmin's DSP boot checks it before booting its task (SOURCES).
 pub const RESET_MAIL: u32 = 0x0071_FEED;
 
 /// AI DSP CSR bits (YAGCD 5.6).
@@ -120,10 +120,10 @@ const READY_AFTER_INIT: &[u64] = &[0x1997_EE43_D0E0_9515];
 
 /// That second mail. The init callback does not look at it. Its replies are checked for the high
 /// half F355h, and (low & FF00h) = FF00h marks a mail
-/// that is not a command reply, so ours is F355FF00h (CLEAN-ROOM).
+/// that is not a command reply, so ours is F355FF00h (SOURCES).
 pub const READY_MAIL: u32 = 0xF355_FF00;
 
-/// Pikmin's microcode and Luigi's Mansion's, by hash (CLEAN-ROOM "The DSP"; Luigi's Mansion's
+/// Pikmin's microcode and Luigi's Mansion's, by hash (SOURCES "The DSP"; Luigi's Mansion's
 /// library is Pikmin's, relocated). It shares Wind Waker's voice
 /// blocks and its 81h/82h but frames commands by their opcode, not a count, renders a sub-frame
 /// for each plain 0 mail and answers that with DSPINT alone.
@@ -174,10 +174,10 @@ pub mod tm {
     pub const CONTINUE: u32 = 0xCDD1_0003;
 }
 
-/// Microcodes, by hash, HLE'd as the memory card unlock's task (CLEAN-ROOM): FF000000h, then
+/// Microcodes, by hash, HLE'd as the memory card unlock's task (SOURCES): FF000000h, then
 /// a parameter block's address; one word is written to the
 /// block's output pointer and the task finishes. Melee's: the FNV-1a 64 of its 160h-byte IRAM
-/// image at 00401040h (Melee with a blank card, field 85: CLEAN-ROOM), taken
+/// image at 00401040h (Melee with a blank card, field 85: SOURCES), taken
 /// together with the rest of the task as the card library sets it: IRAM length 160h, DSP address
 /// 0 and init vector 10h (2026-10-18).
 const CARD_UNLOCK_UCODES: &[u64] = &[0x5882_0DFB_800F_FF2A];
@@ -327,7 +327,7 @@ impl Dsp {
                 (self.ai_len.saturating_sub(done as u32) / 32) as u16
             }
             // AR_MODE: titles wait for bit 0 after ARAM init (Wind Waker); YAGCD gives no bits. Ours
-            // reads it as "ARAM ready", always set. Our choice: CLEAN-ROOM.
+            // reads it as "ARAM ready", always set. Our choice: SOURCES.
             0x16 => self.ar_regs[3] | 1,
             o if (0x10..0x50).contains(&o) => self.ar_regs[((o - 0x10) / 2) as usize & 0x1F],
             _ => 0,
@@ -427,7 +427,7 @@ impl Dsp {
     /// and no expansion. Size code 4 decodes a 32 MB space that ignores address bit 22 (bits 23-24
     /// reach the part's top two lines); the other codes address it directly, with nothing above
     /// 16 MB (reads 0, writes dropped). This is what Melee's ARAM size probe needs to find 16 MB
-    /// (CLEAN-ROOM).
+    /// (SOURCES).
     fn aram_cell(&self, a: u32) -> Option<usize> {
         if self.ar(0x12) & 7 >= 4 {
             let a = a & 0x01FF_FFFF;
@@ -547,7 +547,7 @@ impl Dsp {
         self.task.started > 0 && self.task.ucode_hash.is_some_and(|h| PIKMIN_UCODES.contains(&h))
     }
 
-    /// Pikmin's protocol (CLEAN-ROOM "The DSP"). A command's
+    /// Pikmin's protocol (SOURCES "The DSP"). A command's
     /// opcode gives its length; the reply is any mail but 88881357h (its reply wait
     /// skips that one), with no DSPINT, so ours is Wind Waker's F355h with the id. A plain 0 is
     /// a sub-frame, answered later with DSPINT alone. 8Bh is the memory card
@@ -687,7 +687,7 @@ impl Dsp {
 
     /// The memory card unlock's task: FF000000h, then
     /// its parameter block (+0 input, +4 length 8, +8 0, +Ch output). Our card takes any answer,
-    /// so the HLE writes 0 to the output and finishes (CLEAN-ROOM: never read, never computed).
+    /// so the HLE writes 0 to the output and finishes (SOURCES: never read, never computed).
     fn card_mail(&mut self, mail: u32, ram: &mut [u8]) {
         if mail == 0xFF00_0000 {
             self.card_cmd = true;

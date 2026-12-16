@@ -4,7 +4,7 @@
 //! and Close; Init gets a report callback; Main is called until it returns 0, each call asking for
 //! a disc read we perform; Close returns the game's entry point.
 //!
-//! Every constant here is from YAGCD or the PEM, or is our own choice; CLEAN-ROOM lists each.
+//! Every constant here is from YAGCD or the PEM, or is our own choice; SOURCES lists each.
 
 use crate::bus::Bus;
 use crate::cpu::{Cpu, HID0_DCE, HID0_ICE, Halt, msr};
@@ -131,7 +131,7 @@ pub fn ipl_lowmem(bus: &mut Bus, disc_id: &[u8; 0x20], pal: bool) {
     // The system call vector (YAGCD 4.2.2: 80000C00h). Retail apploaders take a System Call
     // exception at boot (observed), expecting the IPL's handler, which is not public. Ours is
     // `isync; rfi`, returning at once (there is no instruction cache to sync). The game's OS
-    // installs its own vectors later. Our choice: CLEAN-ROOM.
+    // installs its own vectors later. Our choice: SOURCES.
     bus.ram_write32(SC_VECTOR, 0x4C00_012C);
     bus.ram_write32(SC_VECTOR + 4, 0x4C00_0064);
 }

@@ -42,7 +42,7 @@ pub fn double_to_single(d: u64) -> u32 {
         (sign << 31) | ((frac >> 29) as u32 & 0x7F_FFFF)
     } else {
         // No denormalization required (and, below 874, the PEM leaves the word undefined: we use
-        // the same bit selection; CLEAN-ROOM).
+        // the same bit selection; SOURCES).
         ((d >> 32) as u32 & 0xC000_0000) | ((d >> 29) as u32 & 0x3FFF_FFFF)
     }
 }

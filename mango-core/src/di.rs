@@ -3,7 +3,7 @@
 //! Commands (YAGCD 5.7.1): A8h read (DICMDBUF1 = byte offset >> 2, DICMDBUF2 = length; sub-command
 //! 40h reads the disc ID), 12h inquiry, ABh seek, E0h request error, E1h-E4h the audio stream
 //! commands (the stream, `stream`), E3h stop motor. Anything else is a
-//! device error with "invalid command" (052000h). Our choices (CLEAN-ROOM): a command completes
+//! device error with "invalid command" (052000h). Our choices (SOURCES): a command completes
 //! after 50 us plus its length at 3 MB/s (deterministic, and a load takes about as long as on the
 //! drive); the inquiry reply is all zeros. The cover (DICVR bit 0, 1 = open) is closed unless the
 //! host opens it to change discs (`set_cover`); while it is open every read fails with "cover

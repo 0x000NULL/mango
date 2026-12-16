@@ -158,7 +158,7 @@ fn mul_div() {
 #[test]
 fn divide_overflow_sets_ov_and_so() {
     // PEM 12, divw/divwu: the quotient is undefined for x/0 and 80000000h/-1 (ours: the sign fill
-    // for divw, 0 for divwu; CLEAN-ROOM "Our choices"), but OE=1 must set OV and SO, a later
+    // for divw, 0 for divwu; SOURCES "Our choices"), but OE=1 must set OV and SO, a later
     // non-overflowing OE=1 op clears OV and leaves SO, and Rc=1 copies SO into CR0.
     let divwo_ = xo_form(5, 3, 4, true, 491, true);
     let divwuo_ = xo_form(6, 3, 4, true, 459, true);

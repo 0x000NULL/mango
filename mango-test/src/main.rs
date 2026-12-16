@@ -29,7 +29,7 @@ struct Args {
     #[arg(long)]
     boot: bool,
     /// Print the first N instructions executed after boot: pc and lr, and the opcode word only
-    /// for our own programs (a title's code is never decoded; CLEAN-ROOM, 2026-10-21).
+    /// for our own programs (a title's code is never decoded; SOURCES, 2026-10-21).
     #[arg(long, default_value_t = 0)]
     trace: u32,
     /// Hold buttons on port 1: FIELD:BUTTONS[:LEN], e.g. 300:A or 900:START:10 (repeatable).

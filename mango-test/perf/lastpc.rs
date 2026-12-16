@@ -2,7 +2,7 @@
 //! image to `from-field`, then one instruction at a time (the reference interpreter, as
 //! `Gamecube::run_frame` steps the lines) until the CPU stops, and prints the last 256 PCs (with
 //! lr) and the registers; with a path, it also writes RAM there. It reads only the emulated
-//! machine's state, never its code: no opcode words (CLEAN-ROOM, 2026-10-21). Its output about
+//! machine's state, never its code: no opcode words (SOURCES, 2026-10-21). Its output about
 //! titles stays out of git.
 
 use mango_test::{boot, run_field};

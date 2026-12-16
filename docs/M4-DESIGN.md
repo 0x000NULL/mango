@@ -85,10 +85,10 @@ The order is approved.
 1. **The memory card unlock** needs its own decision: the DSP sources cover audio (and
    ARAM), so it does not stretch to the card library. Interim: the cards answer as already
    unlocked. Observe whether Melee (then Wind Waker, Pikmin, F-Zero GX) accept that, and record
-   it in COMPAT and CLEAN-ROOM. If an exit title rejects it, stop and record the
+   it in COMPAT and SOURCES. If an exit title rejects it, stop and record the
    evidence (where it fails, what it expects). **The card library's unlock code and
    its DSP program are not read until that is decided.**
-   *Since:* Melee rejected it; the unlock was then determined from how the game drives the card (CLEAN-ROOM).
+   *Since:* Melee rejected it; the unlock was then determined from how the game drives the card (SOURCES).
    The card now starts locked and accepts any answer (6aadb82); the DSP task that computes the
    answer is HLE'd from its interface in M5, its program never read (2026-10-18).
 2. **Analog triggers:** approved, from a second gilrs handle in mango-frontend as Starfruit's
@@ -99,6 +99,6 @@ The order is approved.
    PS1/PS2 by their own markers) before it routes `.iso`/`.zip`: launcher work, and a **release
    blocker for Mango**, scheduled with the launcher work.
 4. **State compression:** lz4_flex (MIT, pure Rust; it cross-compiles for iOS and Android),
-   recorded in DEPS and CLEAN-ROOM. The slot body's header names the compression, so a later
+   recorded in DEPS and SOURCES. The slot body's header names the compression, so a later
    change stays readable. mango-core stays without dependencies: it gives the raw state, and
    the frontend's slot glue compresses it.

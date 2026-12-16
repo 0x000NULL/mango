@@ -7,7 +7,7 @@
 //! new = prev1 * c1 + prev2 * c2 + sample * 2^exponent
 //! ```
 //!
-//! Our choices (CLEAN-ROOM): the arithmetic is integer, in 5.11 with the sum rounded to nearest
+//! Our choices (SOURCES): the arithmetic is integer, in 5.11 with the sum rounded to nearest
 //! (half up) and clamped to 16 bits; within a byte the high nibble comes first. YAGCD gives the
 //! formula in floating point and says neither.
 

@@ -4,7 +4,7 @@
 //! plus a 128-byte communication buffer for COM transfers (a command out, a reply in). COM
 //! transfers complete at once, inside the write that starts them; polling happens at the start of
 //! each video field for every enabled channel (YAGCD: "polling begins at vsync"; one poll a field,
-//! whatever SIPOLL's X/Y ask for). Our choices: CLEAN-ROOM.
+//! whatever SIPOLL's X/Y ask for). Our choices: SOURCES.
 //!
 //! Devices: port 1 holds a standard controller (ID 0900h, YAGCD 9.1) whose state the frontend sets
 //! (`pads`); until then it reads neutral. Ports 2-4 are empty: a transfer to them is a no-response

@@ -1,7 +1,7 @@
 //! CISO, a sparse image container: a 8000h-byte header ("CISO", the block size as a little-endian
 //! u32, then one byte per block, 1 = present), followed by the present blocks in disc order.
 //! Absent blocks read as zeros. Layout from the WIT project's lib-ciso.h header comments (read as a
-//! format description only; CLEAN-ROOM).
+//! format description only; SOURCES).
 
 use super::{DiscError, DiscSource};
 use std::io;

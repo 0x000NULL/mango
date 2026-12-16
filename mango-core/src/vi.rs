@@ -152,7 +152,7 @@ impl Vi {
 
     /// The XFB address in a TFBL/BFBL value (YAGCD: with bit 28 the field holds the address
     /// shifted right by 5). Without it YAGCD gives bits 9-23 (512-byte aligned), but Melee
-    /// programs 004EEA80h and 00584A80h, so bits 5-23 count: our reading, CLEAN-ROOM.
+    /// programs 004EEA80h and 00584A80h, so bits 5-23 count: our reading, SOURCES.
     fn fb_address(v: u32) -> u32 {
         if v & 0x1000_0000 != 0 { (v & 0x00FF_FFFF) << 5 } else { v & 0x00FF_FFE0 }
     }
@@ -160,7 +160,7 @@ impl Vi {
     /// The picture the VI shows, as RGBA: (width, height, pixels). HSW (0x48) is read as the
     /// picture width in 16-pixel units (bits 8-14) and the field's line stride in 32-byte units
     /// (bits 0-7), which is what YAGCD's default value 2850h (640 pixels, 2560 bytes: the two
-    /// fields of a 640-wide frame interleaved) gives; an inference recorded in CLEAN-ROOM.
+    /// fields of a 640-wide frame interleaved) gives; an inference recorded in SOURCES.
     pub fn scan_out(&self, ram: &[u8]) -> (u32, u32, Vec<u8>) {
         let l = self.layout();
         let (width, height) = (l.width, l.height);

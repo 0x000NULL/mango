@@ -158,7 +158,7 @@ fn component(b: &[u8], fmt: u32, shift: u32, byte_dequant: bool) -> f32 {
     }
 }
 
-/// Expand an n-bit channel to 8 bits by replicating its top bits (our choice: CLEAN-ROOM).
+/// Expand an n-bit channel to 8 bits by replicating its top bits (our choice: SOURCES).
 pub fn expand(v: u32, bits: u32) -> u8 {
     let v = v & ((1 << bits) - 1);
     ((v << (8 - bits)) | (v >> (2 * bits).saturating_sub(8).min(bits))) as u8

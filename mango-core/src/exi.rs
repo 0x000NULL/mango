@@ -6,7 +6,7 @@
 //! 64-byte SRAM and the UART (whose writes are kept as a debug log). The memory card slots
 //! (channel 0 and 1, device 0) hold the frontend's cards (`card`), shown by EXT; serial port 1
 //! and channel 2's AD16 are empty. An absent device reads zeros. Transfers complete at once,
-//! inside the write that starts them. Each choice is in CLEAN-ROOM.
+//! inside the write that starts them. Each choice is in SOURCES.
 
 /// The register block's physical base.
 pub const EXI_BASE: u32 = 0x0C00_6800;
@@ -270,7 +270,7 @@ impl Exi {
         let i = self.ipl.offset;
         self.ipl.offset += 1;
         if address < ROM_SIZE {
-            // The mask ROM: no IPL is ever loaded (CLEAN-ROOM), so it reads as zeros, except
+            // The mask ROM: no IPL is ever loaded (SOURCES), so it reads as zeros, except
             // where the system font lies: our substitute font (`font`).
             return match &self.rom_font {
                 Some(f) => {
@@ -316,7 +316,7 @@ impl Exi {
 }
 
 /// A power-on SRAM (YAGCD 10.5.1): every bias and offset zero, English, the flags YAGCD lists
-/// (bits 3 and 5 set) with stereo, valid checksums. Our choice: CLEAN-ROOM.
+/// (bits 3 and 5 set) with stereo, valid checksums. Our choice: SOURCES.
 pub fn default_sram() -> [u8; SRAM_SIZE] {
     let mut s = [0u8; SRAM_SIZE];
     s[0x13] = 0x2C;

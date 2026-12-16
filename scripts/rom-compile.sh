@@ -1,7 +1,7 @@
 #!/bin/sh
 # Compiles Mango's own test programs (tests/roms, MIT) to ELF files in tests/roms/build. Runs inside
 # the toolchain container (scripts/build-test-roms.sh starts it): Debian's gcc-powerpc-linux-gnu,
-# freestanding, with our own crt0, linker scripts and runtime; no libogc, no SDK (CLEAN-ROOM).
+# freestanding, with our own crt0, linker scripts and runtime; no libogc, no SDK (SOURCES).
 # The repo is mounted at /src, so no host path can reach the output.
 set -eu
 

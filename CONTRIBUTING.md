@@ -3,7 +3,7 @@
 Mango is a from-scratch GameCube emulator in Rust, Fruit Basket No. 6. Its siblings Starfruit and
 Kumquat were the templates for the workspace, the test harness, CI, the docs, the FFI, the
 frontend and the bench. No sibling has a PowerPC, so the Gekko is written fresh. `docs/COMPAT.md`
-lists every test program and title with its result, `docs/CLEAN-ROOM.md` records the sources,
+lists every test program and title with its result, `docs/SOURCES.md` records the sources,
 crates, tools and exposures, and `docs/M3-DESIGN.md` to `docs/M9-GX-DESIGN.md` are the design
 notes.
 
@@ -15,7 +15,7 @@ native 1x plus an upscale setting (desktop 2x/3x/4x, phones 2x), and goldens and
 
 ## Ground rules
 
-- Mango is clean-room. Allowed: IBM's PowerPC 750CL/Gekko and PowerPC programming manuals, public
+- Allowed sources: IBM's PowerPC 750CL/Gekko and PowerPC programming manuals, public
   hardware docs (YAGCD; record each section used), US patents assigned to Nintendo/ArtX/ATI on the
   Flipper hardware (body text and figures only; no SDK-derived appendices), the public S3TC/DXT1
   specs, Debian's gcc-powerpc-linux-gnu (pinned image) for our MIT homebrew, licence-clean test
@@ -27,7 +27,7 @@ native 1x plus an upscale setting (desktop 2x/3x/4x, phones 2x), and goldens and
   microcode source, the IPL and the DSP ROM, and RE notes derived from those. I can't accept a
   contribution that's derived from one of them.
 - Tracing what a title does (registers polled, values awaited, PCs as locations, memory values) is
-  allowed and recorded per case in `docs/CLEAN-ROOM.md`. A title's executed code is never decoded.
+  allowed and recorded per case in `docs/SOURCES.md`. A title's executed code is never decoded.
   The DSP's protocols and data layouts were determined by black-box testing and by inspection of
   how the titles' own code drives the DSP (including ARAM and the memory card unlock's DSP task);
   the DSP microcode itself is never read. The DVD audio stream's sample format may be learned only
@@ -36,7 +36,7 @@ native 1x plus an upscale setting (desktop 2x/3x/4x, phones 2x), and goldens and
   not a spec.
 - Disc images only. There's no IPL and no DSP ROM, and there won't be. The formats are `.iso`
   `.gcm` `.ciso` (also in `.zip`), streamed and never loaded whole. The HLE boot runs the disc's
-  apploader. There's a clean-room substitute font for games that ask the IPL for one. The DSP is
+  apploader. There's a substitute font for games that ask the IPL for one. The DSP is
   HLE of AX, the Zelda/JAudio family and Pikmin's microcode, identified by hash. Unknown
   microcodes log and go silent. `.rvz` is deferred (Dolphin's format).
 - There are two renderers. `mango-sw` (CPU, 1x, exact) is the source of every hashed golden and

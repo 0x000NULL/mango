@@ -79,7 +79,7 @@ pub fn sha1(data: &[u8]) -> String {
 
 /// Whether `path` is one of our own programs: an image of at most 16 MiB whose SHA-1 is one of
 /// tests/roms/bin/MANIFEST's outputs. The debug tools print opcode words only for these: a
-/// title's executed code is never decoded (2026-10-21; CLEAN-ROOM).
+/// title's executed code is never decoded (2026-10-21; SOURCES).
 pub fn own_program(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else { return false };
     if meta.len() > 16 << 20 {

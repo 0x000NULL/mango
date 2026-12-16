@@ -3,7 +3,7 @@
 //! S3TC/DXT1 block (Khronos EXT_texture_compression_s3tc) in YAGCD's big-endian order, and the
 //! TLUTs loaded by TX_LOADTLUT0/1.
 //!
-//! Our choices (CLEAN-ROOM, COMPAT), checked against titles: tile sizes by YAGCD's 32-byte rule
+//! Our choices (SOURCES, COMPAT), checked against titles: tile sizes by YAGCD's 32-byte rule
 //! (4-bit 8x8, 8-bit 8x4, 16-bit 4x4; RGBA8 a 4x4 tile in two 32-byte halves, AR then GB); 4-bit
 //! texels high nibble first; IA4 alpha in the high nibble, IA8 alpha in the first byte; the
 //! intensity formats' alpha equal to the intensity; RGB5A3 as YAGCD's RGB5A1 (bit 15 set) or

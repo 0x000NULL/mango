@@ -20,7 +20,7 @@
 //! `WARM=fast` runs the fields before the measured ones on `Cpu::run_fast` (the same machine).
 //!
 //! A title's code is never decoded here: PCs are locations only, and no instruction word is read
-//! or printed (CLEAN-ROOM Exposures, 2026-10-28; that day retired the opcode histogram, the
+//! or printed (SOURCES Exposures, 2026-10-28; that day retired the opcode histogram, the
 //! opcode classes in `split` and the `IDLE` spin-loop skip, which decoded the loop's load).
 
 use mango_core::Gamecube;

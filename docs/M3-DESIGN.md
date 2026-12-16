@@ -14,14 +14,14 @@ frame is reviewed.
 - **Fallback.** No adapter, or only a software one (WARP, llvmpipe, SwiftShader), means
   mango-sw, and the frontend says so. A software adapter is used only when asked
   (`MANGO_GPU_ALLOW_SOFTWARE=1`, for CI experiments).
-- **Clean-room.** No new sources: the same patents and YAGCD as mango-sw, plus wgpu's own
-  documentation. The GPU-specific choices go in CLEAN-ROOM's choices section, as mango-sw's did.
+- **Sources.** No new sources: the same patents and YAGCD as mango-sw, plus wgpu's own
+  documentation. The GPU-specific choices go in SOURCES' choices section, as mango-sw's did.
 
 ## Crate and dependencies
 
 - `wgpu = "30.0.1"` (MIT OR Apache-2.0, MSRV 1.87, under our 1.89) and `pollster = "0.4"`
   (Apache-2.0/MIT/Zlib) to block on device creation. naga comes with wgpu. Each is recorded in
-  CLEAN-ROOM's crate table before the first commit that adds it.
+  SOURCES' crate table before the first commit that adds it.
 - Backends: Vulkan first on Windows, Linux and Android, then DX12 on Windows and GLES on Android.
   Metal on macOS and iOS.
 - `mango-gpu` depends on `mango-sw` and reuses its CPU-side stages: `xform` (the transform,
@@ -302,7 +302,7 @@ under 1% (the bar), measured in release on the interpreter, Wind Waker fields
 
 ## Order of work
 
-1. wgpu and pollster recorded in CLEAN-ROOM. `device.rs` and `available()`. The adapter-listing
+1. wgpu and pollster recorded in SOURCES. `device.rs` and `available()`. The adapter-listing
    CI job on Windows (one dispatch of `ci.yml`).
 2. EFB targets, the vertex path from `xform`, the ubershader with TEV (no textures), XFB copies,
    frames and readback. Then `--psnr-against-sw` on hello.

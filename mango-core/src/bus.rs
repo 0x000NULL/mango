@@ -809,7 +809,7 @@ impl Bus {
     }
 
     /// dcbz_l: zero the 32-byte line at `pa` (in the locked cache when it lies there; any other
-    /// address is zeroed in memory, an approximation: CLEAN-ROOM).
+    /// address is zeroed in memory, an approximation: SOURCES).
     pub fn locked_cache_zero(&mut self, pa: u32) {
         let pa = pa & !31;
         if let Some(i) = Self::locked_index(pa) {

@@ -26,4 +26,4 @@ Test data
 The test programs in tests/roms/ are Mango's own (MIT). Third-party test data and tools
 (Berkeley TestFloat/SoftFloat 3e, BSD-3-Clause; Khronos glslang, run only) are downloaded by
 scripts/fetch-tests.sh at pinned versions and are never committed; their sources and licences are
-listed in docs/CLEAN-ROOM.md. No game disc, IPL or DSP ROM is included or needed.
+listed in docs/SOURCES.md. No game disc, IPL or DSP ROM is included or needed.

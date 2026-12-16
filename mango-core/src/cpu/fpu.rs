@@ -3,7 +3,7 @@
 //! mode (Gekko manual tables 2-21, 2-22), the paired singles and the quantized loads and stores
 //! (Gekko manual 2.3.4.3.12 and chapter 12).
 //!
-//! Our choices where the manuals leave a value undefined (each in CLEAN-ROOM):
+//! Our choices where the manuals leave a value undefined (each in SOURCES):
 //! - fctiw/fctiwz and mffs put FFF80000h in the high word of frD;
 //! - a single-precision or paired-single result with a NaN operand carries that NaN with its low
 //!   29 fraction bits cleared (PEM 3.3.4: single results have them zero);
@@ -44,7 +44,7 @@ pub mod fpscr {
 
 use fpscr::*;
 
-/// The high word our conversions put above an integer result (CLEAN-ROOM).
+/// The high word our conversions put above an integer result (SOURCES).
 const INT_HIGH: u64 = 0xFFF8_0000 << 32;
 const QUIET: u64 = 0x0008_0000_0000_0000;
 const LOW29: u64 = (1 << 29) - 1;
@@ -414,7 +414,7 @@ impl Cpu {
         self.fp_check_enabled(pc);
     }
 
-    /// fres / frsqrte / ps_res / ps_rsqrte: the estimate (CLEAN-ROOM) with its special cases
+    /// fres / frsqrte / ps_res / ps_rsqrte: the estimate (SOURCES) with its special cases
     /// (Gekko manual 12, fres and frsqrte).
     fn estimate(&self, x: u64, rsqrt: bool, fmt: Fmt) -> Slot {
         let mut flags = Flags::default();

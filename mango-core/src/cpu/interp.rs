@@ -460,14 +460,14 @@ impl Cpu {
                 return Ok(());
             }
             459 => {
-                // divwu: by zero the result is undefined (PEM); we give 0 (CLEAN-ROOM, M1 tests)
+                // divwu: by zero the result is undefined (PEM); we give 0 (SOURCES, M1 tests)
                 let (x, y) = (self.gpr[a], self.gpr[b]);
                 let (r, ov) = if y == 0 { (0, true) } else { (x / y, false) };
                 arith(self, r, None, ov);
                 return Ok(());
             }
             491 => {
-                // divw: overflow cases undefined (PEM); we give the sign fill (CLEAN-ROOM, M1 tests)
+                // divw: overflow cases undefined (PEM); we give the sign fill (SOURCES, M1 tests)
                 let (x, y) = (self.gpr[a] as i32, self.gpr[b] as i32);
                 let (r, ov) =
                     if y == 0 || (x == i32::MIN && y == -1) { (if x < 0 { u32::MAX } else { 0 }, true) } else { ((x / y) as u32, false) };
@@ -855,7 +855,7 @@ impl Cpu {
     /// A write to DMAL (Gekko manual 2.1.2.8, 9.3): with HID2[LCE], T enqueues a transfer of
     /// DMA_LEN cache lines (0 = 128) between external memory at DMAU[MEM_ADDR] and the locked
     /// cache at DMAL[LC_ADDR], and F flushes the queue. Our engine completes a command at once,
-    /// so the queue never holds one and F has nothing to discard (CLEAN-ROOM). A line outside
+    /// so the queue never holds one and F has nothing to discard (SOURCES). A line outside
     /// the locked cache is a look-up miss: no data, HID2[DCMERR] set (9.3.2.3; the machine check
     /// its enable bit asks for is not raised yet).
     fn dma_command(&mut self, bus: &mut Bus) {

@@ -32,7 +32,7 @@ instruction for everything, emulation and drawing together.
 three PCs long, that spins until a word in RAM, which an interrupt handler writes, stops being
 zero: Wind Waker's at 80307EF4h-80307EFCh, Melee's at 80349494h. Observed as runtime data only
 (the PCs, their share of the instructions, the address the loop reads and its value); its
-instructions are not decoded (CLEAN-ROOM Exposures, 2026-10-28).
+instructions are not decoded (SOURCES Exposures, 2026-10-28).
 
 | Checkpoint | Share of all instructions in the spin |
 |---|---|
@@ -76,7 +76,7 @@ skipped:
 | every other step | ~87% | |
 
 The table first split the other steps by the kind of instruction; that split was withdrawn on
-2026-10-28 (CLEAN-ROOM Exposures: it decoded title instructions). An instruction mix, where M6
+2026-10-28 (SOURCES Exposures: it decoded title instructions). An instruction mix, where M6
 needs one, comes from our own test programs.
 
 Three conclusions:
@@ -187,7 +187,7 @@ Cranelift compiles the same blocks (step 3's discovery, lookup and invalidation 
 - **Crates:** `cranelift-codegen`, `cranelift-frontend`, `cranelift-native` 0.136.2
   (Apache-2.0 WITH LLVM-exception, published 2026-10-02, MSRV 1.96). mango-jit's own
   `rust-version` becomes 1.96; the rest of the workspace stays 1.89, and mango-ffi depends on
-  mango-jit only off iOS. Recorded in CLEAN-ROOM's crate table before the commit that adds them.
+  mango-jit only off iOS. Recorded in SOURCES' crate table before the commit that adds them.
   **Not `cranelift-jit` / `cranelift-module`:** blocks call helpers through function pointers
   loaded from a context the block receives, so the machine code needs no relocations and we own
   the executable memory (and its W^X story, below) outright. One fewer dependency tree.
@@ -281,7 +281,7 @@ run, fast-forward main only after acceptance.
 2. mango-jit alone moves to rust-version 1.96, with a CI job that builds it at 1.96. The rest of
    the workspace stays at 1.89.
 3. Only cranelift-codegen, -frontend and -native; no cranelift-jit or -module. Recorded in
-   CLEAN-ROOM before use. The W^X, MAP_JIT and memfd paths come with tests where the host allows.
+   SOURCES before use. The W^X, MAP_JIT and memfd paths come with tests where the host allows.
 4. The idle skip is detected by shape, with no COMPAT entry per title, on two conditions: an
    equality test (the same program stepped and skipped gives identical states, DEC/TB and
    interrupt timing included) on our programs and both titles, and a log line for each idle loop

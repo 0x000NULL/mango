@@ -7,7 +7,7 @@
 //! copies to the XFB and to textures in RAM (US6937245B1, US7184059B1). The VI scans the XFB out
 //! as before, so the frame the harness shows is still `Gamecube::frame`.
 //!
-//! Our choices (CLEAN-ROOM, COMPAT), each to be checked against titles: pixel centres at +0.5
+//! Our choices (SOURCES, COMPAT), each to be checked against titles: pixel centres at +0.5
 //! with a top-left fill rule; near-plane clipping only (the guard band is the EFB); REJECT_EN 1
 //! culls negative screen area (y down), 2 positive; lines and points as screen-aligned quads,
 //! widths in sixths of a pixel; the blend factors in the public Direct3D order (zero, one, the
@@ -461,7 +461,7 @@ impl Fog {
     }
 
     /// The range adjustment at screen x: the quad's distance from the centre, between samples
-    /// RANGE_STEP pixels apart, held past the last (our choices, CLEAN-ROOM).
+    /// RANGE_STEP pixels apart, held past the last (our choices, SOURCES).
     fn range_adjust(&self, x: usize) -> f32 {
         let Some((center, k)) = self.range else { return 1.0 };
         let d = (((x & !1) + 1) as f32 - center).abs() / RANGE_STEP;
@@ -608,7 +608,7 @@ impl TexCopy {
         let (w, h) = ((state.bp[0x4A] & 0x3FF) + 1, ((state.bp[0x4A] >> 10) & 0x3FF) + 1);
         // US6937245B1's tex_format code, as bits 4-6 with bit 3 its top bit (determined by
         // testing: copies 01023Bh and 010263h with strides of 2560 and 5120 bytes per tile row
-        // only fit RG8 and RGBA8 at 320 texels that way; CLEAN-ROOM).
+        // only fit RG8 and RGBA8 at 320 texels that way; SOURCES).
         let fmt = ((cmd >> 4) & 7) | ((cmd >> 3) & 1) << 3;
         let mip = cmd & (1 << 9) != 0;
         let z_source = state.bp[0x43] & 7 == 3;

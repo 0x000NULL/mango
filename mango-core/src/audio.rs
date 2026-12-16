@@ -1,7 +1,7 @@
 //! The machine's sound output: 48 kHz stereo 16-bit frames, in emulated time. The audio DMA's
 //! samples come in at 32 or 48 kHz (AICR bit 6, YAGCD 5.10) and leave at 48 kHz.
 //!
-//! Our choice (CLEAN-ROOM): 32 to 48 kHz is an exact 2:3, so each output frame falls a third or
+//! Our choice (SOURCES): 32 to 48 kHz is an exact 2:3, so each output frame falls a third or
 //! two thirds of the way between input samples, or on one. It is interpolated by a Catmull-Rom
 //! cubic over the four nearest inputs, whose weights at those phases are exact ratios over 27, so
 //! the arithmetic is integer, the same on every host, and passes DC exactly.

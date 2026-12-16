@@ -4,7 +4,7 @@
 //! coordinate) with a power-of-two scale; the stage's direct coordinate wrapped, then the offset
 //! (and, with FB, the previous stage's) added.
 //!
-//! Our choices (CLEAN-ROOM): (s, t, u) are the indirect texel's (A, B, G), so an IA8 map gives
+//! Our choices (SOURCES): (s, t, u) are the indirect texel's (A, B, G), so an IA8 map gives
 //! alpha and intensity; the narrow formats take a component's low bits; matrix elements are
 //! 11-bit two's complement over 1024; the 6-bit scale (2 bits in each of A, B, C) is an exponent
 //! less 32, applied in texels; the matrix rows are (ma, mc, me) for s' and (mb, md, mf) for t';

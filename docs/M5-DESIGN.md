@@ -72,17 +72,17 @@ existing tests carry over before any mixing lands.
   later, that becomes a per-title COMPAT note with its evidence.
 - **Sample-rate conversion, interpolation, ramps and rounding are ours.** Without a readable
   microcode the exact DSP arithmetic is unknown, so the output will not be bit-exact to the
-  hardware, only right to the ear. Each such choice is listed in CLEAN-ROOM as ours.
+  hardware, only right to the ear. Each such choice is listed in SOURCES as ours.
 
 ## How the layouts are learned
 
 The command list format, the parameter block layout and field meanings, the output buffer's
 place and format, and the AUX hand-off are determined by black-box testing and by inspection of
-how the titles' own audio code drives the DSP (CLEAN-ROOM "The DSP").
+how the titles' own audio code drives the DSP (SOURCES "The DSP").
 No code or tables are copied from a disc; nothing read is
 transcribed.
 
-- **The microcode itself is not read.** CLEAN-ROOM requires an approved DSP instruction-set
+- **The microcode itself is not read.** SOURCES requires an approved DSP instruction-set
   reference first, and the one public description I know of (duddie's DSP document) is hosted in
   Dolphin's tree, so it is out. The plan does not depend on one (question 1).
 
@@ -91,7 +91,7 @@ transcribed.
 1. **Probe** (the development PC, under the lock, one title at a time): boot each exit title and Luigi's Mansion,
    F-Zero GX and Metroid Prime for ~1500 fields and record the microcode hashes, the mail
    streams, the audio DMA addresses and lengths, AICR bit 6, and any DI E1h-E4h (DTK) commands.
-   Recorded in COMPAT/CLEAN-ROOM. Decides which titles are AX, which Zelda/JAudio, and whether
+   Recorded in COMPAT/SOURCES. Decides which titles are AX, which Zelda/JAudio, and whether
    any exit title uses DTK.
 2. **The output path**: the DMA cursor, AICR bit 6, `audio.rs`, `drain_audio`, the frontend
    switch. Test: `audiotest`, a new MIT homebrew in `tests/roms` that writes a known tone to RAM
@@ -122,7 +122,7 @@ FLACs: the core's sink written to WAV by `mango-test --wav`, encoded with the ff
 `lib.rs` (`drain_audio`, the sink in `Gamecube`), `bus.rs` (AICR's rate to the DSP tick; DI's
 stream position to the AI if DTK is needed), `di.rs` (E1h-E4h only if DTK), `state.rs`
 (the version), `mango-frontend/src/glue.rs` (`make_sound`), `mango-test` (`--wav`).
-CLEAN-ROOM and COMPAT entries under M5.
+SOURCES and COMPAT entries under M5.
 
 ## Open questions
 

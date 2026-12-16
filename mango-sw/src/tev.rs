@@ -4,7 +4,7 @@
 //! TEV_KSEL, RAS1_TREF, TEV_ALPHAFUNC).
 //!
 //! One stage: out = clamp(scale * (d +- ((1 - c) a + c b) + bias)), a, b and c unsigned 8-bit, d
-//! and the result signed 11-bit (s2.8, -1024..1023). Our choices (CLEAN-ROOM): c weights as c +
+//! and the result signed 11-bit (s2.8, -1024..1023). Our choices (SOURCES): c weights as c +
 //! (c >> 7) out of 256 so that 255 is 1.0, the lerp rounded (+128 >> 8); a, b and c take a
 //! register's low 8 bits; the color inputs Ch-Eh as YAGCD (one, half, konst: the patent's revB
 //! table reads konst, 0.5, 0.25); a disabled texture reads white; the pixel is the last stage's

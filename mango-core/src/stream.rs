@@ -1,4 +1,4 @@
-//! DVD audio streaming (M5 step 7; CLEAN-ROOM "DVD audio streaming"): the drive plays a stretch of
+//! DVD audio streaming (M5 step 7; SOURCES "DVD audio streaming"): the drive plays a stretch of
 //! the disc as audio (DI E1h), which the AI mixes into the output at AFR's rate, scaled by AIVR,
 //! while AICR's PSTAT plays it (YAGCD 5.7.1, 5.10).
 //!

@@ -166,7 +166,7 @@ pub struct Cpu {
 pub const TB_DIVIDER: u64 = 12;
 
 /// The Gekko's processor version register: version 0008h (the value the Gekko manual's 2.1 note
-/// gives for early hardware), revision 0100h (the first revision level it names). CLEAN-ROOM.
+/// gives for early hardware), revision 0100h (the first revision level it names). SOURCES.
 pub const PVR: u32 = 0x0008_0100;
 
 impl Default for Cpu {

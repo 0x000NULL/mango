@@ -3,7 +3,7 @@
 
     python scripts/extract-font.py <path to 10x20.bdf>
 
-The source (CLEAN-ROOM "The substitute IPL font"): xorg/font/misc-misc at commit
+The source (SOURCES "The substitute IPL font"): xorg/font/misc-misc at commit
 c4e2af05583764fae3d0b2aa20d5c93b031cbcbf, 10x20.bdf, "Public domain font.  Share and enjoy."
 (its COPYING). The script checks the file's SHA-256 and writes mango-core/font/ansi.bdf: the
 glyphs for the bytes 20h-FFh of Windows-1252 (the "ANSI" font), each re-numbered by its byte

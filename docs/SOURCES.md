@@ -1,4 +1,4 @@
-# Clean room
+# Sources
 
 Mango is written from public documentation and its own tests. This file records every source
 used, every third-party crate and tool with its licence, and every exposure. Kept from day 1.

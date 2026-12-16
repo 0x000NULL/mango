@@ -6,7 +6,7 @@
 //! pointer (wrapping from the end to the base). With the CP linked to it (CP CR bit 4) the CP's
 //! write pointer follows; whenever the CP may read (CR bit 0) it consumes the bytes between its read
 //! and write pointers. With the link off, gather-pipe writes only build a display list in RAM.
-//! The CP executes commands at once (our choice: CLEAN-ROOM), so it is idle again after each one.
+//! The CP executes commands at once (our choice: SOURCES), so it is idle again after each one.
 //!
 //! The renderers (mango-sw, mango-gpu) see the stream through `Renderer`: primitives with their
 //! decoded vertices, EFB copies and the register state.
@@ -28,7 +28,7 @@ pub const XF_WORDS: usize = 0x1100;
 
 /// The first byte past a FIFO whose end register holds `end`. The end register names the
 /// buffer's last 32-byte line (Melee programs base + size - 4 into both the PI's and the CP's),
-/// so the buffer runs to the end of that line: our reading, CLEAN-ROOM.
+/// so the buffer runs to the end of that line: our reading, SOURCES.
 pub fn fifo_limit(end: u32) -> u32 {
     (end & !0x1F) + 0x20
 }
@@ -377,7 +377,7 @@ impl Gx {
             0x00 => {}
             0x02 => {
                 // The breakpoint's status holds while it and its interrupt stay enabled; clearing
-                // either acknowledges it (YAGCD 5.1; Metroid Prime clears bit 5, CLEAN-ROOM).
+                // either acknowledges it (YAGCD 5.1; Metroid Prime clears bit 5, SOURCES).
                 if v & cp_cr::BREAKPOINT == 0 || v & cp_cr::BREAKPOINT_IRQ == 0 {
                     self.cp_sr &= !cp_sr::BREAKPOINT;
                 }

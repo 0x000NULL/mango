@@ -1,6 +1,6 @@
 //! The AX microcode family, HLE (Melee's 22f550c4a656ede8 and F-Zero GX's 78b0d72937588197: `Rev`).
 //! The protocol and layouts come from black-box testing and from how the games' audio code drives
-//! the DSP (CLEAN-ROOM "AX"), and the arithmetic is our own: the microcode is never read, so the sound
+//! the DSP (SOURCES "AX"), and the arithmetic is our own: the microcode is never read, so the sound
 //! is right to the ear, not bit-exact.
 //!
 //! A command list is a run of big-endian 16-bit words, each command an id and its arguments
@@ -19,7 +19,7 @@ use super::adpcm;
 /// Samples in a frame.
 pub const FRAME: usize = 160;
 
-/// The library revisions we know, by what their lists and parameter blocks need (CLEAN-ROOM "AX").
+/// The library revisions we know, by what their lists and parameter blocks need (SOURCES "AX").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rev {
     /// Melee's: PB+0Ch's mixer flags are groups (bit 0 AUX A, bit 1 AUX B, bit 2 surround).
@@ -34,7 +34,7 @@ pub enum Rev {
 /// AUX A, AUX B, each left, right, surround.
 const BUSES: usize = 9;
 
-/// Parameter block offsets (bytes; CLEAN-ROOM).
+/// Parameter block offsets (bytes; SOURCES).
 mod pb {
     pub const NEXT: usize = 0x00;
     pub const MIXER_FLAGS: usize = 0x0C;
@@ -175,7 +175,7 @@ pub fn run_list(list: u32, rev: Rev, ram: &mut [u8], aram: &[u8], written: &mut 
                 }
                 written.push((out as u32, 4 * FRAME as u32));
             }
-            // Metroid Prime's submixes ("studios", CLEAN-ROOM
+            // Metroid Prime's submixes ("studios", SOURCES
             // "AX"): 06h stores the main buses (three channels of 160 32-bit samples, 280h apart)
             // to RAM and, as the next studio mixes afresh (inference), clears the buses; 09h adds
             // such a buffer into main; 01h adds one at three volumes (v << 8 | v << 1 from a byte;

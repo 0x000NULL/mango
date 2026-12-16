@@ -21,7 +21,7 @@ a51742a7f10a398ef53e3b88b72e9d5ba5065750 *tests/roms/gxtest5/gxtest5.c
 4c1519c9a852a5868297c2a2d0de54afe33b324d *tests/roms/icache/icache.c
 5acda04640567d4c3d10c2a6631be9968617324b *mango-core/src/disc/build.rs
 2fbbeca86a71645cbe7ddd680a1bcfc76bbe6b5e *mango-test/src/mkdisc.rs
-fa6bcaf71f81738e156ab225d4af33a4cb2de52b *scripts/rom-compile.sh
+4ac134c0a487cbdc005d7288f891b2dcc1da1eae *scripts/rom-compile.sh
 a8e9ebd2720478f40a5f0c72f57a6817db2f819e *scripts/rom-toolchain-pin.txt
 48f5b600bc56c95a8ccf4c2814d6a541d5e923f1 *tests/roms/bin/audiotest.dol
 fbadb15330f940e383dffc21ce1d917aed76ca1c *tests/roms/bin/audiotest.iso
